@@ -94,7 +94,7 @@ There is no release yet, so the example follows `main`. Pin a commit if you use 
 
 ## Tried on real packages
 
-On 26 December 2026 the rules were run over 543 popular packages (340 from npm, 203 from PyPI), some 187,000 code files. 534 lost no points. The other nine:
+On 26 December 2026 the rules were run over 636 popular packages (404 from npm, 232 from PyPI), some 229,000 code files. 622 lost no points. The other 14:
 
 | Package | Score | Why |
 | --- | --- | --- |
@@ -102,13 +102,15 @@ On 26 December 2026 the rules were run over 543 popular packages (340 from npm, 
 | `@wonderwhy-er/desktop-commander` | 85 | a `postinstall` script starts programs and sends install statistics |
 | `gradio` | 85 | downloads a tunnel program and runs it when you share an app |
 | `browser-use`, `open-interpreter` | 55 | run code they receive: a local REPL worker, and profiles loaded from a web address |
-| `monaco-editor`, `streamlit` | 55 | a module loader for the browser fetches scripts and evaluates them |
+| `babylonjs`, `maplibre-gl`, `monaco-editor`, `p5`, `streamlit` | 55 | their code for the browser can fetch a script and evaluate it |
 | `pkg` | 55 | unpacks and runs the program it was built to bundle |
-| `pyodide` | 20 | **a false alarm**: linking WebAssembly modules evaluates text taken from a downloaded module |
+| `kivy` | 20 | a bug-report tool posts your environment variables to a public GitHub gist, after asking |
+| `pyodide` | 55 | **a false alarm**: linking WebAssembly modules evaluates text taken from a downloaded module |
+| `sphinx` | 55 | **a false alarm**: a test in the source archive loads its own fixtures over HTTP and evaluates them |
 
-The other rows do what the report says, and mean no harm by it. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 133 packages that had not been used before, the first run gave one false alarm, since fixed. 82 of the 543 hold compiled or otherwise unreadable files, so without `--accept-unread` they get no grade.
+The other rows do what the report says, and mean no harm by it. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 225 packages that had not been used before, the first run gave six false alarms, three of them critical. Five are fixed. 90 of the 636 hold compiled or otherwise unreadable files, so without `--accept-unread` they get no grade.
 
-The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 226 ways, with 69 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
+The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 227 ways, with 73 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
 
 ## Development
 

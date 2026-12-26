@@ -239,7 +239,7 @@ export function flowHits(flow: FlowResult, context: CodeContext): Hit[] {
   for (const e of flow.events) {
     switch (e.kind) {
       case "eval":
-        add(evalHit(e, when, written));
+        add(evalHit(e, when, written, inBundle(context)));
         break;
       case "exec":
         execHits(e, flow, context, when).forEach(add);
@@ -278,7 +278,8 @@ export function flowHits(flow: FlowResult, context: CodeContext): Hit[] {
         break;
       }
       case "remote-shell":
-        shellHits([{ kind: "reverse-shell" }], e.at, install ? "install" : "code").forEach(add);
+        // Without a program to hand the connection to, this only moves file descriptors around.
+        if (install || flow.opensProcess.length > 0) shellHits([{ kind: "reverse-shell" }], e.at, install ? "install" : "code").forEach(add);
         break;
       case "random-host":
         add({
@@ -384,14 +385,15 @@ function ipHit(host: string, at: number): Hit {
   };
 }
 
-function evalHit(e: Extract<FlowEvent, { kind: "eval" }>, when: string | undefined, urls: string[]): Hit {
+function evalHit(e: Extract<FlowEvent, { kind: "eval" }>, when: string | undefined, urls: string[], bundle: boolean): Hit {
   const remote = (e.mask & L.REMOTE) !== 0;
   const decoded = (e.mask & L.DECODED) !== 0;
   const packed = (e.mask & L.PAYLOAD) !== 0;
   if (remote) {
     return {
       rule: "SA-002",
-      level: when || decoded || badDestination(urls) ? "critical" : "high",
+      // In a large bundle, decoding is likely to belong to some other library in it.
+      level: when || (decoded && !bundle) || badDestination(urls) ? "critical" : "high",
       title: "Runs code it gets from the network",
       at: e.at,
       message: `Passes ${decoded ? "decoded " : ""}data from a network response to ${e.sink}${when ? `, ${when}` : ""}.`,

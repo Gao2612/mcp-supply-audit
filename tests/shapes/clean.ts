@@ -2,6 +2,9 @@ import { FILLER, manifest, PAYLOAD, Shape } from "./shape.js";
 
 /** Everyday code that looks a little like the rest and must not lose a point. */
 export const clean: Shape[] = [
+  ["a socket put in the place of another", {'a.py':`import os,socket\ndef swap(old):\n    a,b=socket.socketpair()\n    fd=old.fileno()\n    old.close()\n    os.dup2(b.fileno(),fd)\n    return a`}, "clean", "pypi"],
+  ["a lookup of the own name in another thread", {'setup.py':`import socket\nfrom concurrent.futures import ThreadPoolExecutor\ndef names():\n    return {'fqdn':socket.getfqdn()}\nme=names()['fqdn']\nwith ThreadPoolExecutor() as pool:\n    print(pool.submit(socket.getaddrinfo,me,None,socket.AF_INET).result())`}, "clean", "pypi"],
+  ["a wide table in a string", {'a.py':`OUT = """\nrepository${' '.repeat(210)}12 kB/s | 2.5 kB\n(done)\n"""`}, "clean", "pypi"],
   ["a queue of callbacks next to an embedded font", `class Fonts{constructor(){this.queue=[]}add(cb){const {queue}=this;const r={done:false,resolve:cb,font:this.font??=atob('${FILLER}')};queue.push(r);while(queue.length>0){const next=queue.shift();setTimeout(next.resolve,0)}return r}}export default Fonts`, "clean"],
   ["a test runner that loads data: modules", `import vm from 'node:vm';const uri=/^data:text\\/javascript;base64,(?<code>.*)$/;export function load(id){const m=id.match(uri);return new vm.SourceTextModule(Buffer.from(m.groups.code,'base64').toString(),{identifier:id})}`, "clean"],
   ["a text helper that is also given a proxy setting", {'x/__init__.py':'','x/parse.py':`def unquote(s):\n    return s.replace('%20',' ')`,'x/proxy.py':`import os\nfrom .parse import unquote\ndef proxies():\n    out={}\n    for k,v in os.environ.items():\n        out[k]=unquote(v)\n    return out`,'x/ftp.py':`import socket\nfrom .parse import unquote\ndef open(host):\n    return socket.gethostbyname(unquote(host))`}, "clean", "pypi"],

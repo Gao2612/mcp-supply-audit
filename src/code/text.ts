@@ -31,7 +31,7 @@ export function readText(source: string, python = false): TextSign[] {
   const gap = /\S[ \t]{200,}(?=\S)/g;
   for (let m = gap.exec(source); m; m = gap.exec(source)) {
     const at = m.index + m[0].length;
-    const rest = source.slice(at, at + 200);
+    const rest = source.slice(at, at + 200).split("\n", 1)[0];
     // Aligned comments and data tables also leave gaps. Only code counts.
     if (m[0].length > FAR_RIGHT && /^[;,)}\]]*\s*[\w$!([]/.test(rest) && /[(=;]/.test(rest) && !/^(\/\/|\/\*|#)/.test(rest)) {
       signs.push({ kind: "pushed-out-of-view", at, columns: m[0].length - 1 });

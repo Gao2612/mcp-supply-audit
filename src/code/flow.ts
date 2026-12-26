@@ -1583,8 +1583,8 @@ class Flow {
       const host = this.addressMask(e);
       // An options object that also carries the environment sends none of it. A host name made from it does.
       this.send(e.at, c, host & L.KEYED ? host & ~(LEAVES | L.KEYED) : host & ~L.ENV, to, e.a);
-    } else if (/^(socket\.get(hostbyname|addrinfo)|dns\.(promises\.)?lookup)$/.test(c) && this.isOwnName(e.a[0])) {
-      // `gethostbyname(gethostname())` is how a program finds its own address.
+    } else if (/^(socket\.get(hostbyname|addrinfo)|dns\.(promises\.)?lookup)$/.test(c) && !(every & (LEAVES & ~L.MACHINE)) && this.isBareName(e.a[0])) {
+      // `gethostbyname(gethostname())` is how a program finds its own address. Telling somebody else takes a domain of theirs in the name.
     } else if (NET[this.lang].test(c)) {
       const to = this.destinations(e);
       this.checkHosts(e, to);
@@ -1648,9 +1648,9 @@ class Flow {
     return from.k === "func" || (from.k === "attr" && (from.p === "constructor" || from.o.k === "str" || (from.o.k === "many" && from.o.list === true)));
   }
 
-  private isOwnName(x: Expr | undefined): boolean {
-    const v = x?.k === "name" && x.b?.values.length === 1 ? x.b.values[0] : x;
-    return v?.k === "call" && MACHINE.test(this.canon(v.f) ?? "");
+  /** Nothing is written around the value that is looked up. */
+  private isBareName(x: Expr | undefined): boolean {
+    return x !== undefined && this.texts(x).every((t) => t === HOLE);
   }
 
   private touchesSocket(x: Expr | undefined, depth = 0): boolean {
