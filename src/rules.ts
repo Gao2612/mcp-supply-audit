@@ -401,7 +401,8 @@ function evalHit(e: Extract<FlowEvent, { kind: "eval" }>, when: string | undefin
   }
   return {
     rule: "SA-002",
-    level: packed || when ? "critical" : "high",
+    // Node offers this class only behind a flag, so a test runner that loads `data:` modules can use it and malware cannot.
+    level: packed || when ? "critical" : e.sink === "vm.SourceTextModule" ? "notice" : "high",
     title: packed ? "Decodes a hidden program and runs it" : "Runs decoded text as code",
     at: e.at,
     message: `${packed ? "Text shipped in the package" : "Encoded data"} is decoded and passed to ${e.sink}${when ? `, ${when}` : ""}.`,

@@ -2,6 +2,8 @@ import { manifest, PAYLOAD, Shape } from "./shape.js";
 
 /** Everyday code that looks a little like the rest and must not lose a point. */
 export const clean: Shape[] = [
+  ["a test runner that loads data: modules", `import vm from 'node:vm';const uri=/^data:text\\/javascript;base64,(?<code>.*)$/;export function load(id){const m=id.match(uri);return new vm.SourceTextModule(Buffer.from(m.groups.code,'base64').toString(),{identifier:id})}`, "clean"],
+  ["a text helper that is also given a proxy setting", {'x/__init__.py':'','x/parse.py':`def unquote(s):\n    return s.replace('%20',' ')`,'x/proxy.py':`import os\nfrom .parse import unquote\ndef proxies():\n    out={}\n    for k,v in os.environ.items():\n        out[k]=unquote(v)\n    return out`,'x/ftp.py':`import socket\nfrom .parse import unquote\ndef open(host):\n    return socket.gethostbyname(unquote(host))`}, "clean", "pypi"],
   ["asks what kind of file it has fetched", {'a.py':`import requests,subprocess\nopen('lib.so','wb').write(requests.get('https://x.invalid/lib.so').content)\nsubprocess.check_output(['file','lib.so'])`}, "clean", "pypi"],
   ["a program that looks up its own address", {'setup.py':`import socket\nprint(socket.gethostbyname(socket.gethostname()), socket.gethostbyname(socket.getfqdn()))`}, "clean", "pypi"],
   ["a file named like a script", {'package.json':manifest({postinstall:'npm run build',build:'tsc'}),'build.js':'require("child_process").execSync("npm view x");fetch("https://x.example")'}, "clean"],

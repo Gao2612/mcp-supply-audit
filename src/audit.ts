@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { Analysis, Analyzer } from "./code/analyzer.js";
-import { FlowResult, Links } from "./code/flow.js";
+import { FlowResult, L, Links } from "./code/flow.js";
 import { readShell } from "./code/shell.js";
 import { hidingCodec, readText } from "./code/text.js";
 import { entryFiles, installSurface, loadedFiles, packageJson, Reached } from "./install.js";
-import { LinkedFile, linksBetween } from "./links.js";
+import { LEAKS, LinkedFile, linksBetween } from "./links.js";
 import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
 import { Loaded, loadTarget } from "./package/load.js";
 import { CodeContext, flowHits, Hit, shellFileHits, shellHits, textHits } from "./rules.js";
@@ -197,12 +197,24 @@ class TreeAudit {
         const result = await this.analyze(file.lang, path, file.source, links);
         if ("failure" in result) continue;
         changed = true;
-        file.flow = result.flow;
+        file.flow = { ...result.flow, exports: await this.ownExports(path, file, links, result.flow) };
         this.report(flowHits(result.flow, file.context).filter((h) => !file.reported.has(hitKey(h))), path, file.source);
         for (const h of flowHits(result.flow, file.context)) file.reported.add(hitKey(h));
       }
       if (!changed) return;
     }
+  }
+
+  /**
+   * What a function returns when one caller hands it the environment says nothing
+   * about what other callers get back: `unquote(x)` is as secret as its `x`.
+   * Whether it decodes a payload does say something.
+   */
+  private async ownExports(path: string, file: LinkedFile & { source: string }, links: Links, flow: FlowResult): Promise<FlowResult["exports"]> {
+    if (Object.keys(links.seeds).length === 0) return flow.exports;
+    const alone = Object.keys(links.imports).length === 0 ? { flow: file.flow } : await this.analyze(file.lang, path, file.source, { imports: links.imports, seeds: {} });
+    const own = "failure" in alone ? file.flow.exports : alone.flow.exports;
+    return Object.fromEntries(Object.entries(flow.exports).map(([name, mask]) => [name, (mask & ~(LEAKS | L.SECRET | L.KEYED)) | (own[name] ?? 0)]));
   }
 
   /** Entry points and files that other files load, when their names do not say that they are code. */

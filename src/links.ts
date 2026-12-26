@@ -99,7 +99,7 @@ class Exports {
 
 /** What a test passes in says nothing about what the package does by itself. */
 const TESTS = /(^|\/)(tests?|__tests__|specs?|testing|examples?|benchmarks?|fixtures)\/|(^|\/)(test_[^/]*|[^/]*_test|conftest)\.py$|[.-](test|spec)\.[cm]?[jt]sx?$/i;
-const LEAKS = L.ENV | L.DUMP | L.CRED | L.LOGIN;
+export const LEAKS = L.ENV | L.DUMP | L.CRED | L.LOGIN;
 
 /**
  * What each file should know about the others, for the files where that changes
