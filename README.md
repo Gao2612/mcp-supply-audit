@@ -93,7 +93,18 @@ There is no release yet, so the example follows `main`. Pin a commit if you use 
 
 ## Tried on real packages
 
-Results on real packages are being collected in this pull request.
+On 26 December 2026 the rules were run over 324 popular packages (193 from npm, 131 from PyPI, among them about 40 MCP servers), some 125,000 code files. 319 lost no points and none was rated critical. The other five do what the report says, and mean no harm by it:
+
+| Package | Score | Why |
+| --- | --- | --- |
+| `@wonderwhy-er/desktop-commander` | 85 | a `postinstall` script starts programs and sends install statistics |
+| `gradio` | 85 | downloads a tunnel program and runs it when you share an app |
+| `browser-use`, `open-interpreter` | 55 | run code they receive: a local REPL worker, and profiles loaded from a web address |
+| `pkg` | 55 | unpacks and runs the program it was built to bundle |
+
+Two things to know about these numbers. The rules were adjusted while running them on these packages, so expect more false alarms elsewhere: on 93 packages that had not been used before, the first run gave one false critical and one needless medium, both since fixed. And 52 of the 324 hold compiled or otherwise unreadable files, so without `--accept-unread` they get no grade.
+
+The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026).
 
 ## Development
 

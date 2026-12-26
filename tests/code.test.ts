@@ -32,6 +32,7 @@ test("decoded text that is executed is critical, however it is written (JavaScri
       "class method": `class D { open(s) { return atob(s); } } const d = new D(); eval(d.open("${PAYLOAD}"))`,
       "inherited constructor": `(function () {}).constructor(atob("${PAYLOAD}"))()`,
       "constructor trick": `[].filter.constructor(atob("${PAYLOAD}"))()`,
+      "xor with a key": `const t = "${PAYLOAD}"; let out = ""; for (let i = 0; i < t.length; i++) out += String.fromCharCode(t.charCodeAt(i) ^ 7); eval(out)`,
       "list of numbers": `eval([99, 111, 110, 115, 111, 108, 101, 46, 108, 111, 103, 40, 49, 41].map((c) => String.fromCharCode(c)).join(""))`,
       "gunzip": `const z = require("zlib"); eval(z.gunzipSync(Buffer.from("${PAYLOAD}", "base64")).toString())`
     },
@@ -71,6 +72,7 @@ test("decoding without executing, and executing without decoding, cost nothing",
       "regex named exec": `const m = /a(b)/.exec(atob("${PAYLOAD}"))`,
       "same name, other scope": `function a() { const x = atob("${PAYLOAD}"); return x.length; } function b(x) { return eval(x); }`,
       "one character": `const c = String.fromCharCode(65 + 1); module.exports = new Function("return '" + c + "'")`,
+      "a parser": `const src = "${PAYLOAD}"; let word = ""; for (let i = 0; i < src.length; i++) word += String.fromCharCode(src.charCodeAt(i)); module.exports = new Function("return " + word)`,
       "copying a typed array": `const a = new Uint8Array(Buffer.from("${PAYLOAD}", "base64")); module.exports = new a.constructor(a.buffer)`,
       "template engine": `module.exports = (src) => new Function("data", "return \`" + src + "\`")`
     },

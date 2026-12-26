@@ -27,7 +27,9 @@ export const L = {
   SHELL: 1 << 14,
   BLOB: 1 << 15,
   LOCAL_FILE: 1 << 16,
-  MACHINE: 1 << 17
+  MACHINE: 1 << 17,
+  /** A long list of numbers written out in the code. */
+  NUMBERS: 1 << 18
 } as const;
 
 /** Labels that describe a live object and do not survive being passed through a function. */
@@ -672,7 +674,7 @@ class Flow {
         let mask = 0;
         for (const p of e.p) mask |= this.visit(p);
         // A long list of numbers is another way to ship text.
-        if (e.list && e.p.length >= 12 && e.p.every((p) => p.k === "num")) mask |= L.BLOB;
+        if (e.list && e.p.length >= 12 && e.p.every((p) => p.k === "num")) mask |= L.NUMBERS;
         return mask;
       }
       case "drop":
@@ -863,7 +865,7 @@ class Flow {
     }
     if (this.isDecode(e, c)) {
       const data = (every | on) & ~HANDLES;
-      return data | L.DECODED | (data & (L.BLOB | L.SELF) ? L.PAYLOAD : 0);
+      return data | L.DECODED | (data & (L.BLOB | L.NUMBERS | L.SELF) ? L.PAYLOAD : 0);
     }
     // `new URL("x", import.meta.url)` and `dirname(__filename)` name something next to the file, not the file.
     if ((c === "URL" || c === "url.URL") && masks.length > 1) return masks[0] & ~HANDLES;
@@ -904,7 +906,7 @@ class Flow {
 
   private isDecode(e: CallExpr, c: string): boolean {
     // One character from its code is everyday work. Characters from a list or through a key are a decoder.
-    if (/^String\.from(CharCode|CodePoint)$|^chr$/.test(c)) return e.a.some((a) => (a.k === "many" && a.xor === true) || (((a as Marked).m ?? 0) & L.BLOB) !== 0);
+    if (/^String\.from(CharCode|CodePoint)$|^chr$/.test(c)) return e.a.some((a) => (a.k === "many" && a.xor === true) || (((a as Marked).m ?? 0) & L.NUMBERS) !== 0);
     return DECODE[this.lang].test(c) || this.decodesWith(e, c) !== undefined || (this.lang === "py" && /(^|\.)(b64decode|fromhex)$/.test(c));
   }
 
