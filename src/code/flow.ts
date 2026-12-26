@@ -102,7 +102,7 @@ const SERIALIZES = /^(JSON\.stringify|Object\.(entries|values)|querystring\.(str
 const KEEPS_OBJECT = /^(Object\.(assign|freeze|fromEntries)|structuredClone|dict|copy\.(copy|deepcopy)|os\.environ\.copy|_\.(clone|cloneDeep|pick|omit))$/;
 const NO_VALUE_PROPS = new Set(["length", "size", "status", "statusCode", "status_code", "ok", "byteLength", "statusText"]);
 const NOT_CONTENT = /^(headers|auth|authorization|agent|httpAgent|httpsAgent|dispatcher|cert|key|ca|cookies|proxy|proxies|verify|timeout|signal)$/i;
-const ADDS_TO_RECEIVER = new Set(["push", "unshift", "append", "add", "set", "update", "extend", "insert", "concat", "file", "addFile", "addLocalFile", "field", "write", "writestr", "setdefault"]);
+const ADDS_TO_RECEIVER = new Set(["push", "unshift", "append", "add", "set", "update", "extend", "insert", "file", "addFile", "addLocalFile", "field", "write", "writestr", "setdefault"]);
 /**
  * Methods whose result carries on what went in. A call this file neither
  * defines nor imports, under any other name, is taken to start afresh:
@@ -126,6 +126,8 @@ const SHELL_NAME = /^(\/(usr\/)?bin\/)?((ba|z|da|k)?sh|cmd(\.exe)?|powershell(\.
 const HOLE = "\u0001";
 const RANDOM_HOLE = "\u0002";
 const MAX_TEXT = 100_000;
+/** Files over this length are usually many libraries in one. */
+export const BUNDLE_SIZE = 300_000;
 
 interface Scope {
   vars: Map<string, Binding>;
@@ -154,12 +156,14 @@ class Flow {
   private writes = 0;
   /** Most files never mention a credential path, and those skip the text rebuilding it needs. */
   private readonly mentionsCredentials: boolean;
+  private readonly large: boolean;
 
   constructor(
     private readonly program: FuncExpr,
     private readonly lang: Lang,
     source: string
   ) {
+    this.large = source.length > BUNDLE_SIZE;
     this.mentionsCredentials =
       /\.ssh|\.aws|npmrc|pypirc|git-credentials|netrc|credentials|\.azure|\.kube|\.docker|Login Data|Local State|Cookies|cookies\.sqlite|key4|wallet|Exodus|Electrum|Keychains|keychain|shadow|passwd|User Data|solana|nkbihf|bfnael|auth\.json|oauth_creds|hosts\.yml|Ledger|bitcoin|atomic/.test(source);
   }
@@ -549,6 +553,9 @@ class Flow {
 
   /** Marks the variable that an expression reads from. */
   private mark(e: Expr, mask: number): void {
+    const root = e.k === "attr" ? e.o : e;
+    // `Buffer.concat(x)` and the like say nothing about `Buffer`.
+    if (root.k === "name" && root.b?.global && root.b.values.length === 0) return;
     if (e.k === "name" && e.b) this.add(e.b, mask);
     else if (e.k === "attr" && e.o.k === "name" && e.o.b) this.addProp(e.o.b, e.p, mask);
   }
@@ -724,7 +731,8 @@ class Flow {
     let mask = 0;
     if (looksPacked(v)) mask |= L.BLOB;
     if (/^[A-Z][A-Z0-9_]{4,}$/.test(v) && SECRET_ENV.test(v)) mask |= L.SECRET;
-    if (this.mentionsCredentials) {
+    // Big bundles hold ignore lists and settings that name files like ".npmrc" without ever opening them.
+    if (this.mentionsCredentials && (!this.large || /[/\\]/.test(v))) {
       const kind = credentialKind(v);
       if (kind) {
         this.noteKind(kind, at);
@@ -1041,7 +1049,12 @@ class Flow {
     if (EXEC[this.lang].test(c)) this.execSink(e, c, every, masks);
 
     const kw = (e.kw ?? []).map(([, v]) => v);
-    if (NET[this.lang].test(c) || SOCKET[this.lang].test(c)) {
+    if (SOCKET[this.lang].test(c)) {
+      // Opening a connection sends nothing but the host name. What follows is written to it later.
+      const to = this.destinations(e);
+      this.checkHosts(e, to);
+      this.send(e, c, this.addressMask(e), to, e.a);
+    } else if (NET[this.lang].test(c)) {
       const to = this.destinations(e);
       this.checkHosts(e, to);
       this.send(e, c, this.contentMask(e.a, e.kw), to, [...e.a, ...kw], this.addressMask(e));

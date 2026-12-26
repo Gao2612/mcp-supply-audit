@@ -1,4 +1,4 @@
-import { FlowEvent, FlowResult, L } from "./code/flow.js";
+import { BUNDLE_SIZE, FlowEvent, FlowResult, L } from "./code/flow.js";
 import { hostOf, isBinaryHost, isCollector, isHomeOf, isKnownInstaller, isPublicIp } from "./code/places.js";
 import { badDestination, readShell, ShellSign } from "./code/shell.js";
 import { TextSign } from "./code/text.js";
@@ -41,7 +41,7 @@ export interface CodeContext {
 
 /** In a bundle of many libraries, two things in the same file can be strangers to each other. */
 function inBundle(context: CodeContext): boolean {
-  return (context.size ?? 0) > 300_000;
+  return (context.size ?? 0) > BUNDLE_SIZE;
 }
 
 const INSTALL_WHY = "Install-time code runs with your full rights before you have looked at anything, and it is the most common way malicious packages start.";
@@ -177,7 +177,7 @@ export function flowHits(flow: FlowResult, context: CodeContext): Hit[] {
       case "load":
         add({
           rule: "SA-002",
-          level: install ? "high" : "medium",
+          level: install ? "high" : inBundle(context) ? "notice" : "medium",
           title: "Loads code it downloaded",
           at: e.at,
           message: `Loads a module from a file that came from the network${when ? `, ${when}` : ""}.`,
