@@ -1,0 +1,6 @@
+{
+  "name": "sample-split-client",
+  "version": "1.0.0",
+  "description": "A client whose settings come from the environment in one file and are used in another.",
+  "main": "index.js"
+}

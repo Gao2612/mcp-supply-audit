@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { Analysis, Analyzer } from "./code/analyzer.js";
-import { FlowResult } from "./code/flow.js";
+import { FlowResult, Links } from "./code/flow.js";
 import { readShell } from "./code/shell.js";
 import { hidingCodec, readText } from "./code/text.js";
 import { entryFiles, installSurface, loadedFiles, packageJson, Reached } from "./install.js";
+import { LinkedFile, linksBetween } from "./links.js";
 import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
 import { Loaded, loadTarget } from "./package/load.js";
 import { CodeContext, flowHits, Hit, shellFileHits, shellHits, textHits } from "./rules.js";
@@ -88,9 +89,11 @@ const JS = /\.(js|cjs|mjs|jsx|ts|cts|mts|tsx)$/i;
 const PY = /\.pyw?$/i;
 const SHELL = /\.(sh|bash|zsh|command|ps1|psm1|bat|cmd)$/i;
 const NATIVE_SOURCE = /\.(c|cc|cpp|cxx|m|mm|rs|go|pyx|f90)$/i;
-/** Python that names none of these can neither run, read secrets nor connect, so parsing it would find nothing. */
+/** Python that names none of these can neither run, read secrets nor connect, nor hold a payload for another file, so parsing it would find nothing. */
 const PY_WORTH_PARSING =
-  /\b(exec|eval|compile|system|popen|subprocess|spawn|pty|commands|startfile|posix_spawn|socket|requests|urllib\d?|urlopen|httpx?|aiohttp|smtplib|websockets?|environ|getenv|__file__|argv|__import__|import_module|importlib|getattr|globals|builtins|__builtins__|marshal|pickle|cPickle|dill|ctypes|runpy|modules|vars|locals|operator|__dict__|__getattribute__|Thread|Process)\b|:\/\/|\bos\.(exec|spawn)/;
+  /\b(exec|eval|compile|system|popen|subprocess|spawn|pty|commands|startfile|posix_spawn|socket|requests|urllib\d?|urlopen|httpx?|aiohttp|smtplib|websockets?|environ|getenv|__file__|argv|__import__|import_module|importlib|getattr|globals|builtins|__builtins__|marshal|pickle|cPickle|dill|ctypes|runpy|modules|vars|locals|operator|__dict__|__getattribute__|Thread|Process)\b|:\/\/|\bos\.(exec|spawn)|["'][A-Za-z0-9+/=_-]{40,}["']/;
+/** Files are read twice when they work together. This bounds the extra time on a package built to need more. */
+const MAX_SECOND_READS = 400;
 /** Above this the text is only searched, not parsed. */
 const PARSE_LIMIT = 16 * 1024 * 1024;
 
@@ -98,6 +101,7 @@ class TreeAudit {
   private readonly findings: Finding[] = [];
   private readonly unread: UnreadFile[] = [];
   private filesRead = 0;
+  private readonly files = new Map<string, LinkedFile & { context: CodeContext; source: string; reported: Set<string> }>();
 
   constructor(
     private readonly tree: PackageTree,
@@ -162,6 +166,7 @@ class TreeAudit {
         if (lang) await this.file(path, lang, reason);
       }
     }
+    await this.link();
     // C or Rust that is only shipped is dead text. It matters when installing compiles it.
     if (native.length > 0 && (this.tree.files.has("binding.gyp") || (this.tree.ecosystem === "pypi" && !/\.whl$/.test(this.tree.source)))) {
       this.unread.push({ file: `${this.label(native[0])}${native.length > 1 ? ` and ${native.length - 1} more` : ""}`, reason: "native-source" });
@@ -169,6 +174,30 @@ class TreeAudit {
     this.unread.push(...(this.tree.unread ?? []).map((u) => ({ ...u, file: this.label(u.file) })));
     for (const path of this.tree.tooLarge) if (JS.test(path) || PY.test(path) || SHELL.test(path)) this.unread.push({ file: this.label(path), reason: "too-large" });
     return { findings: this.findings, unread: this.unread, filesRead: this.filesRead };
+  }
+
+  /** Reads files again that turn out to pass each other something telling, such as a payload or the environment. */
+  private async link(): Promise<void> {
+    const known = new Map<string, string>();
+    let left = MAX_SECOND_READS;
+    // Payload, decoder and call in three files take three rounds. Secrets get two, because following
+    // them further mixes up more than it finds.
+    for (let round = 0; round < 3; round++) {
+      let changed = false;
+      for (const [path, links] of linksBetween(this.tree, this.files, round > 1)) {
+        const file = this.files.get(path);
+        const key = JSON.stringify(links);
+        if (!file || known.get(path) === key || left-- <= 0) continue;
+        known.set(path, key);
+        const result = await this.analyze(file.lang, path, file.source, links);
+        if ("failure" in result) continue;
+        changed = true;
+        file.flow = result.flow;
+        this.report(flowHits(result.flow, file.context).filter((h) => !file.reported.has(hitKey(h))), path, file.source);
+        for (const h of flowHits(result.flow, file.context)) file.reported.add(hitKey(h));
+      }
+      if (!changed) return;
+    }
   }
 
   /** Entry points and files that other files load, when their names do not say that they are code. */
@@ -212,9 +241,9 @@ class TreeAudit {
     await this.code(lang, path, source, context, undefined, 0);
   }
 
-  private async analyze(lang: "js" | "py", path: string, source: string): Promise<Analysis> {
-    const key = crypto.createHash("sha256").update(`${lang}\0${source}`).digest("base64");
-    const result = this.seen.get(key) ?? (await this.analyzer.analyze(lang, path, source));
+  private async analyze(lang: "js" | "py", path: string, source: string, links?: Links): Promise<Analysis> {
+    const key = crypto.createHash("sha256").update(`${lang}\0${links ? JSON.stringify(links) : ""}\0${source}`).digest("base64");
+    const result = this.seen.get(key) ?? (await this.analyzer.analyze(lang, path, source, links));
     this.seen.set(key, result);
     return result;
   }
@@ -232,7 +261,9 @@ class TreeAudit {
     }
     const flow: FlowResult = result.flow;
     if (!flow.settled) this.unread.push({ file: this.label(path), reason: "timeout" });
-    this.report(flowHits(flow, context).map((h) => (outer ? { ...h, at: outer.at } : h)), path, outer?.source ?? source);
+    const hits = flowHits(flow, context);
+    this.report(hits.map((h) => (outer ? { ...h, at: outer.at } : h)), path, outer?.source ?? source);
+    if (!outer && source.length < 2_000_000) this.files.set(path, { lang, flow, context, source, reported: new Set(hits.map(hitKey)) });
     if (depth >= 3) return;
     for (const e of flow.events) {
       if (e.kind === "nested") await this.code(e.lang, path, e.source, context, outer ?? { source, at: e.at }, depth + 1, e.guess);
@@ -242,6 +273,10 @@ class TreeAudit {
   private report(hits: Hit[], path: string, source: string): void {
     for (const h of hits) this.findings.push(locate(h, this.label(path), source));
   }
+}
+
+function hitKey(h: Hit): string {
+  return `${h.rule}|${h.title}|${h.at}|${h.level}`;
 }
 
 function languageOf(path: string, data: Buffer, reachable: boolean): "js" | "py" | "sh" | undefined {

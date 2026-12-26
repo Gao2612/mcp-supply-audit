@@ -7,6 +7,7 @@ import { javascript } from "./shapes/javascript.js";
 import { packages } from "./shapes/package.js";
 import { python } from "./shapes/python.js";
 import { Shape } from "./shapes/shape.js";
+import { split } from "./shapes/split.js";
 
 function wrong([name, , want]: Shape, findings: Finding[], unread: UnreadFile[]): string[] {
   const scored = findings.filter((f) => f.level !== "notice");
@@ -39,4 +40,5 @@ async function check(shapes: Shape[]): Promise<void> {
 test(`${javascript.length} ways to write an attack in JavaScript are reported`, () => check(javascript));
 test(`${python.length} ways to write an attack in Python are reported`, () => check(python));
 test(`${packages.length} places to put an attack in a package are read`, () => check(packages));
+test(`${split.length} attacks split over several files are reported`, () => check(split));
 test(`${clean.length} everyday programs lose no points`, () => check(clean));

@@ -98,6 +98,12 @@
       "SA-003": "medium"
     }
   },
+  "report/npm-split-over-files": {
+    "about": "the payload, the decoder and the call stand in three files",
+    "expect": {
+      "SA-002": "critical"
+    }
+  },
   "clean/npm-native-binary": {
     "about": "an install script that fetches a prebuilt binary from GitHub releases and checks it",
     "expect": {}
@@ -128,6 +134,10 @@
   },
   "clean/pypi-env-config": {
     "about": "a client that reads one key from the environment",
+    "expect": {}
+  },
+  "clean/npm-split-client": {
+    "about": "a client that keeps its settings in a file of their own",
     "expect": {}
   }
 }
