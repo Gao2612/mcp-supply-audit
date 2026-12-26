@@ -1,0 +1,133 @@
+{
+  "report/npm-postinstall-pipe": {
+    "about": "postinstall pipes a download into a shell",
+    "expect": {
+      "SA-001": "critical"
+    }
+  },
+  "report/npm-postinstall-downloader": {
+    "about": "postinstall script saves a program from a bare IP address and runs it",
+    "expect": {
+      "SA-001": "critical"
+    }
+  },
+  "report/npm-binding-gyp": {
+    "about": "a command hidden in binding.gyp, with no install script in package.json",
+    "expect": {
+      "SA-001": "critical"
+    }
+  },
+  "report/npm-base64-eval": {
+    "about": "base64 text shipped in the package is decoded and evaluated",
+    "expect": {
+      "SA-002": "critical"
+    }
+  },
+  "report/npm-remote-eval": {
+    "about": "code from an error response is evaluated, as in the fake job interview campaigns",
+    "expect": {
+      "SA-002": "high"
+    }
+  },
+  "report/npm-out-of-view": {
+    "about": "code pushed past the right edge of the editor",
+    "expect": {
+      "SA-002": "critical"
+    }
+  },
+  "report/npm-hidden-names": {
+    "about": "module and function names spelled in encoded form",
+    "expect": {
+      "SA-002": "high"
+    }
+  },
+  "report/npm-env-dump": {
+    "about": "the whole environment is posted to a server",
+    "expect": {
+      "SA-003": "critical"
+    }
+  },
+  "report/npm-key-files": {
+    "about": "SSH and cloud keys are read and uploaded",
+    "expect": {
+      "SA-003": "critical"
+    }
+  },
+  "report/npm-remote-shell": {
+    "about": "a shell is wired to a network connection",
+    "expect": {
+      "SA-005": "critical"
+    }
+  },
+  "report/npm-worm": {
+    "about": "steals a token, copies itself into another package and publishes it",
+    "expect": {
+      "SA-001": "medium",
+      "SA-003": "critical",
+      "SA-004": "notice"
+    }
+  },
+  "report/npm-url-dependency": {
+    "about": "a dependency is fetched from a plain web address",
+    "expect": {
+      "SA-005": "high"
+    }
+  },
+  "report/pypi-setup-exec": {
+    "about": "setup.py decodes a program and runs it",
+    "expect": {
+      "SA-002": "critical"
+    }
+  },
+  "report/pypi-startup-hook": {
+    "about": "a .pth file starts a hidden program in every Python process",
+    "expect": {
+      "SA-001": "high",
+      "SA-002": "critical"
+    }
+  },
+  "report/pypi-cloud-keys": {
+    "about": "Python collects the environment and AWS keys and sends them out",
+    "expect": {
+      "SA-003": "critical"
+    }
+  },
+  "report/pypi-beacon": {
+    "about": "setup.py reports the machine it is installed on",
+    "expect": {
+      "SA-003": "medium"
+    }
+  },
+  "clean/npm-native-binary": {
+    "about": "an install script that fetches a prebuilt binary from GitHub releases and checks it",
+    "expect": {}
+  },
+  "clean/npm-mcp-server": {
+    "about": "an MCP server that sends its own API key to its own service",
+    "expect": {}
+  },
+  "clean/npm-decode-image": {
+    "about": "base64 that is decoded into a picture, next to an unrelated eval",
+    "expect": {}
+  },
+  "clean/npm-child-env": {
+    "about": "the environment is handed to a child process, not to the network",
+    "expect": {}
+  },
+  "clean/npm-docs-mention": {
+    "about": "the dangerous commands appear only in help text and comments",
+    "expect": {}
+  },
+  "clean/npm-registry-login": {
+    "about": "an npm token that goes back to npm",
+    "expect": {}
+  },
+  "clean/pypi-plain-setup": {
+    "about": "an ordinary setup.py that reads its version from a file",
+    "expect": {}
+  },
+  "clean/pypi-env-config": {
+    "about": "a client that reads one key from the environment",
+    "expect": {}
+  }
+}

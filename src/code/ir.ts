@@ -1,0 +1,75 @@
+/**
+ * A small language-neutral expression tree. JavaScript and Python are both
+ * lowered to it, so the data-flow rules are written once.
+ */
+export type Expr =
+  | NameExpr
+  | { k: "str"; v: string; at: number }
+  | { k: "num"; v: number; at: number }
+  /** A module, or a member of one when imported by name (`fs.readFile`). */
+  | { k: "mod"; v: string; at: number }
+  | { k: "attr"; o: Expr; p: string; at: number }
+  | { k: "index"; o: Expr; i: Expr; at: number }
+  | CallExpr
+  /** String building: `+`, templates, f-strings, `%`. */
+  | { k: "cat"; p: Expr[]; at: number }
+  /** An object, a dict, or the body of a class. */
+  | { k: "obj"; p: [string | null, Expr][]; at: number }
+  /** Any of these values: lists, conditionals, `||`. `xor` marks `a ^ b`. */
+  | { k: "many"; p: Expr[]; list?: boolean; xor?: boolean; at: number }
+  /** Evaluated, but the result says nothing about the operands (`!x`, `a === b`). */
+  | { k: "drop"; p: Expr[]; at: number }
+  | FuncExpr
+  | { k: "block"; vars: string[]; p: Expr[]; at: number }
+  | { k: "set"; t: Target; v: Expr; at: number }
+  /** `for (t of v)` / `for t in v`. `keys` for JavaScript's `for in`. */
+  | { k: "each"; t: Target; v: Expr; keys?: boolean; at: number }
+  | { k: "ret"; v: Expr; at: number }
+  | { k: "try"; body: Expr; param?: Target; handler: Expr; at: number };
+
+export interface NameExpr {
+  k: "name";
+  v: string;
+  at: number;
+  /** Filled in when names are bound. */
+  b?: Binding;
+}
+
+export interface CallExpr {
+  k: "call";
+  f: Expr;
+  a: Expr[];
+  kw?: [string | null, Expr][];
+  isNew?: boolean;
+  at: number;
+}
+
+export interface FuncExpr {
+  k: "func";
+  name?: string;
+  params: Target[];
+  vars: string[];
+  body: Expr[];
+  at: number;
+  /** An arrow function, which shares `this` with the code around it. */
+  arrow?: boolean;
+  /** What a Python method calls the instance. That parameter is left out of `params`. */
+  self?: string | null;
+  /** Filled in when names are bound. */
+  paramBindings?: Binding[];
+  /** Labels of whatever the function returns. */
+  ret?: number;
+}
+
+/** Something that can be assigned to. */
+export type Target = Expr | { k: "pat"; p: [string | null, Target][]; at: number };
+
+export interface Binding {
+  id: string;
+  global: boolean;
+  mask: number;
+  values: Expr[];
+  props?: Map<string, Expr[]>;
+}
+
+export const NOTHING: Expr = { k: "drop", p: [], at: 0 };

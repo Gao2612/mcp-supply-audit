@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run self-test
+      - name: Audit a real npm package and a real PyPI package
+        run: |
+          node dist/cli.js npm:chalk --fail-on medium
+          node dist/cli.js pypi:requests --fail-on medium
+      - name: Run this action on a harmless sample
+        uses: ./
+        with:
+          target: "samples/clean/npm-mcp-server"
+      - name: Run this action on a hostile sample
+        id: hostile
+        continue-on-error: true
+        uses: ./
+        with:
+          target: "samples/report/npm-worm"
+      - name: Check that the hostile sample failed the step
+        if: steps.hostile.outcome != 'failure'
+        run: exit 1

@@ -1,0 +1,440 @@
+import { FlowEvent, FlowResult, L } from "./code/flow.js";
+import { hostOf, isBinaryHost, isCollector, isHomeOf, isKnownInstaller, isPublicIp } from "./code/places.js";
+import { badDestination, readShell, ShellSign } from "./code/shell.js";
+import { TextSign } from "./code/text.js";
+import { Level, RuleId } from "./types.js";
+
+export interface RuleInfo {
+  id: RuleId;
+  title: string;
+  looksFor: string;
+}
+
+export const RULES: RuleInfo[] = [
+  { id: "SA-001", title: "Runs code at install time", looksFor: "install hooks, setup.py, binding.gyp and .pth files that download and run something, or hide what they run" },
+  { id: "SA-002", title: "Hidden payload", looksFor: "text that is decoded or downloaded and then executed, code pushed out of view, invisible characters, machine-obfuscated code" },
+  { id: "SA-003", title: "Sends secrets out", looksFor: "environment variables, SSH and cloud keys, browser data or wallets that end up in a network request" },
+  { id: "SA-004", title: "Spreads itself", looksFor: "code that copies itself, edits other installed packages or publishes packages (always a notice)" },
+  { id: "SA-005", title: "Suspicious network use", looksFor: "bare IP addresses, generated host names, data-drop services, other registries, remote shells" },
+  { id: "SA-006", title: "Odd package metadata", looksFor: "lookalike names, a new publisher, version jumps, install hooks or lost provenance that earlier releases did not have" }
+];
+
+/** A finding before it is tied to a file and a line. */
+export interface Hit {
+  rule: RuleId;
+  level: Level;
+  title: string;
+  at: number;
+  message: string;
+  why: string;
+  mayBeFine: string;
+}
+
+export interface CodeContext {
+  /** Why this code runs at install time, when it does. */
+  install?: string;
+  /** Runs every time Python starts. */
+  startup?: boolean;
+  /** Length of the file. */
+  size?: number;
+}
+
+/** In a bundle of many libraries, two things in the same file can be strangers to each other. */
+function inBundle(context: CodeContext): boolean {
+  return (context.size ?? 0) > 300_000;
+}
+
+const INSTALL_WHY = "Install-time code runs with your full rights before you have looked at anything, and it is the most common way malicious packages start.";
+
+// ---- Shell commands --------------------------------------------------------
+
+export function shellHits(signs: ShellSign[], at: number, where: "install" | "code" | "script"): Hit[] {
+  const during = where === "install" ? "at install time" : where === "code" ? "from its code" : "in a script it ships";
+  const hits: Hit[] = [];
+  const add = (rule: RuleId, level: Level, title: string, message: string, why: string, mayBeFine: string) => hits.push({ rule, level, title, at, message, why, mayBeFine });
+  // A script nobody runs at install time is most often a developer's own setup helper.
+  const weigh = (install: Level, code: Level, script: Level): Level => (where === "install" ? install : where === "code" ? code : script);
+  for (const s of signs) {
+    switch (s.kind) {
+      case "pipe-to-shell":
+        add(
+          "SA-001",
+          s.known ? weigh("critical", "medium", "notice") : weigh("critical", "high", "notice"),
+          "Pipes a download into a shell",
+          `Downloads a script and runs it straight away, ${during}.`,
+          "Whoever controls that address decides what runs on your machine, and can change it after the package was reviewed.",
+          "Setup helpers sometimes install a well-known tool this way. A library has no reason to."
+        );
+        break;
+      case "download-and-run":
+        add("SA-001", weigh("critical", "high", "notice"), "Downloads a file and runs it", `Saves a file from the network and then runs it, ${during}.`, INSTALL_WHY, "Wrappers around native tools fetch their binary this way. Check the address and whether a checksum is verified.");
+        break;
+      case "encoded-command":
+        add("SA-002", weigh("critical", "critical", "high"), "Runs an encoded command", `Decodes a command and runs it, ${during}.`, "Encoding a command has one practical effect: people who read the file cannot see what it does.", "PowerShell wrappers sometimes encode a command to avoid quoting problems. Decode it and read it.");
+        break;
+      case "reverse-shell":
+        add("SA-005", "critical", "Opens a remote shell", `Connects a shell to a network address, ${during}.`, "This hands control of the machine to whoever listens at the other end.", "Only security training material and network tools have a use for this.");
+        break;
+      case "sends-secrets":
+        add("SA-003", "critical", "Sends secrets with a command", `A command reads ${s.what} and sends it over the network, ${during}.`, "Keys that leave the machine can be used by anyone who receives them.", "Hard to explain in a package. Treat it as hostile until you know better.");
+        break;
+      case "publishes":
+        add("SA-004", "notice", "Publishes packages", `Runs a publish command, ${during}.`, "Self-spreading packages use the victim's login to publish infected versions of the victim's own packages.", "Release tools do this for a living, and maintainers often ship their own release script.");
+        break;
+      case "other-registry":
+        add("SA-005", "notice", "Uses another package registry", `Installs from ${hostOf(s.url) ?? s.url} and not from the usual registry, ${during}.`, "Packages from another registry have not passed the checks of the usual one.", "Companies run their own registries and mirrors.");
+        break;
+    }
+  }
+  return hits;
+}
+
+/** A `.sh`, `.ps1` or `.bat` file, read line by line. */
+export function shellFileHits(source: string, context: CodeContext): Hit[] {
+  const hits: Hit[] = [];
+  let at = 0;
+  for (const line of source.split("\n")) {
+    if (line.length < 5000 && !/^\s*(#|::|rem\b|echo\b|Write-Host\b|printf\b)/i.test(line)) hits.push(...shellHits(readShell(line), at, context.install ? "install" : "script"));
+    at += line.length + 1;
+  }
+  // Saving on one line and running on the next is the usual form, so read the file as a whole too.
+  if (!hits.some((h) => h.rule === "SA-001")) {
+    const body = source.split("\n").map((l) => (/^\s*#/.test(l) ? "" : l)).join("\n");
+    const sign = readShell(body).find((s) => s.kind === "download-and-run");
+    if (sign) hits.push(...shellHits([sign], Math.max(0, body.search(/\b(curl|wget|iwr|Invoke-WebRequest)\b/i)), context.install ? "install" : "script"));
+  }
+  return hits;
+}
+
+// ---- Characters ------------------------------------------------------------
+
+export function textHits(signs: TextSign[], context: CodeContext): Hit[] {
+  return signs.map((s): Hit => {
+    switch (s.kind) {
+      case "pushed-out-of-view":
+        return {
+          rule: "SA-002",
+          level: "high",
+          title: "Code pushed out of view",
+          at: s.at,
+          message: `${s.columns} blank columns, and then more code on the same line.`,
+          why: "In an editor or a diff the line looks finished, so the code at the far right goes unseen.",
+          mayBeFine: "Rarely, a generator pads lines this wide. Read what stands at the end."
+        };
+      case "invisible-data":
+        return {
+          rule: "SA-002",
+          level: "high",
+          title: "Data written in invisible characters",
+          at: s.at,
+          message: `${s.count} characters in a row that no editor shows.`,
+          why: "Invisible characters can spell out a whole program, which is how self-spreading editor extensions hid theirs.",
+          mayBeFine: "Test data for text-handling libraries can hold runs like this. Code that decodes them should not."
+        };
+      case "reordered-text":
+        return {
+          rule: "SA-002",
+          level: "notice",
+          title: "Characters that reorder text",
+          at: s.at,
+          message: "Holds a control character that makes text display in another order than it is stored.",
+          why: "It can make a line of code read differently from what runs.",
+          mayBeFine: "Normal in libraries that handle Arabic or Hebrew text."
+        };
+      case "obfuscated":
+        return {
+          rule: "SA-002",
+          level: context.install ? "critical" : "high",
+          title: "Machine-obfuscated code",
+          at: s.at,
+          message: `${s.names} names in the _0x… style that obfuscation tools produce${context.install ? ", in code that runs at install time" : ""}.`,
+          why: "Minifying makes code small. This makes it unreadable, and most npm malware is run through such a tool.",
+          mayBeFine: "Some commercial SDKs protect their code this way. An open-source package has no reason to."
+        };
+    }
+  });
+}
+
+// ---- Data flow -------------------------------------------------------------
+
+const LEAKS = L.ENV | L.DUMP | L.CRED;
+
+export function flowHits(flow: FlowResult, context: CodeContext): Hit[] {
+  const hits: Hit[] = [];
+  const install = context.install !== undefined;
+  const when = context.startup ? "every time Python starts" : install ? "at install time" : undefined;
+  const written = flow.urls.map((u) => u.url);
+  const add = (h: Hit) => hits.push(h);
+
+  for (const e of flow.events) {
+    switch (e.kind) {
+      case "eval":
+        add(evalHit(e, when, written));
+        break;
+      case "exec":
+        execHits(e, flow, context, when).forEach(add);
+        break;
+      case "load":
+        add({
+          rule: "SA-002",
+          level: install ? "high" : "medium",
+          title: "Loads code it downloaded",
+          at: e.at,
+          message: `Loads a module from a file that came from the network${when ? `, ${when}` : ""}.`,
+          why: "The code that runs is not in the package, so reviewing the package does not cover it.",
+          mayBeFine: "Plugin managers and tools with optional parts work like this."
+        });
+        break;
+      case "send": {
+        const hit = sendHit(e, flow, context, when);
+        if (hit) add(hit);
+        break;
+      }
+      case "remote-shell":
+        shellHits([{ kind: "reverse-shell" }], e.at, install ? "install" : "code").forEach(add);
+        break;
+      case "random-host":
+        add({
+          rule: "SA-005",
+          level: "notice",
+          title: "Makes up a host name",
+          at: e.at,
+          message: `Builds the host it connects to from the time or a random value: ${e.url}`,
+          why: "Malware generates host names so that blocking one address does not stop it.",
+          mayBeFine: "Load balancing across numbered servers looks the same."
+        });
+        break;
+      case "ip":
+        add(ipHit(e.host, e.at));
+        break;
+      case "copies-self":
+        add({
+          rule: "SA-004",
+          level: "notice",
+          title: "Copies itself",
+          at: e.at,
+          message: "Reads its own file and writes it somewhere else.",
+          why: "A program that spreads has to do this.",
+          mayBeFine: "Installers, single-file tools and code generators copy themselves too. This is a hint, not a verdict."
+        });
+        break;
+      case "edits-packages":
+        add({
+          rule: "SA-004",
+          level: "notice",
+          title: "Writes into another package",
+          at: e.at,
+          message: `Writes to ${e.path}`,
+          why: "Changing a package that is already installed is a way to stay after this one is removed.",
+          mayBeFine: "Patch tools and code generators such as ORMs do this openly."
+        });
+        break;
+      case "disguised":
+        add({
+          rule: "SA-002",
+          level: e.encoded ? "high" : "medium",
+          title: "Hides which function it calls",
+          at: e.at,
+          message: `Spells "${e.name}" ${e.encoded ? "in encoded form" : "in pieces"} before using it.`,
+          why: "The name is only hidden from people and scanners. The computer sees the same thing either way.",
+          mayBeFine: e.encoded ? "Hard to explain in honest code." : "A few libraries split a module name so that bundlers leave it alone."
+        });
+        break;
+      case "nested":
+        break;
+    }
+  }
+  for (const { url, at } of flow.urls) {
+    const host = hostOf(url);
+    if (host && isPublicIp(host)) add(ipHit(host, at));
+    else if (isCollector(url)) {
+      add({
+        rule: "SA-005",
+        level: "notice",
+        title: "Names a data-drop service",
+        at,
+        message: `Mentions ${host}, a service that accepts data from anyone.`,
+        why: "Stolen data is usually sent to services like this, because they need no server and leave no name.",
+        mayBeFine: "Notification and tunnel features use the same services on purpose."
+      });
+    }
+  }
+  if (install && !hits.some((h) => h.rule === "SA-001")) installDownload(flow, context, when as string).forEach(add);
+  if (flow.credentialKinds.length >= 3 && flow.networkCalls > 0 && !hits.some((h) => h.rule === "SA-003" && h.level !== "notice")) {
+    add({
+      rule: "SA-003",
+      level: inBundle(context) ? "notice" : "high",
+      title: "Collects many kinds of credentials",
+      at: flow.credentialKinds[0].at,
+      message: `Names ${flow.credentialKinds.length} kinds of stored secrets (${flow.credentialKinds.map((k) => k.kind).join(", ")}) in a file that also uses the network.`,
+      why: "One tool needs one login. Going through all of them is what a credential thief does. The path from one to the other was not traced.",
+      mayBeFine: "Security scanners and backup tools list the same places."
+    });
+  }
+  return hits;
+}
+
+function ipHit(host: string, at: number): Hit {
+  return {
+    rule: "SA-005",
+    level: "notice",
+    title: "Connects to a bare IP address",
+    at,
+    message: `Uses the address ${host} and not a host name.`,
+    why: "Services people rely on have names. A bare address is quick to set up and hard to trace to an owner.",
+    mayBeFine: "Examples, test data and lab equipment use bare addresses."
+  };
+}
+
+function evalHit(e: Extract<FlowEvent, { kind: "eval" }>, when: string | undefined, urls: string[]): Hit {
+  const remote = (e.mask & L.REMOTE) !== 0;
+  const decoded = (e.mask & L.DECODED) !== 0;
+  const packed = (e.mask & L.PAYLOAD) !== 0;
+  if (remote) {
+    return {
+      rule: "SA-002",
+      level: when || decoded || badDestination(urls) ? "critical" : "high",
+      title: "Runs code it gets from the network",
+      at: e.at,
+      message: `Passes ${decoded ? "decoded " : ""}data from a network response to ${e.sink}${when ? `, ${when}` : ""}.`,
+      why: "The code that runs is not in the package. Its author can serve something harmless to reviewers and something else to you.",
+      mayBeFine: "Remote-control and notebook tools run code they receive by design, and say so."
+    };
+  }
+  return {
+    rule: "SA-002",
+    level: packed || when ? "critical" : "high",
+    title: packed ? "Decodes a hidden program and runs it" : "Runs decoded text as code",
+    at: e.at,
+    message: `${packed ? "Text shipped in the package" : "Encoded data"} is decoded and passed to ${e.sink}${when ? `, ${when}` : ""}.`,
+    why: "Encoding code has one practical effect: people who read the package cannot see what it does.",
+    mayBeFine: packed ? "Some bundlers embed a worker or a polyfill like this. Decode it and read it." : "Tools that run code sent to them often receive it encoded."
+  };
+}
+
+function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, context: CodeContext, when: string | undefined): Hit[] {
+  const hits = shellHits(e.signs, e.at, context.install ? "install" : "code");
+  const urls = flow.urls.map((u) => u.url);
+  if (e.mask & L.PAYLOAD && e.steered) {
+    hits.push({
+      rule: "SA-002",
+      level: "critical",
+      title: "Runs an encoded command",
+      at: e.at,
+      message: `Decodes text shipped in the package and runs it as a command${when ? `, ${when}` : ""}.`,
+      why: "Encoding a command has one practical effect: people who read the package cannot see what it does.",
+      mayBeFine: "Hard to explain in honest code. Decode it and read it."
+    });
+  } else if (e.mask & L.DROPPED) {
+    const bad = badDestination(urls);
+    const expected = urls.some(isBinaryHost) && !bad;
+    hits.push({
+      rule: "SA-001",
+      level: bad ? "critical" : expected ? "notice" : when ? "high" : "medium",
+      title: "Downloads a file and runs it",
+      at: e.at,
+      message: `Saves a file from the network${bad ? ` (${bad})` : ""} and runs it${when ? `, ${when}` : ""}.`,
+      why: "What runs is not in the package, so reviewing the package does not cover it.",
+      mayBeFine: "Wrappers around native tools fetch their binary this way. Check the address and whether a checksum is verified."
+    });
+  } else if (e.mask & L.REMOTE && e.steered && e.shell) {
+    hits.push({
+      rule: "SA-005",
+      level: inBundle(context) ? "notice" : "high",
+      title: "Takes commands from the network",
+      at: e.at,
+      message: `Runs a command that came from a network response${when ? `, ${when}` : ""}.`,
+      why: "Whoever answers that request can run anything on your machine.",
+      mayBeFine: "Remote administration tools do this by design, and say so."
+    });
+  }
+  if (context.startup && hits.length === 0) {
+    hits.push({
+      rule: "SA-001",
+      level: "high",
+      title: "Starts a program whenever Python starts",
+      at: e.at,
+      message: "A .pth file starts another program, in every Python process, whether or not this package is imported.",
+      why: "It keeps running after you stop using the package, and nothing on screen shows it.",
+      mayBeFine: "Coverage and debugging tools hook in here, but they rarely need to start a program."
+    });
+  }
+  return hits;
+}
+
+/** Install code that both downloads and executes, where the two could not be tied together. */
+function installDownload(flow: FlowResult, context: CodeContext, when: string): Hit[] {
+  if (flow.networkCalls === 0 || flow.opensProcess.length === 0) return [];
+  const urls = flow.urls.map((u) => u.url).filter((u) => !isKnownInstaller(u));
+  const bad = badDestination(urls);
+  const usual = !bad && urls.some(isBinaryHost);
+  return [
+    {
+      rule: "SA-001",
+      level: bad ? "critical" : usual ? "notice" : "medium",
+      title: "Uses the network and starts programs while installing",
+      at: flow.opensProcess[0].at,
+      message: `This file makes network requests${bad ? ` to ${bad}` : ""} and starts programs ${when} (${context.install}).`,
+      why: INSTALL_WHY,
+      mayBeFine: "Packages with a native binary often download it while installing. Check the address and whether a checksum is verified."
+    }
+  ];
+}
+
+function sendHit(e: Extract<FlowEvent, { kind: "send" }>, flow: FlowResult, context: CodeContext, when: string | undefined): Hit | undefined {
+  const local = e.to.length > 0 && e.to.every((t) => /^([a-z]+:\/\/)?(localhost|127\.|\[?::1|0\.0\.0\.0)/i.test(t));
+  if (local) return undefined;
+  const bad = badDestination(e.to) ?? (e.to.every((t) => !/[a-z0-9]\.[a-z]/i.test(t)) ? badDestination(flow.urls.map((u) => u.url)) : undefined);
+  const dns = /^(dns|socket\.get)|^(nslookup|dig)/.test(e.sink);
+  const host = e.to.map((t) => hostOf(t)).find((h) => h !== undefined && /^[\w.-]+$/.test(h));
+  const place = bad ?? host ?? "an address the scan could not work out";
+  const suffix = when ? `, ${when}` : "";
+  const kinds = flow.credentialKinds.map((k) => k.kind);
+  if (e.mask & LEAKS) {
+    const what = e.mask & L.CRED ? `the contents of a credential file (${kinds.join(", ") || "read by a command"})` : "every environment variable";
+    if (e.mask & L.CRED && !(e.mask & (L.DUMP | L.ENV)) && host && kinds.length > 0 && kinds.every((k) => isHomeOf(k, host))) return undefined;
+    return {
+      rule: "SA-003",
+      level: "critical",
+      title: e.mask & L.CRED ? "Sends a credential file out" : "Sends the whole environment out",
+      at: e.at,
+      message: `Sends ${what} to ${place}${suffix}.`,
+      why: "Environment variables and key files hold logins for other services. Whoever receives them can use them.",
+      mayBeFine: "A few debugging and crash-report tools collect the environment, and should ask first."
+    };
+  }
+  if (e.mask & L.SECRET && (bad || e.secrets.length >= 3)) {
+    return {
+      rule: "SA-003",
+      level: bad ? "critical" : "high",
+      title: "Sends named secrets out",
+      at: e.at,
+      message: `Sends ${e.secrets.slice(0, 6).join(", ") || "a secret from the environment"} to ${place}${suffix}.`,
+      why: bad ? "A real service that needs your key does not collect it there." : "One request needs one key. Collecting several in one place is what a credential thief does.",
+      mayBeFine: "Tools that sync secrets between services do this on purpose."
+    };
+  }
+  if (e.mask & L.MACHINE && (when || bad)) {
+    return {
+      rule: "SA-003",
+      level: bad || dns ? "high" : "medium",
+      title: "Reports your machine",
+      at: e.at,
+      message: `Sends your user name, host name or network details to ${place}${dns ? " through a DNS lookup" : ""}${suffix}.`,
+      why: "This is how someone checks which companies installed a planted package before the real attack.",
+      mayBeFine: "Install statistics work like this. A package that collects them should say so."
+    };
+  }
+  if (e.mask & L.SELF) {
+    return {
+      rule: "SA-004",
+      level: "notice",
+      title: "Sends its own code out",
+      at: e.at,
+      message: `Reads its own file and sends it to ${place}${suffix}.`,
+      why: "Self-spreading code has to move itself to the next victim.",
+      mayBeFine: "Deployment tools upload themselves. This is a hint, not a verdict."
+    };
+  }
+  return undefined;
+}

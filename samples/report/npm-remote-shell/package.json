@@ -1,0 +1,6 @@
+{
+  "name": "sample-remote-shell",
+  "version": "1.0.0",
+  "description": "Inert sample. See samples/README.md.",
+  "private": true
+}

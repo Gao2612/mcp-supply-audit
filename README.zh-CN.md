@@ -1,0 +1,100 @@
+# mcp-supply-audit
+
+[English](README.md) | **简体中文**
+
+在安装一个 npm / PyPI 包或 MCP server **之前**，先看看它里面有什么。
+
+装一个包，就是让别人的代码用你的权限运行。AI 客户端又把这件事变成了随手一行：`npx -y some-mcp-server`。`mcp-supply-audit` 会把包下载下来，在内存里解开，读它的代码，然后告诉你哪几行像投毒、为什么。它从不安装，也从不执行包里的任何东西。
+
+```bash
+npx github:Gao2612/mcp-supply-audit npm:some-mcp-server
+```
+
+## 查什么
+
+每条结果都给出文件、行、列，查到了什么、为什么可疑，以及什么情况下它其实没问题。
+
+| 规则 | 查什么 | 最高级别 |
+| --- | --- | --- |
+| **SA-001** 安装期执行 | `preinstall` / `install` / `postinstall` 脚本、`setup.py`、包内自带的构建后端、`binding.gyp` 里的命令、`.pth` 文件，看它们有没有下载东西再运行。会顺着脚本查到它用到的文件 | critical |
+| **SA-002** 混淆载荷 | base64、hex 或压缩文本解码后执行；从网络拿代码来执行；把代码推到编辑器看不见的右边；用不可见字符藏数据；混淆工具处理过的代码；把函数名编码后再调用 | critical |
+| **SA-003** 密钥外发 | 整个环境变量、SSH 和云密钥、npm / PyPI token、浏览器数据、钱包，经请求、socket、DNS 查询或 `curl` 发出去 | critical |
+| **SA-004** 自传播 | 复制自己、改写别的已安装的包、发布包 | notice（只提示） |
+| **SA-005** 可疑网络 | 裸 IP、随机生成的域名、匿名收数据的服务、非官方 registry、直接从网址装的依赖、远程 shell | 远程 shell 为 critical，不安全的依赖地址为 high，其余基本只提示 |
+| **SA-006** 元数据异味 | 和知名包只差一个字母的名字、第一次出现的发布者、版本号跳变、以前的版本没有而这一版新增的安装脚本、突然丢失的构建签名 | high |
+
+代码规则跟踪的是数据流向，不是关键字。把 `process.env` 交给子进程没问题，把它放进请求体就有问题。把一个 API key 发给一个服务，是所有客户端的正常工作方式，所以不报。JavaScript / TypeScript 用 TypeScript 编译器解析，Python 用它自带的 `ast` 模块解析。
+
+### 评分
+
+满分 100。每条规则只按它最严重的一次扣一回分：critical 扣 80，high 扣 45，medium 扣 15。**notice 永远不扣分**：正常的部署、备份代码也会复制自己、也会连奇怪的地址，所以这些只当提示，不当结论。
+
+如果包里有读不了的代码（比如编译好的二进制），就**不给评分**，因为这时给高分等于替没人看过的部分作保。你用别的办法确认过那些文件后，可以加 `--accept-unread`。
+
+结果干净，只说明没发现这些特征，不能证明这个包安全。
+
+## 用法
+
+```bash
+mcp-supply-audit npm:chalk                       # npm 上的最新版
+mcp-supply-audit npm:chalk@5.3.0                 # 指定版本
+mcp-supply-audit pypi:requests==2.32.3           # PyPI：读一个 wheel 和源码包
+mcp-supply-audit ./cloned-mcp-server             # 本地目录
+mcp-supply-audit ./package-1.0.0.tgz             # 已经下载好的包
+
+mcp-supply-audit npm:some-server --format json --output report.json
+mcp-supply-audit npm:some-server --fail-on high  # 达到这个级别时退出码为 1
+```
+
+不写前缀时按 npm 查，可以用 `--ecosystem pypi` 改。需要 Node.js 20 或更新版本；读 Python 代码还需要 Python 3.8 或更新版本。在代理后面使用时，Node.js 22.21 或更新版本设置 `NODE_USE_ENV_PROXY=1` 后会走代理。
+
+### GitHub Action
+
+```yaml
+- uses: Gao2612/mcp-supply-audit@main
+  with:
+    target: "npm:some-mcp-server@1.4.2"
+    fail-on: "high"
+```
+
+目前还没有正式版本，所以示例跟的是 `main`。真要用在流水线里，请固定到某个 commit。
+
+## 和另外两个仓库的分工
+
+| 时机 | 工具 | 回答的问题 |
+| --- | --- | --- |
+| 安装之前 | **mcp-supply-audit** | 这个包是不是冲着害我来的？ |
+| 自己的代码 | [mcp-desktop-guard](https://github.com/Gao2612/mcp-desktop-guard) | 这个 Electron 应用或 MCP server 有没有别人能利用的漏洞？ |
+| 文档进来时 | [local-ai-ingestion-bench](https://github.com/Gao2612/local-ai-ingestion-bench) | 这条处理流程扛不扛得住恶意文档？ |
+
+## 它不做什么
+
+- **不是杀毒软件。** 没有特征库，也没有沙箱。查已知病毒请用 ClamAV 或 VirusTotal。
+- **不读依赖。** 报告会写明有几个直接依赖，不认识的请逐个查。
+- **只在单个文件内跟踪数据**，外加安装时会运行的那一串文件。在一个文件里读、从另一个文件里发，有可能漏掉。
+- **不读编译好的代码**，遇到时会说明，并且不给评分。
+- **用心的攻击者能绕过任何静态检查。** 它能抬高成本，抓住常见的手法。
+
+## 在真实的包上试过
+
+FIELD_RESULTS
+
+## 开发
+
+```bash
+git clone https://github.com/Gao2612/mcp-supply-audit.git
+cd mcp-supply-audit
+npm ci
+npm test            # 单元测试，包含全部样本
+npm run self-test   # 只跑样本，每个一行
+```
+
+[`samples/`](samples/README.md) 里有 16 个该报的包和 8 个不该报的包，全部无害。
+
+## 负责任地使用
+
+查到东西，是去读那段代码的理由，不是对方有恶意的证据。公开说某个包有问题之前，请先人工核对；确认是恶意包，请报告给 [npm](https://docs.npmjs.com/reporting-malware-in-an-npm-package) 或 [PyPI](https://pypi.org/security/)。
+
+## 开源协议
+
+[MIT](LICENSE)
