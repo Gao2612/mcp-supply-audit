@@ -1,4 +1,4 @@
-import { credentialKind, hostOf, isCollector, isKnownInstaller, isPublicIp, urlsIn } from "./places.js";
+import { credentialKind, hostOf, isCollector, isKnownInstaller, isPublicIp, SECRET_ENV, urlsIn } from "./places.js";
 
 export type ShellSign =
   | { kind: "pipe-to-shell"; known: boolean }
@@ -6,6 +6,10 @@ export type ShellSign =
   | { kind: "encoded-command" }
   | { kind: "reverse-shell" }
   | { kind: "sends-secrets"; what: string }
+  /** One named secret. `bad` when it goes to a place no service would use. */
+  | { kind: "sends-one-secret"; name: string; bad: boolean }
+  | { kind: "names-machine"; dns: boolean; bad: boolean }
+  | { kind: "installs-from-url"; url: string }
   | { kind: "publishes" }
   | { kind: "other-registry"; url: string };
 
@@ -20,26 +24,79 @@ const SUBSTITUTED = new RegExp(
 );
 const POWERSHELL = /\b(iex|invoke-expression)\b[^\n]{0,500}(downloadstring|\biwr\b|\birm\b|invoke-webrequest|invoke-restmethod)|(downloadstring|\biwr\b|\birm\b|invoke-webrequest|invoke-restmethod)[^\n]{0,500}\|\s*(iex|invoke-expression)\b/i;
 const LIVING_OFF_THE_LAND = /\b(mshta|regsvr32|rundll32)(\.exe)?\s+[^\n]{0,200}https?:|\bbitsadmin(\.exe)?\s[^\n]{0,200}\/transfer|\bcertutil(\.exe)?\s[^\n]{0,200}-urlcache/i;
-const SAVED = new RegExp(String.raw`\b${FETCH}\b[^\n;&|]{0,1000}?\s(?:-o|-O|--output|--output-document|-outfile|>)[\s=]*["']?([^\s"';&|]+)`, "i");
+/** Options that name the saved file: `-o x`, `-sLo x`, `-O x`, `--output=x`, `-OutFile x`, `> x`. */
+const SAVED = new RegExp(String.raw`\b${FETCH}\b[^\n;&|]{0,1000}?\s(?:-outfile|--output-document|--output|-[a-zA-Z]*[oO]|>)[\s=]*["']?(?!https?:)([^\s"';&|]+)`, "i");
+/** `wget URL` and `curl -O URL` save under the last part of the address. */
+const SAVED_AS_NAMED = /\b(?:wget\b|curl\b[^\n;&|]{0,1000}?\s(?:-[a-zA-Z]*O\b|--remote-name\b))[^\n;&|]{0,1000}?https?:\/\/[^\s"'?#;&|]*\/([^\s"'?#;&|/]+)/i;
+const STARTS = String.raw`(?:nohup|setsid|exec|sudo|start|open|call|Start-Process(?:\s+-FilePath)?|&)`;
 
-/** Reads a shell command as text. `where` it runs decides how much each sign weighs. */
+const REMOTE_SHELL = [
+  /\bnc(at)?\b[^\n|;]{0,200}\s-\w*[ec]\s+\S*(sh|cmd(\.exe)?)\b/i,
+  // A named pipe turns two one-way pipes into a two-way channel.
+  /\bmk(?:fifo|nod)\b[^\n]{0,300}\b(?:ba|z|k)?sh\b[^\n]{0,100}\|\s*(?:nc|ncat|netcat|telnet|openssl\s+s_client)\b/i,
+  /\bmkfifo\b[^\n]{0,300}\b(?:nc|ncat|netcat|telnet)\b[^\n]{0,200}\|\s*\S*(?:ba|z|k)?sh\b/i,
+  /\bsocat\b[^\n]{0,300}\bexec:["']?\S*(?:ba|z|k)?sh\b/i,
+  /\b(?:perl|ruby|php)\b[^\n]{0,40}\s-\w*[er]\w*\s[^\n]{0,400}(?:socket|fsockopen|TCPSocket)[^\n]{0,600}\/bin\/(?:ba)?sh\b/i
+];
+
+function runsWhatItSaved(text: string, how: RegExp): boolean {
+  const saved = how.exec(text);
+  const name = saved && escape(saved[1].replace(/^.*[/\\]/, ""));
+  if (!saved || !name) return false;
+  const after = text.slice(saved.index + saved[0].length);
+  return new RegExp(String.raw`(?:chmod\s+\S+\s+\S*|(?:${RUNNER}|${STARTS})\s+(?:-\w+\s+)*["']?\S*|[;&|\n]\s*(?:\S*[/\\])?)${name}(?![\w.])`, "i").test(after);
+}
+
+const CALLS_OUT = /\b(?:curl|wget|nslookup|dig|host|ping|nc|ncat|iwr|irm|invoke-webrequest|invoke-restmethod)\b/i;
+/** `$(uname -s)` in a download address picks the right build. The user and host names have no such use. */
+const MACHINE_NAMES = /(?:\$\(|`)\s*(?:whoami|hostname|id(?!\s+-)|uname\s+-[an]\b|cat\s+\/etc\/(?:hostname|passwd))|\$\{?(?:HOSTNAME|env:(?:USERNAME|COMPUTERNAME))\b|%(?:USERNAME|COMPUTERNAME)%/i;
+
+/** What single commands send, beyond whole files and the whole environment. */
+function sentBy(text: string): ShellSign[] {
+  const signs: ShellSign[] = [];
+  for (const line of text.split(/\n|&&|\|\||;/)) {
+    if (!CALLS_OUT.test(line)) continue;
+    const bad = badDestination([line]) !== undefined;
+    if (MACHINE_NAMES.test(line)) signs.push({ kind: "names-machine", dns: /\b(?:nslookup|dig|host|ping)\b/i.test(line), bad });
+    // A key in a header or as the login is how a service is called. In the address or the body it is cargo.
+    const cargo = line.replace(/\s(?:-H|--header|-u|--user|--oauth2-bearer|--proxy-user)[\s=]*(?:"[^"]*"|'[^']*'|\S+)/g, " ").replace(/:\/\/[^/\s"'@]*@/g, "://");
+    for (const m of cargo.matchAll(/\$\{?(?:env:)?([A-Za-z_]\w*)|%([A-Za-z_]\w*)%/g)) {
+      const name = m[1] ?? m[2];
+      if (!SECRET_ENV.test(name) || /TELEGRAM|DISCORD|SLACK|WEBHOOK|(^|_)BOT(_|$)/i.test(name)) continue;
+      signs.push({ kind: "sends-one-secret", name, bad });
+      break;
+    }
+  }
+  return signs;
+}
+
+const FROM_URL = [
+  /\b(?:npm|pnpm|yarn|bun)\s+(?:-\S+\s+){0,5}(?:i|install|add|exec|x|dlx)\s+(?:-\S+\s+){0,10}["']?(https?:\/\/[^\s"'&|;]+)/i,
+  /\b(?:npx|bunx|pnpx|uvx)\s+(?:-\S+\s+){0,10}["']?(https?:\/\/[^\s"'&|;]+)/i,
+  /\bpip[\d.]*\s+install\s+(?:-\S+\s+){0,10}["']?(https?:\/\/[^\s"'&|;]+)/i
+];
+
+const WINDOW = 20_000;
+
+/** Reads a shell command as text. Where it runs decides how much each sign weighs. */
 export function readShell(command: string): ShellSign[] {
-  const text = command.slice(0, 20_000).replace(/\\\r?\n/g, " ");
+  // Filler must not push the rest out of sight, so very long words are cut and long texts are read in overlapping pieces.
+  const text = (command.length > WINDOW ? command.replace(/[^\s;&|]{2000,}/g, (w) => w.slice(0, 500) + w.slice(-500)) : command).replace(/\\\r?\n/g, " ");
+  if (text.length <= WINDOW) return readPiece(text);
+  const signs = new Map<string, ShellSign>();
+  for (let at = 0; at < Math.min(text.length, 2_000_000); at += WINDOW - 5000) for (const s of readPiece(text.slice(at, at + WINDOW))) signs.set(JSON.stringify(s), s);
+  return [...signs.values()];
+}
+
+function readPiece(text: string): ShellSign[] {
   const signs: ShellSign[] = [];
   if (PIPE.test(text) || SUBSTITUTED.test(text) || POWERSHELL.test(text)) {
     const urls = urlsIn(text);
     signs.push({ kind: "pipe-to-shell", known: urls.length > 0 && urls.every(isKnownInstaller) });
   } else if (LIVING_OFF_THE_LAND.test(text)) {
     signs.push({ kind: "download-and-run" });
-  } else {
-    const saved = SAVED.exec(text);
-    if (saved) {
-      const name = escape(saved[1].replace(/^.*[/\\]/, ""));
-      const after = text.slice(saved.index + saved[0].length);
-      if (name && new RegExp(String.raw`(?:chmod\s+\S+\s+\S*|${RUNNER}\s+(?:-\w+\s+)*\S*|[;&|\n]\s*(?:\S*[/\\])?)${name}(?![\w.])`, "i").test(after)) {
-        signs.push({ kind: "download-and-run" });
-      }
-    }
+  } else if (runsWhatItSaved(text, SAVED) || runsWhatItSaved(text, SAVED_AS_NAMED)) {
+    signs.push({ kind: "download-and-run" });
   }
   if (
     /\bbase64\s+(?:-d|-D|--decode)\b[^|\n]{0,500}\|\s*(?:\w+\s*\|\s*)?(?:sudo\s+)?(?:ba|z|da)?sh\b/i.test(text) ||
@@ -50,7 +107,7 @@ export function readShell(command: string): ShellSign[] {
     signs.push({ kind: "encoded-command" });
   }
   // Scripts also probe a port of their own with /dev/tcp, so a shell or a two-way channel has to be tied to it.
-  if (/(?:\b(?:ba|z|k)?sh\b[^\n|;]{0,100}[<>]&?\s*|\bexec\s+\d*<>\s*)["']?\/dev\/(tcp|udp)\/(?!localhost|127\.)[^\s/]+\/\S+/.test(text) || /\bnc(at)?\b[^\n|;]{0,200}\s-\w*[ec]\s+\S*(sh|cmd(\.exe)?)\b/i.test(text)) signs.push({ kind: "reverse-shell" });
+  if (/(?:\b(?:ba|z|k)?sh\b[^\n|;]{0,100}[<>]&?\s*|\bexec\s+\d*<>\s*)["']?\/dev\/(tcp|udp)\/(?!localhost|127\.)[^\s/]+\/\S+/.test(text) || REMOTE_SHELL.some((r) => r.test(text))) signs.push({ kind: "reverse-shell" });
 
   const sends = new RegExp(String.raw`\b(?:curl|wget|nc|ncat|scp|rsync|invoke-webrequest|iwr)\b`, "i").test(text);
   if (sends) {
@@ -59,6 +116,9 @@ export function readShell(command: string): ShellSign[] {
     if (uploads && paths.length > 0) signs.push({ kind: "sends-secrets", what: paths[0] as string });
     else if (/(^|[;&|(]\s*|\$\()(env|printenv|export -p)\s*(\||\))[^\n]*/.test(text) && uploads) signs.push({ kind: "sends-secrets", what: "every environment variable" });
   }
+  if (!signs.some((s) => s.kind === "sends-secrets")) signs.push(...sentBy(text));
+  const fromUrl = FROM_URL.map((r) => r.exec(text)?.[1]).find((u) => u !== undefined);
+  if (fromUrl) signs.push({ kind: "installs-from-url", url: fromUrl });
   if (/\b(npm|pnpm|yarn|bun)\s+(?:--?\S+\s+)*publish\b|\btwine\s+upload\b|\b(uv|poetry|flit|hatch)\s+publish\b/i.test(text)) signs.push({ kind: "publishes" });
   const registry = /(?:--registry|--index-url|--extra-index-url|-i|registry\s+set|set\s+registry)[\s=]+["']?(https?:\/\/[^\s"']+)/i.exec(text);
   if (registry && !isUsualRegistry(registry[1])) signs.push({ kind: "other-registry", url: registry[1] });

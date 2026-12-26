@@ -4,7 +4,7 @@ import { Analysis, Analyzer } from "./code/analyzer.js";
 import { FlowResult } from "./code/flow.js";
 import { readShell } from "./code/shell.js";
 import { readText } from "./code/text.js";
-import { installSurface, packageJson, Reached } from "./install.js";
+import { entryFiles, installSurface, loadedFiles, packageJson, Reached } from "./install.js";
 import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
 import { Loaded, loadTarget } from "./package/load.js";
 import { CodeContext, flowHits, Hit, shellFileHits, shellHits, textHits } from "./rules.js";
@@ -65,7 +65,8 @@ export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise
   if (dependencies > 1) notes.push(`Its ${dependencies} direct dependencies were not read. Each one can be audited the same way.`);
   if (filesRead === 0) notes.push("No code was found to read.");
 
-  const graded = filesRead > 0 && (unread.length === 0 || options.acceptUnread === true);
+  // A hook such as `curl ... | sh` is code too, even when the package ships no file of its own.
+  const graded = (filesRead > 0 || findings.some((f) => f.level !== "notice")) && (unread.length === 0 || options.acceptUnread === true);
   const merged = merge(findings);
   return {
     tool: "mcp-supply-audit",
@@ -148,6 +149,7 @@ class TreeAudit {
     }
     this.report(dependencyHits(this.tree), "package.json", this.text("package.json"));
     const native: string[] = [];
+    const loaded = this.loadedByCode();
     for (const [path, file] of this.tree.files) {
       const reason = surface.reachable.get(path);
       if (/(^|\/)(\.npmrc|pip\.conf)$/.test(path)) this.report(registryConfigHits(this.text(path)), path, this.text(path));
@@ -156,7 +158,7 @@ class TreeAudit {
       } else if (NATIVE_SOURCE.test(path)) {
         native.push(path);
       } else {
-        const lang = languageOf(path, file.data, reason !== undefined);
+        const lang = languageOf(path, file.data, reason !== undefined || loaded.has(path));
         if (lang) await this.file(path, lang, reason);
       }
     }
@@ -169,8 +171,28 @@ class TreeAudit {
     return { findings: this.findings, unread: this.unread, filesRead: this.filesRead };
   }
 
+  /** Entry points and files that other files load, when their names do not say that they are code. */
+  private loadedByCode(): Set<string> {
+    const found = entryFiles(this.tree);
+    for (const [path, { data }] of this.tree.files) {
+      if (JS.test(path) && data.length < 5_000_000) for (const f of loadedFiles(this.tree, path, data.toString("latin1"))) found.add(f);
+    }
+    return found;
+  }
+
+  private last = { path: "", text: "" };
+
+  /** The findings of one file follow each other, so its text is kept until the next one is asked for. */
   private text(path: string): string {
-    return (this.tree.files.get(path)?.data.toString("utf8") ?? "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+    if (this.last.path !== path) this.last = { path, text: this.decode(path) };
+    return this.last.text;
+  }
+
+  private decode(path: string): string {
+    const data = this.tree.files.get(path)?.data ?? Buffer.alloc(0);
+    // PowerShell scripts are often saved as UTF-16.
+    if (data[0] === 0xff && data[1] === 0xfe) return data.toString("utf16le", 2).replace(/\r\n?/g, "\n");
+    return data.toString("utf8").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   }
 
   private label(path: string): string {
@@ -179,7 +201,7 @@ class TreeAudit {
 
   private async file(path: string, lang: "js" | "py" | "sh", reason: Reached | undefined): Promise<void> {
     const source = this.text(path);
-    const context: CodeContext = { install: reason?.why, indirect: reason?.direct === false, size: source.length };
+    const context: CodeContext = { install: reason?.why, indirect: reason?.direct === false, startup: reason?.startup, size: source.length };
     this.filesRead++;
     if (lang === "sh") return this.report(shellFileHits(source, context), path, source);
     this.report(textHits(readText(source), context), path, source);
@@ -217,14 +239,14 @@ class TreeAudit {
 }
 
 function languageOf(path: string, data: Buffer, reachable: boolean): "js" | "py" | "sh" | undefined {
-  if (/\.d\.[cm]?ts$/i.test(path)) return undefined;
+  if (/\.d\.[cm]?ts$/i.test(path) && !reachable) return undefined;
   if (JS.test(path)) return "js";
   if (PY.test(path)) return "py";
   if (SHELL.test(path)) return "sh";
   const shebang = /^#!.*?\b(node|bun|deno|python[\d.]*|(?:ba|z|da)?sh)\b/.exec(data.toString("latin1", 0, 200))?.[1];
   if (shebang) return shebang.startsWith("python") ? "py" : shebang.endsWith("sh") ? "sh" : "js";
-  // Something that runs at install time under another extension is still code.
-  return reachable && !data.subarray(0, 8000).includes(0) && !/\.(json|md|txt|ya?ml|toml|gyp|html|css|map)$/i.test(path) ? "js" : undefined;
+  // Something that runs under another extension is still code.
+  return reachable && !data.subarray(0, 8000).includes(0) && !/\.(json|md|txt|ya?ml|toml|gyp|html|css|scss|sass|less|svg|graphql|vue|svelte|map)$/i.test(path) ? "js" : undefined;
 }
 
 function isCompiled(path: string, data: Buffer): boolean {
@@ -240,14 +262,32 @@ function isCompiled(path: string, data: Buffer): boolean {
 export function locate(hit: Hit, file: string, source: string): Finding {
   const { at, ...rest } = hit;
   if (at < 0) return { ...rest, file, line: 0, column: 0, snippet: "" };
-  const start = source.lastIndexOf("\n", at - 1) + 1;
+  const { line, start } = lineAt(source, at);
   const end = source.indexOf("\n", at);
   const column = at - start;
-  const line = source.slice(0, start).split("\n").length;
   const from = Math.max(0, column - 60);
   const text = source.slice(start, end < 0 ? undefined : end);
   const shown = text.slice(from, from + 220).replace(/\s+/g, " ").trim();
   return { ...rest, file, line, column: column + 1, snippet: `${from > 0 ? "…" : ""}${shown}${from + 220 < text.length ? "…" : ""}` };
+}
+
+let lines: { source: string; starts: number[] } = { source: "", starts: [0] };
+
+/** Findings come file by file, so the line starts of one file are worked out once. */
+function lineAt(source: string, at: number): { line: number; start: number } {
+  if (lines.source !== source) {
+    const starts = [0];
+    for (let i = source.indexOf("\n"); i >= 0; i = source.indexOf("\n", i + 1)) starts.push(i + 1);
+    lines = { source, starts };
+  }
+  let low = 0;
+  let high = lines.starts.length - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (lines.starts[mid] <= at) low = mid;
+    else high = mid - 1;
+  }
+  return { line: low + 1, start: lines.starts[low] };
 }
 
 /** Keeps the first of each kind per file, worst first. */

@@ -94,9 +94,12 @@ export function dependencyHits(tree: PackageTree): Hit[] {
   for (const group of ["dependencies", "optionalDependencies"]) {
     const list = manifest[group];
     if (typeof list !== "object" || list === null) continue;
+    const places = new Map<string, number>();
+    const from = Math.max(0, source.indexOf(`"${group}"`));
+    for (const m of source.slice(from).matchAll(/"([^"\\]{1,214})"\s*:/g)) if (!places.has(m[1])) places.set(m[1], from + m.index);
     for (const [name, spec] of Object.entries(list as Record<string, unknown>)) {
       if (typeof spec !== "string") continue;
-      const at = Math.max(0, source.indexOf(`"${name}"`, Math.max(0, source.indexOf(`"${group}"`))));
+      const at = places.get(name) ?? 0;
       const like = lookalike(name, "npm");
       if (like && !Object.hasOwn(list, like)) {
         hits.push({

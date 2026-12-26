@@ -80,6 +80,36 @@ export function shellHits(signs: ShellSign[], at: number, where: "install" | "co
       case "sends-secrets":
         add("SA-003", "critical", "Sends secrets with a command", `A command reads ${s.what} and sends it over the network, ${during}.`, "Keys that leave the machine can be used by anyone who receives them.", "Hard to explain in a package. Treat it as hostile until you know better.");
         break;
+      case "sends-one-secret":
+        add(
+          "SA-003",
+          s.bad ? "critical" : weigh("high", "notice", "notice"),
+          "Sends a named secret with a command",
+          `A command puts $${s.name} into a request, ${during}.`,
+          "Keys that leave the machine can be used by anyone who receives them. Installing a package needs none.",
+          "Some services take their key in the address. That belongs in a program you start, not in an install step."
+        );
+        break;
+      case "names-machine":
+        add(
+          "SA-003",
+          s.bad ? "high" : weigh(s.dns ? "high" : "medium", "notice", "notice"),
+          "Reports your machine",
+          `A command sends your user or host name out${s.dns ? " in a DNS lookup" : ""}, ${during}.`,
+          "This is how someone checks which companies installed a planted package before the real attack.",
+          "Install statistics work like this. A package that collects them should say so."
+        );
+        break;
+      case "installs-from-url":
+        add(
+          "SA-001",
+          weigh(isBinaryHost(s.url) && !/^http:/i.test(s.url) ? "medium" : "high", "notice", "notice"),
+          "Installs a package from a plain web address",
+          `Installs ${s.url.slice(0, 200)}, ${during}.`,
+          "That package skips the registry, can change at any time, and runs its own install scripts.",
+          "Teams sometimes install a patched build this way."
+        );
+        break;
       case "publishes":
         add("SA-004", "notice", "Publishes packages", `Runs a publish command, ${during}.`, "Self-spreading packages use the victim's login to publish infected versions of the victim's own packages.", "Release tools do this for a living, and maintainers often ship their own release script.");
         break;
@@ -96,7 +126,9 @@ export function shellFileHits(source: string, context: CodeContext): Hit[] {
   const hits: Hit[] = [];
   let at = 0;
   for (const line of source.split("\n")) {
-    if (line.length < 5000 && !/^\s*(#|::|rem\b|echo\b|Write-Host\b|printf\b)/i.test(line)) hits.push(...shellHits(readShell(line), at, context.install ? "install" : "script"));
+    // What a script prints is not what it runs. A second command on the same line is.
+    const runs = line.replace(/^\s*(?:echo|Write-Host|printf)\b(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^;&|"'])*/i, "");
+    if (runs !== "" && !/^\s*(#|::|rem\b)/i.test(line)) hits.push(...shellHits(readShell(runs), at, context.install ? "install" : "script"));
     at += line.length + 1;
   }
   // Saving on one line and running on the next is the usual form, so read the file as a whole too.
