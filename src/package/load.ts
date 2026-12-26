@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Ecosystem, PackageFile, PackageTree, RegistryFacts } from "../types.js";
+import { Ecosystem, PackageFile, PackageTree, RegistryFacts, UnreadFile } from "../types.js";
 import { LIMITS, unpack } from "./archive.js";
 import { fetchNpm, fetchPypi } from "./registry.js";
 
@@ -36,7 +36,10 @@ export async function loadTarget(target: string, fallback: Ecosystem = "npm"): P
 }
 
 function loadLocal(target: string): Loaded {
-  if (fs.statSync(target).isDirectory()) return { target, trees: [treeFromDirectory(target)], notes: [] };
+  if (fs.statSync(target).isDirectory()) {
+    const { tree, skipped } = treeFromDirectory(target);
+    return { target, trees: [tree], notes: skipped.length > 0 ? [`Did not look into ${skipped.join(", ")}, which hold other packages or generated files.`] : [] };
+  }
   return { target, trees: [treeFromArchive(path.basename(target), fs.readFileSync(target))], notes: [] };
 }
 
@@ -50,24 +53,53 @@ export function treeFromArchive(name: string, data: Buffer): PackageTree {
   return { source: name, ecosystem: ecosystemOf(files, wheel), local: false, files, tooLarge: tooLarge.map(strip) };
 }
 
-function treeFromDirectory(root: string): PackageTree {
+function treeFromDirectory(root: string): { tree: PackageTree; skipped: string[] } {
   const files = new Map<string, PackageFile>();
   const tooLarge: string[] = [];
+  const unread: UnreadFile[] = [];
+  const skipped = new Set<string>();
+  const top = fs.realpathSync(root);
+  const read = (full: string, rel: string): void => {
+    if (files.size >= LIMITS.entries) throw new Error(`the directory holds more than ${LIMITS.entries} files`);
+    try {
+      if (fs.statSync(full).size > LIMITS.file) tooLarge.push(rel);
+      else files.set(rel, { path: rel, data: fs.readFileSync(full) });
+    } catch {
+      unread.push({ file: rel, reason: "unreadable" });
+    }
+  };
   const walk = (dir: string): void => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      if (dir === root) throw err;
+      unread.push({ file: path.relative(root, dir).split(path.sep).join("/"), reason: "unreadable" });
+      return;
+    }
+    for (const entry of entries) {
       const full = path.join(dir, entry.name);
       const rel = path.relative(root, full).split(path.sep).join("/");
       if (entry.isDirectory()) {
-        if (!SKIPPED_DIRS.has(entry.name)) walk(full);
+        if (SKIPPED_DIRS.has(entry.name)) skipped.add(entry.name);
+        else walk(full);
       } else if (entry.isFile()) {
-        if (files.size >= LIMITS.entries) throw new Error(`the directory holds more than ${LIMITS.entries} files`);
-        if (fs.statSync(full).size > LIMITS.file) tooLarge.push(rel);
-        else files.set(rel, { path: rel, data: fs.readFileSync(full) });
+        read(full, rel);
+      } else if (entry.isSymbolicLink()) {
+        let real: string;
+        try {
+          real = fs.realpathSync(full);
+        } catch {
+          continue; // Leads nowhere, or in a circle.
+        }
+        // Nothing outside the directory is opened. A linked directory inside it is read where it really is.
+        if (real !== top && !real.startsWith(top + path.sep)) unread.push({ file: rel, reason: "outside-link" });
+        else if (fs.statSync(real).isFile()) read(real, rel);
       }
     }
   };
   walk(root);
-  return { source: root, ecosystem: ecosystemOf(files, false), local: true, files, tooLarge };
+  return { tree: { source: root, ecosystem: ecosystemOf(files, false), local: true, files, tooLarge, unread }, skipped: [...skipped].sort() };
 }
 
 function ecosystemOf(files: Map<string, PackageFile>, wheel: boolean): PackageTree["ecosystem"] {

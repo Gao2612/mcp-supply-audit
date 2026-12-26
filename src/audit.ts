@@ -164,7 +164,8 @@ class TreeAudit {
     if (native.length > 0 && (this.tree.files.has("binding.gyp") || (this.tree.ecosystem === "pypi" && !/\.whl$/.test(this.tree.source)))) {
       this.unread.push({ file: `${this.label(native[0])}${native.length > 1 ? ` and ${native.length - 1} more` : ""}`, reason: "native-source" });
     }
-    for (const path of this.tree.tooLarge) if (JS.test(path) || PY.test(path)) this.unread.push({ file: this.label(path), reason: "too-large" });
+    this.unread.push(...(this.tree.unread ?? []).map((u) => ({ ...u, file: this.label(u.file) })));
+    for (const path of this.tree.tooLarge) if (JS.test(path) || PY.test(path) || SHELL.test(path)) this.unread.push({ file: this.label(path), reason: "too-large" });
     return { findings: this.findings, unread: this.unread, filesRead: this.filesRead };
   }
 
