@@ -44,7 +44,12 @@ export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise
   const notes = [...loaded.notes];
   const excluded = (options.exclude ?? []).map((e) => e.replace(/^\.\/|\/+$/g, "")).filter((e) => e !== "");
   if (excluded.length > 0) notes.push(`Left out as asked: ${printable(excluded.join(", "))}.`);
-  for (const tree of loaded.trees) for (const path of tree.files.keys()) if (excluded.some((e) => path === e || path.startsWith(`${e}/`))) tree.files.delete(path);
+  const isExcluded = (path: string) => excluded.some((e) => path === e || path.startsWith(`${e}/`));
+  for (const tree of loaded.trees) {
+    for (const path of tree.files.keys()) if (isExcluded(path)) tree.files.delete(path);
+    tree.tooLarge = tree.tooLarge.filter((path) => !isExcluded(path));
+    tree.unread = tree.unread?.filter((u) => !isExcluded(u.file));
+  }
   let filesRead = 0;
   try {
     for (const tree of loaded.trees) {

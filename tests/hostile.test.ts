@@ -119,9 +119,11 @@ test("links on disk are followed inside the directory and reported when they lea
     r = await auditTarget(dir);
     assert.deepEqual(r.unread, [{ file: "etc", reason: "outside-link" }]);
     assert.equal(r.summary.grade, "N/A");
-    fs.mkdirSync(path.join(dir, "node_modules"));
+    assert.deepEqual((await auditTarget(dir, { exclude: ["etc"] })).unread, []);
+    fs.symlinkSync("/usr/lib", path.join(dir, "node_modules"));
     r = await auditTarget(dir);
     assert.ok(r.notes.some((n) => /Did not look into node_modules/.test(n)));
+    assert.equal(r.unread.length, 1);
   });
 });
 

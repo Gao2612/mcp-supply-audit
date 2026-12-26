@@ -38,7 +38,7 @@ export async function loadTarget(target: string, fallback: Ecosystem = "npm"): P
 function loadLocal(target: string): Loaded {
   if (fs.statSync(target).isDirectory()) {
     const { tree, skipped } = treeFromDirectory(target);
-    return { target, trees: [tree], notes: skipped.length > 0 ? [`Did not look into ${skipped.join(", ")}, which hold other packages or generated files.`] : [] };
+    return { target, trees: [tree], notes: skipped.length > 0 ? [`Did not look into ${skipped.join(", ")}. ${skipped.length > 1 ? "They hold" : "It holds"} other packages or generated files.`] : [] };
   }
   return { target, trees: [treeFromArchive(path.basename(target), fs.readFileSync(target))], notes: [] };
 }
@@ -85,6 +85,8 @@ function treeFromDirectory(root: string): { tree: PackageTree; skipped: string[]
         else walk(full);
       } else if (entry.isFile()) {
         read(full, rel);
+      } else if (entry.isSymbolicLink() && SKIPPED_DIRS.has(entry.name)) {
+        skipped.add(entry.name);
       } else if (entry.isSymbolicLink()) {
         let real: string;
         try {
