@@ -24,9 +24,18 @@ export const LIMITS = {
 /** Unpacks in memory. Nothing is written to disk, so hostile paths and links have nothing to act on. */
 export function unpack(name: string, data: Buffer): Unpacked {
   if (data.subarray(0, 2).equals(Buffer.from([0x50, 0x4b]))) return unzip(data);
-  if (data[0] === 0x1f && data[1] === 0x8b) return untar(zlib.gunzipSync(data, { maxOutputLength: LIMITS.total }));
+  if (data[0] === 0x1f && data[1] === 0x8b) return untar(inflate(() => zlib.gunzipSync(data, { maxOutputLength: LIMITS.total })));
   if (data.length > 262 && data.toString("latin1", 257, 262) === "ustar") return untar(data);
   throw new Error(`${name} is not a .tgz, .tar.gz, .whl or .zip archive`);
+}
+
+function inflate(run: () => Buffer): Buffer {
+  try {
+    return run();
+  } catch (err) {
+    if ((err as { code?: string }).code === "ERR_BUFFER_TOO_LARGE") throw new Error("the archive unpacks to more than the size limit");
+    throw new Error("the archive is damaged");
+  }
 }
 
 function untar(tar: Buffer): Unpacked {
@@ -113,7 +122,7 @@ function unzip(zip: Buffer): Unpacked {
       continue;
     }
     // The declared size is only a claim, so the real output is capped as well.
-    add(out, path, () => (method === 0 ? raw : zlib.inflateRawSync(raw, { maxOutputLength: LIMITS.file })), size);
+    add(out, path, () => (method === 0 ? raw : inflate(() => zlib.inflateRawSync(raw, { maxOutputLength: LIMITS.file }))), size);
   }
   return out;
 }

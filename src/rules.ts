@@ -33,6 +33,8 @@ export interface Hit {
 export interface CodeContext {
   /** Why this code runs at install time, when it does. */
   install?: string;
+  /** Only used by a file that the install hook runs. */
+  indirect?: boolean;
   /** Runs every time Python starts. */
   startup?: boolean;
   /** Length of the file. */
@@ -371,7 +373,7 @@ function installDownload(flow: FlowResult, context: CodeContext, when: string): 
   return [
     {
       rule: "SA-001",
-      level: bad ? "critical" : usual ? "notice" : "medium",
+      level: bad ? "critical" : usual || context.indirect ? "notice" : "medium",
       title: "Uses the network and starts programs while installing",
       at: flow.opensProcess[0].at,
       message: `This file makes network requests${bad ? ` to ${bad}` : ""} and starts programs ${when} (${context.install}).`,

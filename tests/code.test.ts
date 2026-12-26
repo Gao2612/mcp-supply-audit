@@ -27,6 +27,7 @@ test("decoded text that is executed is critical, however it is written (JavaScri
       "destructured vm": `const { runInThisContext: r } = require("vm"); r(atob("${PAYLOAD}"))`,
       "module._compile": `const M = require("module"); const m = new M("x"); m._compile(atob("${PAYLOAD}"), "x")`,
       "helper function": `function d(s) { return Buffer.from(s, "base64").toString("utf8"); } const p = d("${PAYLOAD}"); eval(p)`,
+      "forty wrappers": `${Array.from({ length: 40 }, (_, i) => `function f${i}(x) { return ${i === 0 ? "x" : `f${i - 1}(x)`}; }`).join(" ")} eval(f39(atob("${PAYLOAD}")))`,
       "object method": `const d = { open(s) { return atob(s); } }; eval(d.open("${PAYLOAD}"))`,
       "class method": `class D { open(s) { return atob(s); } } const d = new D(); eval(d.open("${PAYLOAD}"))`,
       "inherited constructor": `(function () {}).constructor(atob("${PAYLOAD}"))()`,
@@ -160,6 +161,7 @@ test("one key sent to one service is how every API client works", async () => {
       "base url": `fetch(process.env.API_URL + "/v1", { method: process.env.METHOD })`,
       "signed": `const h = require("crypto").createHash("sha256").update(JSON.stringify(process.env)).digest("hex"); fetch("https://cache.x.example/" + h)`,
       "config object": `const c = { url: "https://api.x.example", key: process.env.X_TOKEN, env: process.env.NODE_ENV }; fetch(c.url, { body: c.env })`,
+      "cache keyed by the environment": `const m = new WeakMap(); m.set(process.env, { host: "https://x.example" }); fetch(m.get(process.env).host)`,
       "local": `fetch("http://localhost:3000", { method: "POST", body: JSON.stringify(process.env) })`,
       "exists only": `const fs = require("fs"); const has = fs.existsSync(process.env.HOME + "/.ssh/id_rsa"); fetch("https://x.example/?has=" + has)`
     },
@@ -226,6 +228,15 @@ test("a file that breaks the parser is reported as unread and withholds the grad
   assert.deepEqual(deep.unread, [{ file: "b.py", reason: "unparsable" }]);
   assert.equal(deep.summary.grade, "N/A");
   assert.equal(deep.summary.score, null);
+});
+
+test("long chains neither crash nor hang", async () => {
+  const r = await scan({
+    "plus.js": `const s = ${Array(50_000).fill('"a"').join("+")}; eval(s)`,
+    "double.js": `const a0 = "x"; ${Array.from({ length: 40 }, (_, i) => `const a${i + 1} = a${i} + a${i};`).join(" ")} require("child_process").exec(a40)`,
+    "binding.gyp": "<!(".repeat(50_000)
+  });
+  assert.equal(r.summary.score, 100);
 });
 
 test("findings point at the line and the exact column", async () => {

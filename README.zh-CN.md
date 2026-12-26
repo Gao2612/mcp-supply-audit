@@ -44,6 +44,7 @@ mcp-supply-audit ./package-1.0.0.tgz             # 已经下载好的包
 
 mcp-supply-audit npm:some-server --format json --output report.json
 mcp-supply-audit npm:some-server --fail-on high  # 达到这个级别时退出码为 1
+mcp-supply-audit . --exclude test/fixtures       # 跳过某个路径，报告里会写明
 ```
 
 不写前缀时按 npm 查，可以用 `--ecosystem pypi` 改。需要 Node.js 20 或更新版本；读 Python 代码还需要 Python 3.8 或更新版本。在代理后面使用时，Node.js 22.21 或更新版本设置 `NODE_USE_ENV_PROXY=1` 后会走代理。
@@ -77,7 +78,7 @@ mcp-supply-audit npm:some-server --fail-on high  # 达到这个级别时退出�
 
 ## 在真实的包上试过
 
-FIELD_RESULTS
+真实包上的结果正在这个 PR 里整理。
 
 ## 开发
 

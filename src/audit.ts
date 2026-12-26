@@ -4,7 +4,7 @@ import { Analysis, Analyzer } from "./code/analyzer.js";
 import { FlowResult } from "./code/flow.js";
 import { readShell } from "./code/shell.js";
 import { readText } from "./code/text.js";
-import { installSurface, packageJson } from "./install.js";
+import { installSurface, packageJson, Reached } from "./install.js";
 import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
 import { Loaded, loadTarget } from "./package/load.js";
 import { CodeContext, flowHits, Hit, shellFileHits, shellHits, textHits } from "./rules.js";
@@ -15,6 +15,8 @@ import { AuditResult, Ecosystem, Finding, LEVEL_RANK, PackageTree, UnreadFile } 
 export interface AuditOptions {
   /** Where a bare package name is looked up. */
   ecosystem?: Ecosystem;
+  /** Files and directories to leave out, relative to the package root. The report names them. */
+  exclude?: string[];
   /** Give a grade although some code was not read. */
   acceptUnread?: boolean;
   /** For tests: the time to measure ages against. */
@@ -39,6 +41,9 @@ export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise
   const findings: Finding[] = [];
   const unread: UnreadFile[] = [];
   const notes = [...loaded.notes];
+  const excluded = (options.exclude ?? []).map((e) => e.replace(/^\.\/|\/+$/g, "")).filter((e) => e !== "");
+  if (excluded.length > 0) notes.push(`Left out as asked: ${printable(excluded.join(", "))}.`);
+  for (const tree of loaded.trees) for (const path of tree.files.keys()) if (excluded.some((e) => path === e || path.startsWith(`${e}/`))) tree.files.delete(path);
   let filesRead = 0;
   try {
     for (const tree of loaded.trees) {
@@ -56,7 +61,8 @@ export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise
   for (const hit of metadataHits(identity.name, ecosystem, loaded.facts, options.now ?? Date.now())) findings.push(locate(hit, "", ""));
   if (!loaded.facts) notes.push("Read from disk, so nothing was compared with the registry: publisher, age and earlier releases were not checked.");
   const dependencies = countDependencies(main);
-  if (dependencies > 0) notes.push(`Its ${dependencies} direct ${dependencies === 1 ? "dependency was" : "dependencies were"} not read. Each one can be audited the same way.`);
+  if (dependencies === 1) notes.push("Its one direct dependency was not read. It can be audited the same way.");
+  if (dependencies > 1) notes.push(`Its ${dependencies} direct dependencies were not read. Each one can be audited the same way.`);
   if (filesRead === 0) notes.push("No code was found to read.");
 
   const graded = filesRead > 0 && (unread.length === 0 || options.acceptUnread === true);
@@ -170,9 +176,9 @@ class TreeAudit {
     return this.prefixed ? `${this.tree.source}!/${path}` : path;
   }
 
-  private async file(path: string, lang: "js" | "py" | "sh", reason: string | undefined): Promise<void> {
+  private async file(path: string, lang: "js" | "py" | "sh", reason: Reached | undefined): Promise<void> {
     const source = this.text(path);
-    const context: CodeContext = { install: reason, size: source.length };
+    const context: CodeContext = { install: reason?.why, indirect: reason?.direct === false, size: source.length };
     this.filesRead++;
     if (lang === "sh") return this.report(shellFileHits(source, context), path, source);
     this.report(textHits(readText(source), context), path, source);
@@ -196,6 +202,7 @@ class TreeAudit {
       return;
     }
     const flow: FlowResult = result.flow;
+    if (!flow.settled) this.unread.push({ file: this.label(path), reason: "timeout" });
     this.report(flowHits(flow, context).map((h) => (outer ? { ...h, at: outer.at } : h)), path, outer?.source ?? source);
     if (depth >= 3) return;
     for (const e of flow.events) {
@@ -262,8 +269,8 @@ function identify(tree: PackageTree): { name?: string; version?: string } {
     const head = data.toString("utf8", 0, 4000);
     return { name: /^Name:\s*(\S+)/m.exec(head)?.[1], version: /^Version:\s*(\S+)/m.exec(head)?.[1] };
   }
-  const project = tree.files.get("pyproject.toml")?.data.toString("utf8");
-  return { name: project && /^\s*name\s*=\s*["']([^"']+)["']/m.exec(project)?.[1], version: project && /^\s*version\s*=\s*["']([^"']+)["']/m.exec(project)?.[1] };
+  const project = tree.files.get("pyproject.toml")?.data.toString("utf8", 0, 200_000);
+  return { name: project && /^[ \t]*name\s*=\s*["']([^"']+)["']/m.exec(project)?.[1], version: project && /^[ \t]*version\s*=\s*["']([^"']+)["']/m.exec(project)?.[1] };
 }
 
 function countDependencies(tree: PackageTree): number {

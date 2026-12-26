@@ -22,6 +22,8 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run self-test
+      - name: Audit this repository
+        run: node dist/cli.js . --exclude samples --exclude tests --fail-on medium
       - name: Audit a real npm package and a real PyPI package
         run: |
           node dist/cli.js npm:chalk --fail-on medium

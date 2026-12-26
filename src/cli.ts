@@ -28,6 +28,7 @@ Options:
   --output <file>             Write the report to a file
   --fail-on <medium|high|critical>
                               Exit with code 1 if a finding reaches this level, or if code was left unread
+  --exclude <path>            Leave out a file or directory of the package (repeatable)
   --accept-unread             Give a grade although compiled or other unreadable files were found
   --list-rules                Print the rules and exit
   --self-test                 Audit the bundled samples and check the results
@@ -50,6 +51,7 @@ async function main(): Promise<number> {
       format: { type: "string" },
       output: { type: "string" },
       "fail-on": { type: "string" },
+      exclude: { type: "string", multiple: true },
       "accept-unread": { type: "boolean" },
       "list-rules": { type: "boolean" },
       "self-test": { type: "boolean" },
@@ -66,7 +68,7 @@ async function main(): Promise<number> {
   const failOn = choice<Level>("fail-on", values["fail-on"], ["medium", "high", "critical"]);
   const ecosystem = choice("ecosystem", values.ecosystem, ["npm", "pypi"]);
 
-  const result = await auditTarget(positionals[0], { ecosystem, acceptUnread: values["accept-unread"] });
+  const result = await auditTarget(positionals[0], { ecosystem, exclude: values.exclude, acceptUnread: values["accept-unread"] });
   const report = format === "json" ? formatJson(result) : formatConsole(result);
   if (values.output) {
     fs.mkdirSync(path.dirname(path.resolve(values.output)), { recursive: true });

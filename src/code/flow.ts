@@ -49,6 +49,8 @@ export type FlowEvent =
   | { kind: "disguised"; at: number; name: string; encoded: boolean };
 
 export interface FlowResult {
+  /** False when the calls are nested so deeply that following them was cut short. */
+  settled: boolean;
   events: FlowEvent[];
   /** URLs written out in the code, in order of appearance. */
   urls: { url: string; at: number }[];
@@ -119,6 +121,8 @@ const CARRIES = new Set(
   iter open loads dumps load dump urlencode quote quote_plus b64encode hexlify ljust rjust zfill splitlines title lower upper read_text read_bytes
   content copy popitem compress compile extend insert expanduser with_suffix joinpath`.split(/\s+/)
 );
+/** What comes back is a part of the receiver. The arguments only say which part. */
+const PICKS = new Set(["get", "at", "pop", "shift", "slice", "substring", "substr", "subarray", "split", "trim", "strip", "charAt", "charCodeAt", "toString", "keys", "read", "text", "json"]);
 const SENDS = new Set(["write", "end", "send", "sendall", "sendto", "sendMail", "sendmail", "send_message", "emit", "request", "post", "endheaders"]);
 const PASSES_TEXT = new Set(["toString", "trim", "decode", "encode", "strip", "toLowerCase", "lower", "normalize", "expanduser", "String", "str", "r", "raw"]);
 const SHELL_NAME = /^(\/(usr\/)?bin\/)?((ba|z|da|k)?sh|cmd(\.exe)?|powershell(\.exe)?|pwsh)$/i;
@@ -126,6 +130,7 @@ const SHELL_NAME = /^(\/(usr\/)?bin\/)?((ba|z|da|k)?sh|cmd(\.exe)?|powershell(\.
 const HOLE = "\u0001";
 const RANDOM_HOLE = "\u0002";
 const MAX_TEXT = 100_000;
+const SETTLE_MS = 30_000;
 /** Files over this length are usually many libraries in one. */
 export const BUNDLE_SIZE = 300_000;
 
@@ -170,16 +175,20 @@ class Flow {
 
   run(): FlowResult {
     this.bindFunc(this.program, undefined);
-    for (let pass = 0; pass < 8; pass++) {
+    // Labels travel one call further per pass, so code can be written to need many of them.
+    const deadline = Date.now() + SETTLE_MS;
+    let settled = false;
+    for (let pass = 0; pass < 200 && !settled && Date.now() < deadline; pass++) {
       this.changed = false;
       this.visitFunc(this.program);
-      if (!this.changed) break;
+      settled = !this.changed;
     }
     this.reporting = true;
     this.net = 0;
     this.writes = 0;
     this.visitFunc(this.program);
     return {
+      settled,
       events: [...this.events.values()].sort((a, b) => a.at - b.at),
       urls: this.urls,
       credentialKinds: [...this.kinds].map(([kind, at]) => ({ kind, at })),
@@ -864,12 +873,15 @@ class Flow {
       return ((every & ~HANDLES) | label) & (e.a.length > 1 ? ~L.SELF_PATH : ~0);
     }
     if (ADDS_TO_RECEIVER.has(method) && e.f.k === "attr") {
-      let mask = every;
+      // A key looks a value up and is not stored with it.
+      let mask = method === "set" && masks.length === 2 ? masks[1] : every;
       if (mask & L.ENV) mask = (mask & ~L.ENV) | L.DUMP;
       this.mark(e.f.o, mask & ~HANDLES);
     }
     if (method === "pipe" && e.a[0]) this.mark(e.a[0], on & ~HANDLES);
-    if (!CARRIES.has(method) && !this.isImported(e.f)) return 0;
+    const imported = this.isImported(e.f);
+    if (!CARRIES.has(method) && !imported) return 0;
+    if (PICKS.has(method) && e.f.k === "attr" && !imported) return on & ~HANDLES;
     const kept = /^(on|once|setEncoding|setTimeout|ref|unref|makefile|connect|__enter__)$/.test(method) ? on : on & ~HANDLES;
     return kept | (every & ~HANDLES);
   }

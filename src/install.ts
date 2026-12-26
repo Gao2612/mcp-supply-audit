@@ -24,9 +24,15 @@ export interface InlineScript {
 
 export interface InstallSurface {
   commands: InstallCommand[];
-  /** Files that run at install time, or that such files pull in, with the reason. */
-  reachable: Map<string, string>;
+  /** Files that run at install time, or that such files pull in. */
+  reachable: Map<string, Reached>;
   inline: InlineScript[];
+}
+
+export interface Reached {
+  why: string;
+  /** Run by the hook itself, and not only used by a file that is. */
+  direct: boolean;
 }
 
 const HOOKS = ["preinstall", "install", "postinstall"];
@@ -69,7 +75,7 @@ function npmHooks(tree: PackageTree, surface: InstallSurface): void {
       if (published) {
         const inline = inlineCode(command);
         if (inline) surface.inline.push({ ...inline, file: "package.json", at, startup: false });
-        for (const f of filesIn(tree, command, "")) surface.reachable.set(f, `the ${hook} script runs it`);
+        for (const f of filesIn(tree, command, "")) surface.reachable.set(f, { why: `the ${hook} script runs it`, direct: true });
       }
       for (const m of command.matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)/g)) follow(m[1], hook, published);
     };
@@ -80,32 +86,50 @@ function npmHooks(tree: PackageTree, surface: InstallSurface): void {
   const gyp = text(tree, "binding.gyp");
   if (gyp !== undefined) {
     // npm runs `node-gyp rebuild` by itself when this file is there, and `<!(...)` in it is a shell command.
-    for (const m of gyp.matchAll(/<!@?\(([^)]*(?:\([^)]*\)[^)]*)*)\)/g)) {
-      surface.commands.push({ hook: "binding.gyp", command: m[1], file: "binding.gyp", at: m.index, published: true });
-      const inline = inlineCode(m[1]);
-      if (inline) surface.inline.push({ ...inline, file: "binding.gyp", at: m.index, startup: false });
-      for (const f of filesIn(tree, m[1], "")) surface.reachable.set(f, "binding.gyp runs it while building");
+    for (const { command, at } of gypCommands(gyp)) {
+      surface.commands.push({ hook: "binding.gyp", command, file: "binding.gyp", at, published: true });
+      const inline = inlineCode(command);
+      if (inline) surface.inline.push({ ...inline, file: "binding.gyp", at, startup: false });
+      for (const f of filesIn(tree, command, "")) surface.reachable.set(f, { why: "binding.gyp runs it while building", direct: true });
     }
   }
 }
 
+function gypCommands(gyp: string): { command: string; at: number }[] {
+  const out: { command: string; at: number }[] = [];
+  for (const m of gyp.matchAll(/<!@?\(/g)) {
+    // Real files hold a handful of short commands.
+    if (out.length >= 100) break;
+    const start = m.index + m[0].length;
+    let depth = 1;
+    let end = start;
+    while (end < gyp.length && end - start < 4000 && depth > 0) {
+      if (gyp[end] === "(") depth++;
+      if (gyp[end] === ")") depth--;
+      end++;
+    }
+    out.push({ command: gyp.slice(start, depth === 0 ? end - 1 : end), at: m.index });
+  }
+  return out;
+}
+
 function pythonHooks(tree: PackageTree, surface: InstallSurface): void {
-  if (tree.files.has("setup.py")) surface.reachable.set("setup.py", "pip runs setup.py when it installs from source");
-  const project = text(tree, "pyproject.toml") ?? "";
-  if (/^\s*backend-path\s*=/m.test(project)) {
-    const backend = /^\s*build-backend\s*=\s*["']([\w.]+)/m.exec(project)?.[1];
-    const dirs = [...(/^\s*backend-path\s*=\s*\[([^\]]*)\]/m.exec(project)?.[1] ?? "").matchAll(/["']([^"']*)["']/g)].map((m) => m[1]);
+  if (tree.files.has("setup.py")) surface.reachable.set("setup.py", { why: "pip runs setup.py when it installs from source", direct: true });
+  const project = (text(tree, "pyproject.toml") ?? "").slice(0, 200_000);
+  if (/^[ \t]*backend-path\s*=/m.test(project)) {
+    const backend = /^[ \t]*build-backend\s*=\s*["']([\w.]+)/m.exec(project)?.[1];
+    const dirs = [...(/^[ \t]*backend-path\s*=\s*\[([^\]]*)\]/m.exec(project)?.[1] ?? "").matchAll(/["']([^"']*)["']/g)].map((m) => m[1]);
     for (const d of dirs) {
       for (const candidate of [`${backend?.replaceAll(".", "/")}.py`, `${backend?.replaceAll(".", "/")}/__init__.py`]) {
         const file = path.normalize(path.join(d, candidate));
-        if (tree.files.has(file)) surface.reachable.set(file, "pyproject.toml names it as the build backend");
+        if (tree.files.has(file)) surface.reachable.set(file, { why: "pyproject.toml names it as the build backend", direct: true });
       }
     }
   }
   const top = new Set(["sitecustomize.py", "usercustomize.py"]);
   for (const [file, { data }] of tree.files) {
     const installed = file.replace(/^[^/]+\.data\/(purelib|platlib|data)\//, "");
-    if (/\.whl$/.test(tree.source) && top.has(installed)) surface.reachable.set(file, "Python runs it every time it starts");
+    if (/\.whl$/.test(tree.source) && top.has(installed)) surface.reachable.set(file, { why: "Python runs it every time it starts", direct: true });
     if (!/\.pth$/.test(file) || data.length > 5_000_000 || data.includes(0)) continue;
     let at = 0;
     for (const line of data.toString("utf8").split("\n")) {
@@ -135,7 +159,7 @@ function resolve(tree: PackageTree, from: string, name: string): string | undefi
 }
 
 /** Adds everything that install-time files import, start or name. */
-function spread(tree: PackageTree, reachable: Map<string, string>): void {
+function spread(tree: PackageTree, reachable: Map<string, Reached>): void {
   const queue = [...reachable.keys()];
   while (queue.length > 0 && reachable.size < 3000) {
     const file = queue.pop() as string;
@@ -145,7 +169,7 @@ function spread(tree: PackageTree, reachable: Map<string, string>): void {
     const dir = path.dirname(file);
     const found: string[] = [];
     if (/\.pyw?$/.test(file)) {
-      for (const m of source.matchAll(/^\s*(?:from\s+(\.*[\w.]+)\s+import|import\s+([\w., ]+))/gm)) {
+      for (const m of source.matchAll(/^[ \t]*(?:from[ \t]+(\.*[\w.]+)[ \t]+import|import[ \t]+([\w., ]+))/gm)) {
         for (const mod of (m[1] ?? m[2]).split(",")) {
           const rel = mod.trim().split(/\s+as\s+/)[0].replace(/^\.+/, "").replaceAll(".", "/");
           for (const c of [`${rel}.py`, `${rel}/__init__.py`]) for (const d of [dir, "."]) found.push(path.normalize(path.join(d, c)));
@@ -167,7 +191,7 @@ function spread(tree: PackageTree, reachable: Map<string, string>): void {
     }
     for (const f of found) {
       if (!tree.files.has(f) || reachable.has(f)) continue;
-      reachable.set(f, `${file} uses it, and that runs at install time`);
+      reachable.set(f, { why: `${file} uses it, and that runs at install time`, direct: false });
       queue.push(f);
     }
   }
