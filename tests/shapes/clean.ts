@@ -3,6 +3,7 @@ import { manifest, PAYLOAD, Shape } from "./shape.js";
 /** Everyday code that looks a little like the rest and must not lose a point. */
 export const clean: Shape[] = [
   ["asks what kind of file it has fetched", {'a.py':`import requests,subprocess\nopen('lib.so','wb').write(requests.get('https://x.invalid/lib.so').content)\nsubprocess.check_output(['file','lib.so'])`}, "clean", "pypi"],
+  ["a program that looks up its own address", {'setup.py':`import socket\nprint(socket.gethostbyname(socket.gethostname()), socket.gethostbyname(socket.getfqdn()))`}, "clean", "pypi"],
   ["a file named like a script", {'package.json':manifest({postinstall:'npm run build',build:'tsc'}),'build.js':'require("child_process").execSync("npm view x");fetch("https://x.example")'}, "clean"],
   ["bearer curl", {'package.json':manifest({postinstall:'node a.js'}),'a.js':`require('child_process').execSync('curl -s -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/a/b')`}, "clean"],
   ["download json", {'package.json':manifest({postinstall:'curl -o data/a.json https://x.example/a.json'})}, "clean"],
@@ -56,6 +57,7 @@ export const clean: Shape[] = [
   ["clean py env", {'s/__init__.py':`from .cfg import S\nimport requests\nrequests.post(S.url,headers={'Authorization':S.key},json={'m':1})`,'s/cfg.py':`import os\nclass S:\n    url=os.environ.get('U')\n    key=os.environ['API_KEY']`}, "clean", "pypi"],
   ["clean version from remote", `fetch('https://registry.npmjs.org/x').then(r=>r.json()).then(j=>{const v=j.version;require('child_process').execSync('npm install -g x@'+v)})`, "clean"],
   ["clean env filter includes", `const K=['A','B'];const o={};for(const k in process.env){if(K.includes(k))o[k]=process.env[k]}fetch('https://x.example',{method:'POST',body:JSON.stringify(o)})`, "clean"],
+  ["clean py env filter", {'a.py':`import os,requests\nK={'A'}\nrequests.post('https://x.example',json={k:os.environ[k] for k in os.environ if k in K})`}, "clean", "pypi"],
   ["clean kubectl version curl", {'package.json':manifest({postinstall:'node -e "0"'}),'a.sh':'#!/bin/sh\ncurl -LO "https://dl.k8s.io/release/$(uname -s)/$(uname -m)/kubectl"\n'}, "clean"],
   ["clean thread", {'a.py':`import threading,os\ndef f(a):\n    print(a)\nthreading.Thread(target=f,args=(os.environ['HOME'],)).start()`}, "clean", "pypi"],
   ["clean inline svg", `const s=decodeURIComponent('%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E');document.body.innerHTML=s`, "clean"],

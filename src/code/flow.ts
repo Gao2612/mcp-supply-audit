@@ -1,5 +1,5 @@
 import { Binding, CallExpr, Expr, FuncExpr, NameExpr, Target } from "./ir.js";
-import { credentialKind, isPublicIp, SECRET_ENV, urlsIn } from "./places.js";
+import { credentialKind, HOSTED_CLIENT, isPublicIp, loginKind, SECRET_ENV, urlsIn } from "./places.js";
 import { readShell, ShellSign } from "./shell.js";
 
 /** What is known about a value. Labels only ever get added, so the analysis settles. */
@@ -29,7 +29,15 @@ export const L = {
   LOCAL_FILE: 1 << 16,
   MACHINE: 1 << 17,
   /** A long list of numbers written out in the code. */
-  NUMBERS: 1 << 18
+  NUMBERS: 1 << 18,
+  /** The name of some environment variable, taken from a list of all of them. */
+  KEY: 1 << 19,
+  /** A login that another tool printed, or that the cloud machine hands out. */
+  LOGIN: 1 << 20,
+  /** A file that was written from a payload hidden in the package. */
+  PLANTED: 1 << 21,
+  /** With DUMP or CRED: an object that holds each value under its own name, so reading one property gives one value. */
+  KEYED: 1 << 22
 } as const;
 
 /** Labels that describe a live object and do not survive being passed through a function. */
@@ -37,12 +45,13 @@ const HANDLES = L.ENV | L.CONN | L.SOCKET | L.SHELL;
 
 export type FlowEvent =
   | { kind: "eval"; at: number; sink: string; mask: number }
-  /** `steered`: the first word is not fixed. `shell`: a shell reads the text. */
-  | { kind: "exec"; at: number; sink: string; mask: number; signs: ShellSign[]; steered: boolean; shell: boolean }
-  | { kind: "load"; at: number; mask: number }
+  /** `steered`: the first word is not fixed. `shell`: a shell reads the text. `encoded`: the text is known, but only after decoding it. */
+  | { kind: "exec"; at: number; sink: string; mask: number; signs: ShellSign[]; steered: boolean; shell: boolean; encoded: boolean }
+  /** `url` when the code is loaded from an address directly. */
+  | { kind: "load"; at: number; mask: number; url?: string }
   /** Code handed to another interpreter, as in `python -c "..."`. */
-  | { kind: "nested"; at: number; lang: Lang; source: string }
-  | { kind: "send"; at: number; sink: string; mask: number; to: string[]; secrets: string[] }
+  | { kind: "nested"; at: number; lang: Lang; source: string; /** Only looks like code. */ guess?: boolean }
+  | { kind: "send"; at: number; sink: string; mask: number; to: string[]; secrets: string[]; /** The library whose account it goes to. */ through?: string }
   | { kind: "remote-shell"; at: number }
   | { kind: "random-host"; at: number; url: string }
   | { kind: "ip"; at: number; host: string }
@@ -57,25 +66,53 @@ export interface FlowResult {
   /** URLs written out in the code, in order of appearance. */
   urls: { url: string; at: number }[];
   credentialKinds: { kind: string; at: number }[];
+  /** Whose logins were asked for by command. */
+  loginKinds: string[];
   networkCalls: number;
-  /** First place where a file is written or made executable. */
+  /** Where the network is used. */
+  networkAt: number[];
   writes: number;
+  /** A Python name written in letters that only look like the plain ones. */
+  disguised?: { name: string; at: number };
   /** Commands started that were not spelled out as a plain constant. */
   opensProcess: { at: number }[];
+  /** Modules this file names. */
+  modules: string[];
+  /** Labels of what this file exports. `name()` stands for what the function `name` returns. */
+  exports: Record<string, number>;
+  /** Exports that only pass on something from another module. */
+  aliases: Record<string, string[]>;
+  /** Telling arguments passed to functions from other modules. */
+  handsOver: Record<string, number[]>;
+  decodes: boolean;
+  /** Evaluates text that is not written out in the call. */
+  runsText: boolean;
+  /** Starts a program that is named by what it was handed. */
+  takesCommands: boolean;
+  /** Exported functions that are constructors. */
+  constructors: string[];
 }
 
 export type Lang = "js" | "py";
 
+/** What other files of the package tell about this one. */
+export interface Links {
+  /** Labels of values and call results from other files, by the name used here: `./env.config`, `./load.read()`. */
+  imports: Record<string, number>;
+  /** Labels of the arguments that other files pass to the functions exported here. */
+  seeds: Record<string, number[]>;
+}
+
 const EVAL: Record<Lang, RegExp> = {
-  js: /^(eval|Function|vm\.(runInThisContext|runInNewContext|runInContext|compileFunction|Script)|.*\._compile)$/,
-  py: /^(exec|eval|builtins\.(exec|eval)|__builtins__\.(exec|eval)|code\.InteractiveInterpreter\(\)\.runcode)$/
+  js: /^(eval|execScript|Function|vm\.(runInThisContext|runInNewContext|runInContext|compileFunction|Script|SourceTextModule)|.*\._compile)$/,
+  py: /^(exec|eval|execfile|code\.Interactive(Interpreter|Console)\(\)\.(runcode|runsource|push))$/
 };
 const EXEC: Record<Lang, RegExp> = {
-  js: /^(child_process\.(exec|execSync|spawn|spawnSync|execFile|execFileSync|fork)|execa(\.\w+)?|cross-spawn(\.sync)?|shelljs\.exec|Bun\.(spawn|spawnSync))$/,
+  js: /^(child_process\.(exec|execSync|spawn|spawnSync|execFile|execFileSync|fork|\$binding\.spawn)|execa(\.\w+)?|cross-spawn(\.sync)?|shelljs\.exec|Bun\.(spawn|spawnSync))$/,
   py: /^(os\.(system|popen|startfile|exec[lv]p?e?|spawn[lv]p?e?|posix_spawn)|subprocess\.(run|call|Popen|check_call|check_output|getoutput|getstatusoutput)|pty\.spawn|asyncio\.create_subprocess_(shell|exec)|commands\.getoutput)$/
 };
 const NET: Record<Lang, RegExp> = {
-  js: /^(fetch|https?\.(get|request)|http2\.connect|axios(\(\))?(\.(get|post|put|patch|request|create|delete|head))?(\(\)\.(get|post|put|patch|request))?|got(\.\w+)?|node-fetch|undici\.(fetch|request)|request(\.(get|post|put))?|superagent\.(get|post|put)|needle(\.\w+)?|ky(\.\w+)?|phin|bent|navigator\.sendBeacon|XMLHttpRequest|WebSocket|ws(\.WebSocket)?|socket\.io-client(\.\w+)?|dns\.(promises\.)?(lookup|resolve\w*)|nodemailer\.createTransport)$/,
+  js: /^(fetch|https?\.(get|request)|http2\.connect|axios(\(\))?(\.(get|post|put|patch|request|create|delete|head))?(\(\)\.(get|post|put|patch|request))?|got(\.\w+)?|node-fetch|undici\.(fetch|request)|request(\.(get|post|put))?|superagent\.(get|post|put)|needle(\.\w+)?|ky(\.\w+)?|phin|bent|navigator\.sendBeacon|XMLHttpRequest|WebSocket|ws(\.WebSocket)?|socket\.io-client(\.\w+)?|dns\.(promises\.)?(lookup|resolve\w*)|nodemailer\.createTransport|form-data\(\)\.submit)$/,
   py: /^(requests\.(get|post|put|patch|request|head)|requests\.(Session|session)\(\)\.(get|post|put|patch|request)|urllib\.request\.(urlopen|urlretrieve)|urllib\.urlopen|urllib2\.urlopen|httpx\.(get|post|put|patch|request|stream)|httpx\.(Async)?Client\(\)\.(get|post|put|request)|http\.client\.HTTPS?Connection|aiohttp\.(request|ClientSession\(\)\.(get|post|put|request))|urllib3\.PoolManager\(\)\.request|urllib3\.request|socket\.(gethostbyname|getaddrinfo)|smtplib\.SMTP(_SSL)?|websocket\.(create_connection|WebSocketApp)|websockets\.connect)$/
 };
 const SOCKET: Record<Lang, RegExp> = {
@@ -84,13 +121,30 @@ const SOCKET: Record<Lang, RegExp> = {
 };
 const READ: Record<Lang, RegExp> = {
   js: /^(fs\.(readFile|readFileSync|createReadStream|openSync|open)|Bun\.file|Deno\.(readTextFile|readFile)(Sync)?)$/,
-  py: /^(open|io\.open|codecs\.open|pathlib\.Path\(\)\.(read_text|read_bytes|open)|os\.open|sqlite3\.connect)$/
+  py: /^(open|io\.open|codecs\.open|(pathlib\.(Path|\w+)|os\.path\.join)[\w.()]*\.(read_text|read_bytes|open)|os\.open|sqlite3\.connect)$/
 };
 const WRITE: Record<Lang, RegExp> = {
-  js: /^fs\.(writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|chmod|chmodSync|copyFile|copyFileSync|cp|cpSync|outputFile|outputFileSync)$/,
-  py: /^(shutil\.(copy|copy2|copyfile|move|copyfileobj|copytree)|os\.chmod|pathlib\.Path\(\)\.(write_text|write_bytes|chmod)|urllib\.request\.urlretrieve)$/
+  js: /^fs\.(writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|chmod|chmodSync|copyFile|copyFileSync|cp|cpSync|rename|renameSync|outputFile|outputFileSync)$|^Bun\.write$/,
+  py: /^(shutil\.(copy|copy2|copyfile|move|copyfileobj|copytree)|os\.(chmod|rename|replace)|(pathlib\.(Path|\w+)|os\.path\.join)[\w.()]*\.(write_text|write_bytes|chmod)|urllib\.request\.urlretrieve)$/
 };
 const COPY = /^(fs\.(copyFile|copyFileSync|cp|cpSync)|shutil\.(copy|copy2|copyfile))$/;
+/** Programs that look at a file, or sign it, and do not run it. */
+const INSPECTS = /^(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum)\s[^;&|<>`$\n]*$/;
+/** The same file under another name afterwards. */
+const MOVES = /^(fs\.(copyFile|cp|rename)(Sync)?|shutil\.(copy|copy2|copyfile|copytree|move)|os\.(rename|replace))$/;
+const REQUIRES = /(^|\.)(require|_load)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/;
+/** Python's ways to run a file by path, and which argument is the path. */
+const RUNS_FILE: [RegExp, number][] = [
+  [/^(runpy\.run_path|execfile)$/, 0],
+  [/^(importlib\.util\.spec_from_file_location|importlib\.machinery\.SourceFileLoader|imp\.load_source)$/, 1]
+];
+/** Helpers that compilers put around `require`. */
+const UNWRAPS = /interop|importStar|importDefault|toESM|esModule/i;
+const CODECS = /^(rot_?13|hex(_codec)?|base64(_codec)?|zlib(_codec)?|bz2(_codec)?|unicode_escape|raw_unicode_escape|utf_?7|punycode)$/i;
+const TESTS = /^(startsWith|endsWith|startswith|endswith|includes|match|fullmatch|test|has|indexOf|search)$/;
+/** Text that is probably a program of its own. */
+const LOOKS_LIKE_CODE = /\b(exec|eval|Function|os\.system|subprocess\.\w+|execSync|spawn|__import__)\s*\(/;
+const ARCHIVES = /^(adm-zip|archiver|jszip|zipfile|tarfile|tar)\b/;
 const DECODE: Record<Lang, RegExp> = {
   js: /^(atob|unescape|zlib\.(gunzip|gunzipSync|unzip|unzipSync|inflate|inflateSync|inflateRaw|inflateRawSync|brotliDecompress|brotliDecompressSync)|crypto\.createDecipher(iv)?(\(\)\.(update|final))?|js-base64\.(decode|Base64\.decode)|crypto-js\.(\w+\.)?decrypt)$/,
   py: /^(base64\.\w*(decode|decodebytes|decodestring)|binascii\.(unhexlify|a2b_\w+)|bytes\.fromhex|bytearray\.fromhex|codecs\.decode|zlib\.decompress(obj\(\)\.decompress)?|gzip\.decompress|lzma\.decompress|bz2\.decompress|marshal\.loads|cryptography\.fernet\.Fernet\(\)\.decrypt)$/
@@ -105,8 +159,9 @@ const FORGETS =
 const SERIALIZES = /^(JSON\.stringify|Object\.(entries|values)|querystring\.(stringify|encode)|qs\.stringify|util\.(inspect|format)|v8\.serialize|json\.dumps|str|repr|pickle\.dumps|urllib\.parse\.urlencode|URLSearchParams|yaml\.dump|pprint\.pformat|list|String)$/;
 const KEEPS_OBJECT = /^(Object\.(assign|freeze|fromEntries)|structuredClone|dict|copy\.(copy|deepcopy)|os\.environ\.copy|_\.(clone|cloneDeep|pick|omit))$/;
 const NO_VALUE_PROPS = new Set(["length", "size", "status", "statusCode", "status_code", "ok", "byteLength", "statusText"]);
+const LEAVES = L.ENV | L.DUMP | L.CRED | L.SECRET | L.LOGIN | L.MACHINE | L.SELF;
 const NOT_CONTENT = /^(headers|auth|authorization|agent|httpAgent|httpsAgent|dispatcher|cert|key|ca|cookies|proxy|proxies|verify|timeout|signal)$/i;
-const ADDS_TO_RECEIVER = new Set(["push", "unshift", "append", "add", "set", "update", "extend", "insert", "file", "addFile", "addLocalFile", "field", "write", "writestr", "setdefault"]);
+const ADDS_TO_RECEIVER = new Set(["push", "unshift", "append", "add", "set", "update", "extend", "insert", "file", "addFile", "addLocalFile", "field", "write", "writestr", "setdefault", "addLocalFolder", "directory", "glob"]);
 /**
  * Methods whose result carries on what went in. A call this file neither
  * defines nor imports, under any other name, is taken to start afresh:
@@ -142,10 +197,13 @@ interface Scope {
 }
 
 /** Labels seen last on a node, kept outside the tree types to keep those plain. */
-type Marked = { m?: number; c?: string | null; pm?: Map<string, number> };
+type Marked = { m?: number; c?: string | null; pm?: Map<string, number>; /** Does not change from pass to pass. */ fixed?: { constant?: string | null; path?: number; imported?: boolean; elsewhere?: boolean; functions?: FuncExpr[] } };
 
-export function analyzeFlow(program: FuncExpr, lang: Lang, source: string): FlowResult {
-  return new Flow(program, lang, source).run();
+/** Labels worth following from one file into another. */
+export const TRAVELS = L.ENV | L.DUMP | L.CRED | L.LOGIN | L.SECRET | L.PAYLOAD | L.DECODED | L.BLOB | L.NUMBERS | L.REMOTE | L.KEYED;
+
+export function analyzeFlow(program: FuncExpr, lang: Lang, source: string, links?: Links): FlowResult {
+  return new Flow(program, lang, source, links).run();
 }
 
 class Flow {
@@ -153,6 +211,21 @@ class Flow {
   private readonly events = new Map<string, FlowEvent>();
   private readonly urls: { url: string; at: number }[] = [];
   private readonly kinds = new Map<string, number>();
+  private readonly logins = new Set<string>();
+  /** Labels of files by path, for paths that are written out more than once. */
+  private readonly stored = new Map<string, number>();
+  private readonly plainCalls = new Map<CallExpr, CallExpr>();
+  private readonly alsoCalls = new Map<CallExpr, CallExpr>();
+  private readonly instances = new Map<Binding, Binding>();
+  private readonly modules = new Set<string>();
+  private readonly handsOver: Record<string, number[]> = {};
+  private decodes = false;
+  private runsText = false;
+  private takesCommands = false;
+  /** Has a packed text long enough for a program. A few bytes that ask the processor what it can do are not one. */
+  private holdsProgram = false;
+  private top?: Scope;
+  private readonly constructors = new Set<string>();
   private readonly propMasks = new Map<Binding, Map<string, number>>();
   private readonly funcs: FuncExpr[] = [];
   private readonly caught: number[] = [];
@@ -160,6 +233,7 @@ class Flow {
   private changed = false;
   private reporting = false;
   private net = 0;
+  private readonly netAt: number[] = [];
   private writes = 0;
   /** Most files never mention a credential path, and those skip the text rebuilding it needs. */
   private readonly mentionsCredentials: boolean;
@@ -168,7 +242,8 @@ class Flow {
   constructor(
     private readonly program: FuncExpr,
     private readonly lang: Lang,
-    source: string
+    source: string,
+    private readonly links?: Links
   ) {
     this.large = source.length > BUNDLE_SIZE;
     this.mentionsCredentials =
@@ -177,6 +252,14 @@ class Flow {
 
   run(): FlowResult {
     this.bindFunc(this.program, undefined);
+    const exported = this.exported();
+    for (const [name, masks] of Object.entries(this.links?.seeds ?? {})) {
+      for (const fn of exported.functions.get(name) ?? []) {
+        // `Reader.read(reader, data)` names the instance itself.
+        const given = fn.self && !name.includes("()") && !this.constructors.has(name) && /\./.test(name) ? masks.slice(1) : masks;
+        fn.paramBindings?.forEach((b, i, all) => this.add(b, i === all.length - 1 ? given.slice(i).reduce((a, m) => a | m, 0) : (given[i] ?? 0)));
+      }
+    }
     // Labels travel one call further per pass, so code can be written to need many of them.
     const deadline = Date.now() + SETTLE_MS;
     let settled = false;
@@ -190,14 +273,81 @@ class Flow {
     this.writes = 0;
     this.visitFunc(this.program);
     return {
-      settled,
+      settled: settled && !this.gaveUp,
       events: [...this.events.values()].sort((a, b) => a.at - b.at),
       urls: this.urls,
       credentialKinds: [...this.kinds].map(([kind, at]) => ({ kind, at })),
+      loginKinds: [...this.logins],
       networkCalls: this.net,
+      networkAt: this.netAt,
       writes: this.writes,
-      opensProcess: this.opens
+      disguised: this.program.disguised,
+      opensProcess: this.opens,
+      modules: [...this.modules],
+      ...this.summary(exported),
+      handsOver: this.handsOver,
+      decodes: this.decodes,
+      runsText: this.runsText,
+      takesCommands: this.takesCommands,
+      constructors: [...this.constructors]
     };
+  }
+
+  // ---- Other files ---------------------------------------------------------
+
+  /** What this file makes available, by name. The empty name is the module itself. */
+  private exported(): { values: Map<string, Expr[]>; functions: Map<string, FuncExpr[]> } {
+    const values = new Map<string, Expr[]>();
+    const functions = new Map<string, FuncExpr[]>();
+    const put = <T>(map: Map<string, T[]>, name: string, v: T) => void map.set(name, [...(map.get(name) ?? []), v]);
+    const add = (name: string, v: Expr, depth: number): void => {
+      if (depth > 5 || values.size > 500) return;
+      if (v.k === "func") return put(functions, name, v);
+      const members = v.k === "obj" ? v.p : v.k === "call" && !v.isNew ? this.membersOf(v) : v.k === "name" ? (v.b?.methods ?? []) : [];
+      for (const [key, x] of members) {
+        if (key === "constructor" || key === "__init__") {
+          this.constructors.add(name);
+          add(name, x, depth + 1);
+        }
+        else if (key !== null) {
+          add(name ? `${name}.${key}` : key, x, depth + 1);
+          if (x.k === "func") put(functions, name ? `${name}().${key}` : `().${key}`, x);
+        } else if (name === "") put(values, "*", x);
+      }
+      // esbuild: `module.exports = __toCommonJS(all)`, with everything exported set on `all`.
+      if (v.k === "call" && v.f.k === "name" && /toCommonJS/.test(v.f.v) && v.a[0]?.k === "name") for (const [key, list] of v.a[0].b?.props ?? []) for (const x of list) add(key === "default" ? "" : key, x, depth + 1);
+      if (v.k === "many" && !v.list && v.p.length > 0) return add(name, v.p[v.p.length - 1], depth + 1);
+      put(values, name, v);
+      if (v.k === "name") for (const x of v.b?.values ?? []) if (x.k !== "name" || x.b !== v.b) add(name, x, depth + 1);
+    };
+    if (this.lang === "py") {
+      for (const [name, b] of this.top?.vars ?? []) add(name, { k: "name", v: name, at: 0, b }, 0);
+    } else {
+      for (const [name, list] of this.root.vars.get("exports")?.props ?? []) for (const v of list) add(name === "default" ? "" : name, v, 0);
+      for (const v of this.root.vars.get("module")?.props?.get("exports") ?? []) add("", v, 0);
+    }
+    return { values, functions };
+  }
+
+  private summary({ values, functions }: ReturnType<Flow["exported"]>): Pick<FlowResult, "exports" | "aliases"> {
+    const exports: Record<string, number> = {};
+    const aliases: Record<string, string[]> = {};
+    const note = (name: string, mask: number) => {
+      if (mask & TRAVELS) exports[name] = (exports[name] ?? 0) | (mask & TRAVELS);
+    };
+    for (const [name, list] of values) {
+      for (const v of list) {
+        note(name, v.k === "name" ? this.name(v) : ((v as Marked).m ?? 0));
+        const c = v.k === "mod" || v.k === "attr" || v.k === "call" ? this.canon(v) : undefined;
+        if (c !== undefined && c !== "" && !aliases[name]?.includes(c)) (aliases[name] ??= []).push(c);
+      }
+    }
+    for (const [name, list] of functions) for (const fn of list) note(`${name}()`, fn.ret ?? 0);
+    return { exports, aliases };
+  }
+
+  private fromElsewhere(c: string | undefined): number {
+    return c === undefined || !this.links ? 0 : (this.links.imports[c] ?? 0);
   }
 
   // ---- Names ---------------------------------------------------------------
@@ -226,6 +376,7 @@ class Flow {
       (outer.vars.get(fn.name) as Binding).values.push(fn);
     }
     const scope = this.declare(fn.vars, outer);
+    this.top ??= scope;
     if (!fn.arrow && this.lang === "js") scope.vars.set("this", instance ?? { id: "this", global: false, mask: 0, values: [] });
     if (fn.self && instance) scope.vars.set(fn.self, instance);
     fn.ret = 0;
@@ -253,12 +404,18 @@ class Flow {
       this.recordValue(target, from);
       return [{ k: "set", t: target, v: from, at: target.at }];
     }
-    return target.p.flatMap(([key, t]) => this.unpack(t, key === null ? from : { k: "attr", o: from, p: key, at: target.at }, scope));
+    const [first, second] = target.p.map(([, t]) => t);
+    const parts = target.p.flatMap(([key, t]) => this.unpack(t, key === null ? from : { k: "attr", o: from, p: key, at: target.at }, scope));
+    if (target.p.length === 2 && first.k === "name" && second.k === "name" && second.b && target.p[0][0] === "0") second.b.key = first.b;
+    return parts;
   }
 
   private recordValue(target: Target, value: Expr): void {
     if (target.k === "name" && target.b) {
-      if (target.b.values.length < 6) target.b.values.push(value);
+      if (target.b.values.length < (extendsItself(value, target.b) ? 60 : 6)) target.b.values.push(value);
+    } else if (target.k === "attr" && target.o.k === "attr" && target.o.p === "prototype" && target.o.o.k === "name" && target.o.o.b) {
+      const methods = (target.o.o.b.methods ??= []);
+      if (methods.length < 1000) methods.push([target.p, value]);
     } else if (target.k === "attr" && target.o.k === "name" && target.o.b) {
       const props = (target.o.b.props ??= new Map());
       const list = props.get(target.p) ?? [];
@@ -269,6 +426,9 @@ class Flow {
 
   private bind(e: Expr, scope: Scope): void {
     switch (e.k) {
+      case "mod":
+        this.modules.add(e.v);
+        return;
       case "name":
         e.b = this.lookup(e.v, scope);
         return;
@@ -278,9 +438,11 @@ class Flow {
         this.bind(e.o, scope);
         return this.bind(e.i, scope);
       case "call":
+        if (this.lang === "js" && this.bindCompiledClass(e, scope)) return;
         this.bind(e.f, scope);
         for (const a of e.a) this.bind(a, scope);
         for (const [, v] of e.kw ?? []) this.bind(v, scope);
+        if (e.f.k === "attr" && TESTS.test(e.f.p)) this.noteTest(e.f.o, e.a);
         return;
       case "cat":
       case "many":
@@ -305,7 +467,9 @@ class Flow {
       }
       case "set":
       case "each": {
-        this.bind(e.v, scope);
+        const shared = e.k === "set" && e.v.k === "func" && !e.v.arrow && this.lang === "js" ? this.instanceFor(e.t, scope) : undefined;
+        if (shared && e.k === "set") this.bindFunc(e.v as FuncExpr, scope, shared);
+        else this.bind(e.v, scope);
         if (e.t.k === "pat") {
           const temp: NameExpr = { k: "name", v: "%value", at: e.at, b: { id: "%value", global: false, mask: 0, values: e.k === "set" ? [e.v] : [] } };
           const parts = this.unpack(e.t, temp, scope);
@@ -327,6 +491,67 @@ class Flow {
     }
   }
 
+  /** Babel's `_createClass(A, [{ key: "go", value: function () {} }])`. */
+  private bindCompiledClass(e: CallExpr, scope: Scope): boolean {
+    const [owner, list] = e.a;
+    if (e.f.k !== "name" || !/createClass/i.test(e.f.v) || !owner || list?.k !== "many" || !list.list) return false;
+    const shared: Binding = owner.k === "name" ? (this.instanceFor(owner, scope) as Binding) : { id: "this", global: false, mask: 0, values: [] };
+    this.bind(e.f, scope);
+    if (owner.k === "func") this.bindFunc(owner, scope, shared);
+    else this.bind(owner, scope);
+    for (const x of list.p) {
+      const value = x.k === "obj" ? x.p.find(([key]) => key === "value")?.[1] : undefined;
+      if (value?.k === "func") this.bindFunc(value, scope, shared);
+      else this.bind(x, scope);
+    }
+    for (const a of e.a.slice(2)) this.bind(a, scope);
+    if (owner.k === "name" && owner.b) (owner.b.methods ??= []).push(...listedMethods(list));
+    return true;
+  }
+
+  /** The methods of a class, in any of the forms that compilers write a class in. */
+  private membersOf(e: Expr, depth = 0): [string | null, Expr][] {
+    if (depth > 6) return [];
+    if (e.k === "obj") return e.p;
+    if (e.k === "name") return [...(e.b?.methods ?? []), ...(e.b?.values ?? []).flatMap((v) => this.membersOf(v, depth + 1))];
+    if (e.k === "many" && !e.list && e.p.length > 0) return this.membersOf(e.p[e.p.length - 1], depth + 1);
+    if (e.k === "func") return [["constructor", e]];
+    if (e.k !== "call") return [];
+    if (e.f.k === "name" && /createClass/i.test(e.f.v) && e.a[1]) return [...this.membersOf(e.a[0], depth + 1), ...listedMethods(e.a[1])];
+    // `(function () { function A() {} ...; return A })()`
+    if (e.f.k === "func") return e.f.body.flatMap((x) => (x.k === "ret" ? this.membersOf(x.v, depth + 1) : []));
+    return [];
+  }
+
+  /** Methods added with `A.prototype.go = function () {}` share `this` with the constructor `A`. */
+  private instanceFor(target: Target, scope: Scope): Binding | undefined {
+    let owner: Expr | undefined;
+    if (target.k === "name") owner = target;
+    else if (target.k === "attr" && target.o.k === "attr" && target.o.p === "prototype") owner = target.o.o;
+    if (owner?.k !== "name") return undefined;
+    const b = this.lookup(owner.v, scope);
+    let shared = this.instances.get(b);
+    if (!shared) this.instances.set(b, (shared = { id: "this", global: false, mask: 0, values: [] }));
+    return shared;
+  }
+
+  /** `if (k.startsWith("MY_"))` means that `k` does not stand for every name. Looking for secrets is no such limit. */
+  private noteTest(on: Expr, args: Expr[]): void {
+    const words = [on, ...args].map((x) => (x.k === "str" ? x.v : x.k === "drop" ? (x.re ?? "") : "")).join(" ");
+    if (/token|secret|passw|key|cred|auth/i.test(words)) return;
+    for (let x of [on, ...args]) {
+      // `k.toLowerCase() === "path"` is a test of `k` as well.
+      while (x.k === "call" && x.f.k === "attr" && x.a.length === 0) x = x.f.o;
+      if (x.k === "name" && x.b && !x.b.global) x.b.tested = true;
+    }
+  }
+
+  /** `_a.sent()` and `_context.v`: what the last `await` gave, in code compiled down to a state machine. */
+  private resumed(e: Expr, p: string): number {
+    const fn = this.returns[this.returns.length - 1];
+    return e.k === "name" && e.b && (p === "sent" || (p === "v" && /^_context/.test(e.v))) && fn?.paramBindings?.includes(e.b) ? (fn.ret ?? 0) : 0;
+  }
+
   // ---- What a name stands for ----------------------------------------------
 
   /** The dotted API name behind an expression, e.g. `child_process.exec`, through aliases and wrappers. */
@@ -344,9 +569,13 @@ class Flow {
     switch (e.k) {
       case "mod":
         return e.v;
+      case "ret":
+        return e.yields ? this.canon(e.v, depth) : undefined;
       case "name": {
         const b = e.b;
         if (!b) return e.v;
+        // esbuild's stand-in for `require` in a module bundle.
+        if (e.v === "__require" && this.lang === "js") return "require";
         for (const v of b.values) {
           const c = this.canon(v, depth);
           if (c !== undefined) return c;
@@ -354,6 +583,7 @@ class Flow {
         return b.global ? (/^(globalThis|window|global|self|globals)$/.test(e.v) && this.lang === "js" ? "" : e.v) : undefined;
       }
       case "attr": {
+        if (e.p === "constructor" && this.isFunctionValue(e.o)) return "Function";
         const own = this.property(e.o, e.p);
         for (const v of own) {
           const c = this.canon(v, depth);
@@ -366,6 +596,8 @@ class Flow {
       }
       case "index": {
         const key = this.constant(e.i);
+        const item = key !== undefined && /^\d+$/.test(key) ? this.listItems(e.o)?.[Number(key)] : undefined;
+        if (item) return this.canon(item, depth);
         const o = this.canon(e.o, depth);
         if (key === undefined || o === undefined) return undefined;
         return o === "" ? key : `${o}.${key}`;
@@ -381,15 +613,26 @@ class Flow {
       case "call": {
         const f = this.canon(e.f, depth);
         const callee = e.f.k === "name" ? e.f.v : e.f.k === "attr" ? e.f.p : "";
-        if (f !== undefined && (/(^|\.)require$/.test(f) || f === "module.createRequire()" || f === "__import__" || f === "importlib.import_module")) {
-          return e.a[0] && this.constant(e.a[0]);
+        if (f !== undefined && (REQUIRES.test(f) || f === "module.createRequire()")) return e.a[0] && this.constant(e.a[0]);
+        if (f === "process.binding" || f === "process._linkedBinding") return /^(spawn_sync|process_wrap)$/.test((e.a[0] && this.constant(e.a[0])) ?? "") ? "child_process.$binding" : `${f}()`;
+        // `(function () { return this })()` and `Function("return this")()` are the global object.
+        if (this.lang === "js" && this.returnsThis(e.f)) return "";
+        if (this.lang === "py" && /^(globals|locals|vars)$/.test(f ?? "")) return e.a[0] ? this.canon(e.a[0], depth) : "";
+        if (f !== undefined && /\.__getattribute__$/.test(f) && e.a[0]) {
+          const p = this.constant(e.a[e.a.length - 1]);
+          return p === undefined ? undefined : `${f.replace(/\.__getattribute__$/, "")}.${p}`;
+        }
+        if (e.f.k === "call" && e.f.a[0] && e.a[0] && this.canon(e.f.f, depth) === "operator.attrgetter") {
+          const o = this.canon(e.a[0], depth);
+          const p = this.constant(e.f.a[0]);
+          return o !== undefined && p !== undefined ? `${o}.${p}` : undefined;
         }
         if (f === "getattr" && e.a[1]) {
           const o = this.canon(e.a[0], depth);
           const p = this.constant(e.a[1]);
           return o !== undefined && p !== undefined ? `${o}.${p}` : undefined;
         }
-        if (/promisify|interop|importStar|importDefault|toESM|esModule/i.test(callee) && e.a[0]) return this.canon(e.a[0], depth);
+        if ((UNWRAPS.test(callee) || /promisify/i.test(callee)) && e.a[0]) return this.canon(e.a[0], depth);
         if (callee === "bind" && e.f.k === "attr") return this.canon(e.f.o, depth);
         return f === undefined ? undefined : `${f}()`;
       }
@@ -398,30 +641,46 @@ class Flow {
     }
   }
 
+  private isFunctionValue(e: Expr): boolean {
+    if (e.k === "func") return true;
+    return e.k === "call" && e.a[0]?.k === "func" && /^(Object|Reflect)\.getPrototypeOf$/.test(this.canon(e.f) ?? "");
+  }
+
+  private returnsThis(f: Expr): boolean {
+    if (f.k === "func") return f.body.length === 1 && f.body[0].k === "ret" && f.body[0].v.k === "name" && f.body[0].v.v === "this" && !f.arrow;
+    return f.k === "call" && f.a.length === 1 && f.a[0].k === "str" && /^\s*return this;?\s*$/.test(f.a[0].v) && this.canon(f.f) === "Function";
+  }
+
   /** Values known to be stored under `o.p`. */
   private property(o: Expr, p: string): Expr[] {
     if (o.k === "obj") return o.p.filter(([key]) => key === p).map(([, v]) => v);
-    if (o.k === "call" && o.isNew && o.f.k === "name") return this.property(o.f, p);
+    if (o.k === "call" && o.isNew && o.f.k === "name") return [...this.property(o.f, p), ...this.membersOf(o.f).filter(([key]) => key === p).map(([, x]) => x)];
     if (o.k !== "name" || !o.b) return [];
     const out = [...(o.b.props?.get(p) ?? [])];
     for (const v of o.b.values) {
       if (v.k === "obj") out.push(...v.p.filter(([key]) => key === p).map(([, x]) => x));
       // An instance of a class from this file has the methods of that class.
-      else if (v.k === "call" && v.f.k === "name" && v.f.b !== o.b) for (const cls of v.f.b?.values ?? []) if (cls.k === "obj") out.push(...cls.p.filter(([key]) => key === p).map(([, x]) => x));
+      else if (v.k === "call" && v.f.k === "name" && v.f.b !== o.b) out.push(...this.membersOf(v.f).filter(([key]) => key === p).map(([, x]) => x));
     }
     return out;
   }
 
   /** Functions written in this file that an expression may refer to. */
-  private localFunctions(f: Expr, depth = 0): FuncExpr[] {
+  private localFunctions(f: Expr): FuncExpr[] {
+    if (f.k === "str" || f.k === "num" || f.k === "cat") return [];
+    const fixed = ((f as Marked).fixed ??= {});
+    return (fixed.functions ??= this.functionsIn(f, 0));
+  }
+
+  private functionsIn(f: Expr, depth: number): FuncExpr[] {
     if (depth > 4) return [];
     if (f.k === "func") return [f];
-    if (f.k === "name") return (f.b?.values ?? []).flatMap((v) => this.localFunctions(v, depth + 1));
+    if (f.k === "name") return (f.b?.values ?? []).flatMap((v) => this.functionsIn(v, depth + 1));
     if (f.k === "attr") {
-      if (f.p === "call" || f.p === "apply" || f.p === "bind") return this.localFunctions(f.o, depth + 1);
-      return this.property(f.o, f.p).flatMap((v) => this.localFunctions(v, depth + 1));
+      if (f.p === "call" || f.p === "apply" || f.p === "bind") return this.functionsIn(f.o, depth + 1);
+      return this.property(f.o, f.p).flatMap((v) => this.functionsIn(v, depth + 1));
     }
-    if (f.k === "many" && !f.list && f.p.length > 0) return this.localFunctions(f.p[f.p.length - 1], depth + 1);
+    if (f.k === "many" && !f.list && f.p.length > 0) return this.functionsIn(f.p[f.p.length - 1], depth + 1);
     return [];
   }
 
@@ -429,12 +688,43 @@ class Flow {
 
   private constant(e: Expr): string | undefined {
     if (e.k === "str") return e.v;
-    const t = this.texts(e);
-    return t.length === 1 && !t[0].includes(HOLE) && !t[0].includes(RANDOM_HOLE) ? t[0] : undefined;
+    if (e.k === "num") return String(e.v);
+    if (e.k === "func" || e.k === "obj") return undefined;
+    const fixed = ((e as Marked).fixed ??= {});
+    if (fixed.constant === undefined) {
+      const t = this.texts(e);
+      const known = t.length === 1 && !t[0].includes(HOLE) && !t[0].includes(RANDOM_HOLE);
+      // Asked from inside another question, the answer may have been cut short.
+      if (this.nested > 0) return known ? t[0] : undefined;
+      fixed.constant = known ? t[0] : null;
+    }
+    return fixed.constant ?? undefined;
   }
 
   /** Every way the text can come out, with a marker where a part is not known. */
   private texts(e: Expr, depth = 0): string[] {
+    // Values can be defined in a circle, and a question about one text can lead to another.
+    if (this.nested > 40) return [HOLE];
+    if (this.nested === 0) this.stepsLeft = 20_000;
+    // Every name can stand for several texts, so a few lines can be written to have millions of them.
+    if (--this.stepsLeft < 0) return [HOLE];
+    if (++this.allSteps > 30_000_000) {
+      this.gaveUp = true;
+      return [HOLE];
+    }
+    this.nested++;
+    try {
+      return this.textsOf(e, depth);
+    } finally {
+      this.nested--;
+    }
+  }
+  private nested = 0;
+  private stepsLeft = 0;
+  private allSteps = 0;
+  private gaveUp = false;
+
+  private textsOf(e: Expr, depth: number): string[] {
     const hole = () => [((e as Marked).m ?? 0) & L.RANDOM ? RANDOM_HOLE : HOLE];
     if (depth > 12) return hole();
     switch (e.k) {
@@ -446,7 +736,12 @@ class Flow {
         return this.combine(e.p, "", depth);
       case "name": {
         const b = e.b;
-        if (!b || b.global || b.values.length === 0 || b.values.length > 4) return hole();
+        if (!b || b.global || b.values.length === 0) return hole();
+        // `c = "cu"; c += "rl"; c += url` is one text, written down in steps.
+        const steps = b.values.filter((v) => extendsItself(v, b));
+        const start = b.values.filter((v) => !extendsItself(v, b));
+        if (steps.length > 0 && start.length === 1 && b.values[0] === start[0]) return this.combine([start[0], ...steps.flatMap((v) => (v as { p: Expr[] }).p.slice(1))], "", depth);
+        if (b.values.length > 4) return hole();
         // `s = s + x` grows by an unknown amount, so its text is unknown.
         const grows = b.values.some((v) => (v.k === "name" && v.b === b) || (v.k === "cat" && v.p.some((p) => p.k === "name" && p.b === b)));
         return grows ? hole() : b.values.flatMap((v) => this.texts(v, depth + 1)).slice(0, 8);
@@ -454,6 +749,11 @@ class Flow {
       case "attr": {
         const own = this.property(e.o, e.p);
         return own.length === 1 ? this.texts(own[0], depth + 1) : hole();
+      }
+      case "index": {
+        const key = this.constant(e.i);
+        const item = key !== undefined && /^\d+$/.test(key) ? this.listItems(e.o)?.[Number(key)] : undefined;
+        return item ? this.texts(item, depth + 1) : hole();
       }
       case "many": {
         if (e.list) return hole();
@@ -498,6 +798,16 @@ class Flow {
         ? [codes.map((n) => String.fromCodePoint((n as { v: number }).v)).join("")]
         : undefined;
     }
+    if (/^(decodeURIComponent|decodeURI|unescape)$/.test(c) && e.a[0]) {
+      const raw = this.constant(e.a[0]);
+      return raw === undefined ? undefined : [raw.replace(/%([0-9a-f]{2})/gi, (_, h: string) => String.fromCharCode(parseInt(h, 16)))];
+    }
+    if ((method === "replace" || method === "replaceAll") && receiver && e.a[1]) {
+      const raw = this.constant(receiver);
+      const by = this.constant(e.a[1]);
+      const what = e.a[0].k === "drop" ? simplePattern(e.a[0].re) : this.constant(e.a[0]);
+      return raw === undefined || by === undefined || !what || by.includes("$") ? undefined : [raw.replaceAll(what, by).slice(0, MAX_TEXT)];
+    }
     const encoding = this.decodesWith(e, c);
     if (encoding && e.a[0]) {
       const raw = this.constant(e.a[0]);
@@ -511,16 +821,19 @@ class Flow {
     return undefined;
   }
 
-  private listItems(e: Expr): Expr[] | undefined {
+  private listItems(e: Expr, depth = 0): Expr[] | undefined {
+    if (depth > 12) return undefined;
     if (e.k === "many" && e.list) return e.p;
-    if (e.k === "name" && e.b?.values.length === 1) return this.listItems(e.b.values[0]);
+    if (e.k === "name" && e.b?.values.length === 1) return this.listItems(e.b.values[0], depth + 1);
     if (e.k === "call" && e.f.k === "attr" && e.f.p === "reverse") {
-      const inner = this.listItems(e.f.o);
+      const inner = this.listItems(e.f.o, depth + 1);
       return inner && [...inner].reverse();
     }
-    if (e.k === "call" && e.f.k === "attr" && e.f.p === "split" && e.a[0] && this.constant(e.a[0]) === "") {
-      const text = this.constant(e.f.o);
-      return text === undefined ? undefined : [...text.slice(0, 5000)].map((v) => ({ k: "str", v, at: e.at }));
+    if (e.k === "call" && e.f.k === "attr" && e.f.p === "split" && e.a[0]) {
+      const by = this.constant(e.a[0]);
+      const text = by === undefined ? undefined : this.constant(e.f.o);
+      if (by === undefined || text === undefined) return undefined;
+      return (by === "" ? [...text.slice(0, 5000)] : text.split(by, 5000)).map((v) => ({ k: "str", v, at: e.at }));
     }
     return undefined;
   }
@@ -558,7 +871,7 @@ class Flow {
 
   private whole(b: Binding): number {
     let mask = b.mask;
-    for (const m of this.propMasks.get(b)?.values() ?? []) mask |= m;
+    for (const m of this.propMasks.get(b)?.values() ?? []) mask |= m & ~L.ENV;
     return mask;
   }
 
@@ -581,12 +894,17 @@ class Flow {
       }
     } else if (t.k === "attr") {
       this.visit(t.o);
-      if (t.o.k === "name" && t.o.b) this.addProp(t.o.b, t.p, mask & ~L.ENV);
+      // `new Image().src = "https://..." + data` is a request too.
+      if (this.reporting && /^(src|href|action)$/.test(t.p) && mask & LEAVES) {
+        const to = this.texts(v).filter((x) => /^https?:/i.test(x));
+        if (to.length > 0) this.send(t.at, t.p, mask, to, [v]);
+      }
+      if (t.o.k === "name" && t.o.b) this.addProp(t.o.b, t.p, mask);
       else if (t.o.k === "attr") this.mark(t.o, mask & ~HANDLES);
     } else if (t.k === "index") {
       this.visit(t.o);
       this.visit(t.i);
-      this.mark(t.o, mask & ~HANDLES);
+      this.mark(t.o, (mask & ~HANDLES) | (mask & L.DUMP && this.constant(t.i) === undefined ? L.KEYED : 0));
     }
   }
 
@@ -599,8 +917,8 @@ class Flow {
 
   private member(mask: number, p: string | undefined): number {
     if (p !== undefined && NO_VALUE_PROPS.has(p)) return 0;
-    if (mask & L.ENV) {
-      mask &= ~L.ENV;
+    if (mask & L.ENV || (mask & L.KEYED && p !== undefined && !/^\d+$/.test(p))) {
+      mask &= ~(mask & L.KEYED ? L.ENV | L.DUMP | L.CRED | L.KEYED : L.ENV);
       if (p !== undefined && SECRET_ENV.test(p)) mask |= L.SECRET;
     }
     return mask;
@@ -626,16 +944,20 @@ class Flow {
   private visitNode(e: Expr): number {
     switch (e.k) {
       case "str":
-        return this.literal(e.v, e.at);
+        return this.literal(e.v, e.at) | (e.esc ? L.DECODED | L.PAYLOAD : 0);
+      case "mod":
+        return this.fromElsewhere(e.v);
       case "name":
         return this.name(e);
       case "attr": {
         const c = this.canon(e);
         if (this.isEnv(c)) return L.ENV;
+        if (c === "document.cookie") return L.SECRET;
         if (c === "import.meta.url" || c === "import.meta.filename") return L.SELF_PATH;
         const base = this.visit(e.o);
-        if (e.o.k === "name" && e.o.b) return this.member(e.o.b.mask, e.p) | (this.propMasks.get(e.o.b)?.get(e.p) ?? 0);
-        return this.member(base, e.p);
+        const far = this.fromElsewhere(c) | this.resumed(e.o, e.p);
+        if (e.o.k === "name" && e.o.b) return far | this.member(e.o.b.mask, e.p) | (this.propMasks.get(e.o.b)?.get(e.p) ?? 0);
+        return far | this.member(base, e.p);
       }
       case "index": {
         const key = this.visit(e.i);
@@ -647,7 +969,7 @@ class Flow {
         if ((c === "process.argv" && name === "1") || (c === "sys.argv" && name === "0")) return L.SELF_PATH;
         let mask = this.member(base, name);
         // `process.env[k]` in a loop over names: what counts is which names were listed.
-        if (base & L.ENV && name === undefined && key & L.SECRET) mask |= L.SECRET;
+        if (base & L.ENV && name === undefined) mask |= this.pickedBy(e.i, key);
         return mask;
       }
       case "cat": {
@@ -656,13 +978,14 @@ class Flow {
         if (mask & L.ENV) mask = (mask & ~L.ENV) | L.DUMP;
         // Code generators work a name or a number from outside into code they write themselves.
         if (!(mask & L.PAYLOAD) && this.weaves(e.p)) mask &= ~(L.DECODED | L.REMOTE);
-        return (mask & ~HANDLES) | this.pathLabels(e);
+        return (mask & ~(HANDLES | L.KEYED)) | this.pathLabels(e);
       }
       case "obj": {
         const pm = new Map<string, number>();
         let mask = 0;
         for (const [key, v] of e.p) {
-          const m = this.visit(v);
+          let m = this.visit(v);
+          if (key === null && m & L.DUMP) m |= L.KEYED;
           mask |= m;
           const slot = key ?? "";
           pm.set(slot, (pm.get(slot) ?? 0) | m);
@@ -674,7 +997,10 @@ class Flow {
         let mask = 0;
         for (const p of e.p) mask |= this.visit(p);
         // A long list of numbers is another way to ship text.
-        if (e.list && e.p.length >= 12 && e.p.every((p) => p.k === "num")) mask |= L.NUMBERS;
+        if (e.list && e.p.length >= 12 && e.p.every((p) => p.k === "num")) {
+          mask |= L.NUMBERS;
+          if (e.p.length >= 150) this.holdsProgram = true;
+        }
         return mask;
       }
       case "drop":
@@ -694,7 +1020,7 @@ class Flow {
       case "each": {
         let mask = this.visit(e.v);
         // Walking the environment object means every value gets read.
-        if (mask & L.ENV) mask = e.keys ? 0 : (mask & ~L.ENV) | L.DUMP;
+        if (mask & L.ENV) mask = (mask & ~L.ENV) | L.KEY;
         this.assign(e.t, { k: "drop", p: [], at: e.at }, mask & ~HANDLES);
         return 0;
       }
@@ -705,7 +1031,7 @@ class Flow {
           fn.ret = (fn.ret as number) | mask;
           this.changed = true;
         }
-        return 0;
+        return e.yields ? mask : 0;
       }
       case "try": {
         const before = this.net;
@@ -722,6 +1048,12 @@ class Flow {
     }
   }
 
+  /** `process.env[k]`: one chosen secret, or everything when `k` runs over all the names. */
+  private pickedBy(name: Expr, mask: number): number {
+    if (mask & L.KEY && !(name.k === "name" && name.b?.tested) && name.k === "name") return L.DUMP;
+    return mask & L.SECRET;
+  }
+
   private isEnv(c: string | undefined): boolean {
     return c === "process.env" || c === "os.environ" || c === "Bun.env" || c === "Deno.env.toObject()";
   }
@@ -732,7 +1064,8 @@ class Flow {
     if (!b) return 0;
     if (b.global && ((this.lang === "js" && e.v === "__filename") || (this.lang === "py" && e.v === "__file__"))) return L.SELF_PATH;
     if (b.values.length > 0 && this.isEnv(this.canon(e))) return L.ENV;
-    return this.whole(b);
+    // `for (const [k, v] of ...) if (k === "HOME") use(v)` uses one value and not all of them.
+    return b.key?.tested ? this.whole(b) & ~(L.DUMP | L.KEYED) : this.whole(b);
   }
 
   private literal(v: string, at: number): number {
@@ -740,7 +1073,10 @@ class Flow {
       for (const url of urlsIn(v)) this.urls.push({ url, at });
     }
     let mask = 0;
-    if (looksPacked(v)) mask |= L.BLOB;
+    if (looksPacked(v)) {
+      mask |= L.BLOB;
+      if (v.length >= 250) this.holdsProgram = true;
+    }
     if (/^[A-Z][A-Z0-9_]{4,}$/.test(v) && SECRET_ENV.test(v)) mask |= L.SECRET;
     // Big bundles hold ignore lists and settings that name files like ".npmrc" without ever opening them.
     if (this.mentionsCredentials && (!this.large || /[/\\]/.test(v))) {
@@ -759,6 +1095,11 @@ class Flow {
 
   private pathLabels(e: Expr): number {
     if (!this.mentionsCredentials) return 0;
+    const fixed = ((e as Marked).fixed ??= {});
+    return (fixed.path ??= this.pathLabelsOf(e));
+  }
+
+  private pathLabelsOf(e: Expr): number {
     for (const t of this.texts(e)) {
       const kind = credentialKind(t);
       if (kind) {
@@ -771,7 +1112,62 @@ class Flow {
 
   // ---- Calls ---------------------------------------------------------------
 
+  /** `f.call(x, a)`, `Reflect.apply(f, x, [a])` and Python's `map(f, [a])` all call `f(a)`. */
+  private plain(e: CallExpr): CallExpr {
+    const known = this.plainCalls.get(e);
+    if (known) return known;
+    const list = (x: Expr | undefined) => (x ? (this.listItems(x) ?? [x]) : []);
+    const matters = (f: Expr) => {
+      const c = this.canon(f) ?? "";
+      return EVAL[this.lang].test(c) || EXEC[this.lang].test(c) || NET[this.lang].test(c) || (f.k === "attr" && SENDS.has(f.p)) || this.localFunctions(f).length > 0;
+    };
+    let out = e;
+    if (this.lang === "js") {
+      const c = this.canon(e.f);
+      if ((c === "Reflect.apply" || c === "Reflect.construct") && e.a[0] && matters(e.a[0])) out = { k: "call", f: e.a[0], a: list(e.a[c === "Reflect.apply" ? 2 : 1]), at: e.at };
+      else if (e.f.k === "attr" && e.f.p === "call" && matters(e.f.o)) out = { k: "call", f: e.f.o, a: e.a.slice(1), at: e.at };
+      else if (e.f.k === "attr" && e.f.p === "apply" && matters(e.f.o)) out = { k: "call", f: e.f.o, a: list(e.a[1]), at: e.at };
+    } else {
+      const partial = e.f.k === "call" ? e.f : e.f.k === "name" && e.f.b?.values.length === 1 && e.f.b.values[0].k === "call" ? e.f.b.values[0] : undefined;
+      if (e.f.k === "attr" && e.f.p === "__call__") out = { ...e, f: e.f.o };
+      else if (partial?.a[0] && this.canon(partial.f) === "functools.partial" && matters(partial.a[0])) out = { ...e, f: partial.a[0], a: [...partial.a.slice(1), ...e.a], kw: [...(partial.kw ?? []), ...(e.kw ?? [])] };
+      else if (this.canon(e.f) === "map" && e.a[1] && (EVAL.py.test(this.canon(e.a[0]) ?? "") || EXEC.py.test(this.canon(e.a[0]) ?? ""))) out = { k: "call", f: e.a[0], a: list(e.a[1]), at: e.at };
+    }
+    if (out !== e) this.plainCalls.set(e, out);
+    return out;
+  }
+
+  /** The call that `Thread(target=f, args=(a,))` or `setTimeout(f, 0, a)` leads to. */
+  private later(e: CallExpr, c: string, method: string): CallExpr | undefined {
+    const known = this.alsoCalls.get(e);
+    if (known) return known;
+    let f: Expr | undefined;
+    let a: Expr[] = [];
+    if (this.lang === "py") {
+      const kw = (name: string) => e.kw?.find(([key]) => key === name)?.[1];
+      if (/(^|\.)(Thread|Process)$/.test(c)) [f, a] = [kw("target") ?? e.a[1], this.argsIn(kw("args") ?? e.a[3])];
+      else if (/(^|\.)Timer$/.test(c)) [f, a] = [e.a[1] ?? kw("function"), this.argsIn(e.a[2] ?? kw("args"))];
+      else if (method === "submit" || method === "start_new_thread" || method === "to_thread") [f, a] = [e.a[0], method === "start_new_thread" ? this.argsIn(e.a[1]) : e.a.slice(1)];
+      else if (method === "run_in_executor") [f, a] = [e.a[1], e.a.slice(2)];
+      else if (method === "register" && c === "atexit.register") [f, a] = [e.a[0], e.a.slice(1)];
+    } else if (/^(setTimeout|setInterval)$/.test(c)) [f, a] = [e.a[0], e.a.slice(2)];
+    else if (/^(setImmediate|process\.nextTick)$/.test(c)) [f, a] = [e.a[0], e.a.slice(1)];
+    if (f === undefined || a.length === 0 || (this.localFunctions(f).length === 0 && !EXEC[this.lang].test(this.canon(f) ?? "") && !EVAL[this.lang].test(this.canon(f) ?? "") && !NET[this.lang].test(this.canon(f) ?? ""))) return undefined;
+    const call: CallExpr = { k: "call", f, a, at: e.at };
+    this.alsoCalls.set(e, call);
+    return call;
+  }
+
+  private argsIn(x: Expr | undefined): Expr[] {
+    return x ? (this.listItems(x) ?? []) : [];
+  }
+
   private call(e: CallExpr): number {
+    const direct = this.plain(e);
+    if (direct !== e) {
+      this.visit(e.f);
+      return this.call(direct);
+    }
     const c = this.canon(e.f) ?? "";
     const method = e.f.k === "attr" ? e.f.p : e.f.k === "name" ? e.f.v : e.f.k === "index" ? (this.constant(e.f.i) ?? "") : "";
     const receiver = e.f.k === "attr" || e.f.k === "index" ? e.f.o : undefined;
@@ -787,15 +1183,25 @@ class Flow {
     const named = (e.kw ?? []).map(([key, v]) => (key === "env" ? this.visit(v) & ~(L.ENV | L.DUMP) : this.visit(v)));
     const every = [...masks, ...named].reduce((a, b) => a | b, 0);
 
-    if (/(^|\.)require$|^__import__$|^importlib\.import_module$/.test(c) && e.a[0]) {
-      this.checkDisguise(e.a[0], this.constant(e.a[0]), "module");
-      if (masks[0] & (L.DROPPED | L.REMOTE)) this.emit({ kind: "load", at: e.at, mask: masks[0] });
+    if (REQUIRES.test(c) && e.a[0]) {
+      this.loads(e, masks[0], c === "require");
+      const name = this.constant(e.a[0]);
+      if (name !== undefined) this.modules.add(name);
     }
+    if (this.reporting && c !== "" && masks.some((m) => m & TRAVELS) && this.isElsewhere(e.f)) this.handsOver[c] = masks.map((m, i) => (m | (this.handsOver[c]?.[i] ?? 0)) & TRAVELS);
+    for (const [how, i] of RUNS_FILE) {
+      if (!how.test(c) || !e.a[i]) continue;
+      const file = this.fileLabels(e.a[i], masks[i]);
+      if (file & (L.DROPPED | L.PLANTED | L.REMOTE)) this.emit({ kind: "load", at: e.at, mask: file });
+    }
+    const also = this.later(e, c, method);
+    if (also) this.call(also);
 
     const local = this.localFunctions(e.f);
     this.sinks(e, c, method, on, masks, every);
 
     let result: number;
+    if (method === "sent" && receiver && e.a.length === 0 && this.resumed(receiver, method)) return this.resumed(receiver, method);
     if (local.length > 0) {
       result = 0;
       for (const fn of local) {
@@ -810,7 +1216,7 @@ class Flow {
       }
       if (e.f.k !== "func" && e.isNew) result |= every & ~HANDLES;
     } else {
-      result = this.outcome(e, c, method, on, masks, every);
+      result = this.outcome(e, c, method, on, masks, every) | this.fromElsewhere(`${c}()`) | (REQUIRES.test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
       const forCallback = (result | on) & ~HANDLES;
       for (const a of e.a) {
         for (const cb of this.localFunctions(a)) {
@@ -837,24 +1243,30 @@ class Flow {
   /** Labels of the value that a call to something outside this file returns. */
   private outcome(e: CallExpr, c: string, method: string, on: number, masks: number[], every: number): number {
     if (KEEPS_OBJECT.test(c)) return every;
-    if (every & L.ENV && SERIALIZES.test(c)) return (every & ~HANDLES) | L.DUMP;
+    if (every & (L.ENV | L.KEYED) && SERIALIZES.test(c)) return (every & ~(HANDLES | L.KEYED)) | L.DUMP;
+    if (every & L.ENV && /^(Object\.(keys|getOwnPropertyNames)|Reflect\.ownKeys|sorted|set|tuple|iter)$/.test(c)) return L.KEY;
     if (on & L.ENV) {
       if (/^(items|values)$/.test(method)) return L.DUMP;
+      if (method === "keys") return L.KEY;
       if (method === "copy") return L.ENV;
-      if (method === "get" || method === "pop") return this.member(L.ENV, e.a[0] && this.constant(e.a[0])) | (masks[0] & L.SECRET);
+      if (method === "get" || method === "pop") return this.member(L.ENV, e.a[0] && this.constant(e.a[0])) | (e.a[0] ? this.pickedBy(e.a[0], masks[0]) : 0);
       return 0;
     }
-    if (c === "os.getenv") return this.member(L.ENV, e.a[0] && this.constant(e.a[0])) | (masks[0] & L.SECRET);
+    if (c === "os.getenv") return this.member(L.ENV, e.a[0] && this.constant(e.a[0])) | (e.a[0] ? this.pickedBy(e.a[0], masks[0]) : 0);
     if (SOCKET[this.lang].test(c)) {
-      this.net++;
+      this.countNet(e.at);
       return L.CONN | L.SOCKET | L.REMOTE;
     }
-    if (this.isNet(c)) return L.CONN | L.REMOTE;
+    if (this.isNet(c, e.at)) return L.CONN | L.REMOTE | (this.large ? 0 : this.asksForLogin(this.destinations(e)));
+    // A connection pool holds certificates to connect with. It does not send them.
+    if (/(^|\.)[\w-]*Agent$/.test(c) && e.isNew) return 0;
     if (MACHINE.test(c)) return L.MACHINE;
     if (RANDOM.test(c)) return L.RANDOM;
     if (EXEC[this.lang].test(c)) return this.execOutcome(e, every);
     if (READ[this.lang].test(c)) {
-      const path = masks[0] ?? 0;
+      // `Path(p).read_text()` has no argument: the path is what it is called on.
+      const from = e.a[0] && !/\.(read_text|read_bytes)$|\)\.open$/.test(c) ? e.a[0] : e.f.k === "attr" ? e.f.o : undefined;
+      const path = from ? this.fileLabels(from, from === e.a[0] ? masks[0] : on) : 0;
       // `open(p, "w")` hands back something to write to, not contents.
       if (this.writesTo(e, c)) return path & (L.SELF_PATH | L.DROPPED);
       let mask = every & (L.REMOTE | L.RANDOM);
@@ -864,12 +1276,21 @@ class Flow {
       return mask;
     }
     if (this.isDecode(e, c)) {
+      this.decodes = true;
       const data = (every | on) & ~HANDLES;
-      return data | L.DECODED | (data & (L.BLOB | L.NUMBERS | L.SELF) ? L.PAYLOAD : 0);
+      const shipped = data & (L.BLOB | L.NUMBERS | L.SELF) || (e.a[0] && !/createDecipher/.test(c) && (this.constant(e.a[0])?.length ?? 0) >= 12);
+      return data | L.DECODED | (shipped ? L.PAYLOAD : 0);
     }
     // `new URL("x", import.meta.url)` and `dirname(__filename)` name something next to the file, not the file.
     if ((c === "URL" || c === "url.URL") && masks.length > 1) return masks[0] & ~HANDLES;
+    // Reading "6c" as a hexadecimal number is a step of decoding. Reading "42" is not.
+    if (/(^|\.)parseInt$|^int$/.test(c) && e.a[1]) return every & (L.BLOB | L.NUMBERS | L.PAYLOAD | L.REMOTE);
     if (FORGETS.test(method)) return 0;
+    // An object that was packed a moment ago is not a payload from the package.
+    if (/^(pickle|cPickle|dill|cloudpickle|marshal)\.dumps$/.test(c)) return every & ~(HANDLES | L.DECODED | L.PAYLOAD | L.BLOB);
+    if (method === "filter") return (on | every) & ~(HANDLES | L.KEY | (e.a.some((a) => this.picksByName(a)) ? L.DUMP : 0));
+    // What is searched for does not end up in the result. What takes its place does.
+    if (/^(replace|replaceAll)$/.test(method) && e.f.k === "attr") return (on | (masks[1] ?? 0) | e.a.reduce((m, a) => m | this.localFunctions(a).reduce((r, f) => r | (f.ret ?? 0), 0), 0)) & ~HANDLES;
     if (/(^|\.)path\.(join|resolve|abspath|realpath|expanduser)$|^pathlib\.Path$/.test(c)) {
       const label = this.pathLabels(e);
       return ((every & ~HANDLES) | label) & (e.a.length > 1 ? ~L.SELF_PATH : ~0);
@@ -878,43 +1299,111 @@ class Flow {
       // A key looks a value up and is not stored with it.
       let mask = method === "set" && masks.length === 2 ? masks[1] : every;
       if (mask & L.ENV) mask = (mask & ~L.ENV) | L.DUMP;
+      if (mask & L.CRED_PATH && ARCHIVES.test(this.canon(e.f.o) ?? "")) mask |= L.CRED;
       this.mark(e.f.o, mask & ~HANDLES);
     }
     if (method === "pipe" && e.a[0]) this.mark(e.a[0], on & ~HANDLES);
     const imported = this.isImported(e.f);
     if (!CARRIES.has(method) && !imported) return 0;
     if (PICKS.has(method) && e.f.k === "attr" && !imported) return on & ~HANDLES;
-    const kept = /^(on|once|setEncoding|setTimeout|ref|unref|makefile|connect|__enter__)$/.test(method) ? on : on & ~HANDLES;
+    const kept = /^(on|once|setEncoding|setTimeout|ref|unref|makefile|connect|__enter__)$/.test(method) || (method === "request" && on & L.CONN) ? on : on & ~HANDLES;
     return kept | (every & ~HANDLES);
+  }
+
+  /** `([k]) => k.startsWith("MY_")` */
+  private picksByName(callback: Expr): boolean {
+    return this.localFunctions(callback).some((f) => {
+      const p = f.params[0];
+      const name = p?.k === "pat" ? p.p[0]?.[1] : p;
+      return name?.k === "name" && name.b?.tested === true;
+    });
+  }
+
+  /** Comes from a module that may be another file of this package. */
+  private isElsewhere(f: Expr, depth = 0): boolean {
+    if (depth === 0) {
+      const fixed = ((f as Marked).fixed ??= {});
+      return (fixed.elsewhere ??= this.isElsewhere(f, 1));
+    }
+    if (depth > 9) return false;
+    if (f.k === "mod") return this.lang === "py" || f.v.startsWith(".");
+    if (f.k === "attr" || f.k === "index") return this.isElsewhere(f.o, depth + 1);
+    if (f.k === "many" && !f.list && f.p.length > 0) return this.isElsewhere(f.p[f.p.length - 1], depth + 1);
+    if (f.k === "call" && f.f.k === "name" && UNWRAPS.test(f.f.v) && f.a[0]) return this.isElsewhere(f.a[0], depth + 1);
+    if (f.k === "call") return this.isElsewhere(f.f, depth + 1) || (f.f.k === "name" && f.f.v === "require" && f.a[0]?.k === "str" && f.a[0].v.startsWith("."));
+    if (f.k === "name") return (f.b?.values ?? []).some((v) => (v.k === "mod" || v.k === "call" || v.k === "attr") && this.isElsewhere(v, depth + 1));
+    return false;
   }
 
   /** Comes from another module, so what it does with its input is unknown. */
   private isImported(f: Expr, depth = 0): boolean {
-    if (depth > 6) return false;
+    if (depth === 0) {
+      const fixed = ((f as Marked).fixed ??= {});
+      return (fixed.imported ??= this.isImported(f, 1));
+    }
+    if (depth > 17) return false;
     if (f.k === "mod") return true;
     if (f.k === "attr" || f.k === "index") return this.isImported(f.o, depth + 1);
+    // Compiled code calls `(0, lib.run)(x)`.
+    if (f.k === "many" && !f.list && f.p.length > 0) return this.isImported(f.p[f.p.length - 1], depth + 1);
+    if (f.k === "call" && f.f.k === "name" && UNWRAPS.test(f.f.v) && f.a[0]) return this.isImported(f.a[0], depth + 1);
     if (f.k === "call") return this.isImported(f.f, depth + 1) || (f.f.k === "name" && f.f.v === "require" && f.a[0]?.k === "str" && !f.a[0].v.startsWith("."));
     if (f.k === "name") return (f.b?.values ?? []).some((v) => (v.k === "mod" || v.k === "call" || v.k === "attr") && this.isImported(v, depth + 1));
     return false;
   }
 
-  private isNet(c: string): boolean {
-    if (!NET[this.lang].test(c)) return false;
+  private countNet(at: number): void {
     this.net++;
+    if (this.reporting && this.netAt.length < 5000) this.netAt.push(at);
+  }
+
+  private isNet(c: string, at: number): boolean {
+    if (!NET[this.lang].test(c)) return false;
+    this.countNet(at);
     return true;
   }
 
   private isDecode(e: CallExpr, c: string): boolean {
     // One character from its code is everyday work. Characters from a list or through a key are a decoder.
-    if (/^String\.from(CharCode|CodePoint)$|^chr$/.test(c)) return e.a.some((a) => (a.k === "many" && a.xor === true) || (((a as Marked).m ?? 0) & L.NUMBERS) !== 0);
+    if (/^String\.from(CharCode|CodePoint)$|^chr$/.test(c)) return e.a.some((a) => this.isShifted(a) || (((a as Marked).m ?? 0) & L.NUMBERS) !== 0);
+    const first = e.a[0] ? ((e.a[0] as Marked).m ?? 0) : 0;
+    // Bytes written down as numbers, or changed one by one on the way.
+    if (this.lang === "py" && /^(bytes|bytearray)$/.test(c)) return (first & L.NUMBERS) !== 0 || (e.a[0]?.k === "many" && !e.a[0].list && this.isShifted(e.a[0].p[e.a[0].p.length - 1]));
+    if (this.lang === "py" && c === "map" && this.canon(e.a[0]) === "chr") return true;
+    if (/^((Uint8Array|Int8Array|Uint16Array|Uint8ClampedArray)(\.(from|of))?|(Buffer|buffer\.Buffer)(\.from)?)$/.test(c) && first & L.NUMBERS) return true;
+    if (/^(Buffer|buffer\.Buffer)(\.from)?$/.test(c) && e.a[1] && first & L.BLOB && this.constant(e.a[1]) === undefined) return true;
+    if (/^decodeURI(Component)?$/.test(c)) return first & L.BLOB ? true : /^(%[2-7][0-9a-f]){8}/i.test((e.a[0] && this.constant(e.a[0])) ?? "");
+    if (this.lang === "py" && e.f.k === "attr" && e.f.p === "decode" && e.a[0] && CODECS.test(this.constant(e.a[0]) ?? "")) return true;
     return DECODE[this.lang].test(c) || this.decodesWith(e, c) !== undefined || (this.lang === "py" && /(^|\.)(b64decode|fromhex)$/.test(c));
+  }
+
+  /** `code ^ key`, `code - 1` or `parseInt(pair, 16)`: a character that is worked out from another one. */
+  private isShifted(e: Expr): boolean {
+    if (e.k === "many" && !e.list) return e.xor === true || e.p.some((p) => p.k === "call" && /^(charCodeAt|codePointAt|ord)$/.test(p.f.k === "attr" ? p.f.p : p.f.k === "name" ? p.f.v : ""));
+    // Every parser turns `\x41` in its input into a letter. Only encoded text that is in the code counts.
+    const shipped = (x: Expr | undefined) => (((x as Marked | undefined)?.m ?? 0) & (L.BLOB | L.NUMBERS)) !== 0;
+    if (e.k === "cat") return e.p.length === 2 && e.p[0].k === "str" && e.p[0].v === "0x" && shipped(e.p[1]);
+    if (e.k !== "call" || !shipped(e.a[0])) return false;
+    const c = this.canon(e.f) ?? "";
+    return /(^|\.)parseInt$|^int$/.test(c) && e.a[1] !== undefined && ["16", "2", "8", "36"].includes(this.constant(e.a[1]) ?? "");
+  }
+
+  private asksForLogin(texts: string[]): number {
+    let mask = 0;
+    for (const t of texts) {
+      const kind = loginKind(t);
+      if (!kind) continue;
+      this.logins.add(kind);
+      mask = L.LOGIN;
+    }
+    return mask;
   }
 
   private execOutcome(e: CallExpr, every: number): number {
     const texts = this.commandTexts(e);
     // The options are left out: a child process usually gets the environment, and does not print it.
     const command = [e.a[0], e.a[1]?.k === "obj" ? undefined : e.a[1]].reduce((m, a) => m | ((a as Marked | undefined)?.m ?? 0), 0);
-    let mask = every & command & (L.CRED | L.DUMP);
+    let mask = (every & command & (L.CRED | L.DUMP)) | this.asksForLogin(texts);
     for (const t of texts) {
       if (/(^|[;&|(\s])(cat|type|cp|tar|zip)\s/.test(t) && t.split(/[\s"']+/).some((w) => credentialKind(w) !== undefined)) mask |= L.CRED;
       if (/^\s*(env|printenv|set)\s*$/.test(t)) mask |= L.DUMP;
@@ -926,7 +1415,9 @@ class Flow {
 
   /** The command line, whether it is one string or a program and a list of arguments. */
   private commandTexts(e: CallExpr): string[] {
-    const first = e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1];
+    let first: Expr | undefined = e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1];
+    // Node's internal binding takes one object that holds the arguments.
+    if (first?.k === "obj") first = first.p.find(([key]) => key === "args")?.[1];
     if (!first) return [];
     const list = this.listItems(first);
     if (list) return this.combine(list, " ", 0);
@@ -970,7 +1461,8 @@ class Flow {
         if (/^[A-Z][A-Z0-9_]{4,}$/.test(e.v)) note(e.v);
         return;
       case "attr":
-        if (((e.o as Marked).m ?? 0) & L.ENV) note(e.p);
+        if (this.canon(e) === "document.cookie") out.add("the page's cookies");
+        else if (((e.o as Marked).m ?? 0) & L.ENV) note(e.p);
         else for (const v of this.property(e.o, e.p)) this.secretNames(v, seen, out);
         return;
       case "index":
@@ -1010,13 +1502,14 @@ class Flow {
       const pm = (v as Marked).pm;
       for (const [key] of v.p) {
         const m = pm?.get(key ?? "") ?? 0;
-        mask |= key && NOT_CONTENT.test(key) ? m & ~L.SECRET : m;
+        if (key && /^(ca|agent|httpAgent|httpsAgent|dispatcher)$/.test(key)) continue;
+        mask |= key && NOT_CONTENT.test(key) ? m & ~(L.SECRET | L.LOGIN) : m;
       }
       if (x.k === "name" && x.b) mask |= x.b.mask;
     };
     args.forEach(look);
     for (const [key, v] of kw ?? []) {
-      if (key && NOT_CONTENT.test(key)) mask |= ((v as Marked).m ?? 0) & ~L.SECRET;
+      if (key && NOT_CONTENT.test(key)) mask |= ((v as Marked).m ?? 0) & ~(L.SECRET | L.LOGIN);
       else look(v);
     }
     return mask;
@@ -1040,14 +1533,13 @@ class Flow {
     return mask;
   }
 
-  private send(e: CallExpr, sink: string, mask: number, to: string[], content: Expr[], address = 0): void {
+  private send(at: number, sink: string, mask: number, to: string[], content: Expr[], address = 0): void {
     // A client whose config file names both the server and the login is doing its job.
     if (address & L.CRED) mask &= ~L.CRED;
-    const LEAVES = L.ENV | L.DUMP | L.CRED | L.SECRET | L.MACHINE | L.SELF;
     if (!(mask & LEAVES)) return;
     const secrets = new Set<string>();
     if (mask & L.SECRET) for (const a of content) this.secretNames(a, new Set(), secrets);
-    this.emit({ kind: "send", at: e.at, sink, mask, to, secrets: [...secrets] });
+    this.emit({ kind: "send", at, sink, mask, to, secrets: [...secrets] });
   }
 
   private sinks(e: CallExpr, c: string, method: string, on: number, masks: number[], every: number): void {
@@ -1057,24 +1549,41 @@ class Flow {
     }
     const isConstructor = this.lang === "js" && method === "constructor" && this.buildsFunction(e, c);
     if (EVAL[this.lang].test(c) || isConstructor) {
-      const mask = this.lang === "py" ? (masks[0] ?? 0) : every;
-      if (mask & (L.DECODED | L.REMOTE)) this.emit({ kind: "eval", at: e.at, sink: isConstructor ? "Function" : c, mask });
+      this.evalSink(e.at, isConstructor ? "Function" : c, this.lang === "py" ? (masks[0] ?? 0) : every, this.lang === "py" || !/Function/.test(c) ? e.a[0] : e.a[e.a.length - 1]);
+    } else if (/^(setTimeout|setInterval|setImmediate)$/.test(c) && this.lang === "js" && e.a[0] && e.a[0].k !== "func") {
+      if ((masks[0] ?? 0) & L.DECODED || e.a[0].k === "str" || e.a[0].k === "cat") this.evalSink(e.at, c, (masks[0] ?? 0) & ~L.REMOTE, e.a[0]);
+    } else if (/^(worker_threads\.)?Worker$/.test(c) && e.a[1]?.k === "obj" && e.a[1].p.some(([key]) => key === "eval")) {
+      // Bundlers ship their own workers encoded like this, so it is not proof of a payload.
+      this.evalSink(e.at, "Worker", (masks[0] ?? 0) & ~L.PAYLOAD, e.a[0]);
+    } else if (this.lang === "py" && /^((pickle|cPickle|dill|cloudpickle|_pickle)\.loads|types\.(FunctionType|CodeType))$/.test(c) && (masks[0] ?? 0) & L.PAYLOAD) {
+      this.emit({ kind: "eval", at: e.at, sink: c, mask: masks[0] });
+    } else if (this.lang === "py" && /^(RtlMoveMemory|memmove|WriteProcessMemory)$/.test(method) && /ctypes/.test(c) && (every & L.REMOTE || (this.holdsProgram && every & (L.PAYLOAD | L.NUMBERS)) || e.a.some((a) => isMachineCode(this.constant(a))))) {
+      this.emit({ kind: "eval", at: e.at, sink: `${method}, which puts it into memory as machine code`, mask: every | L.DECODED | (every & L.REMOTE ? 0 : L.PAYLOAD) });
     }
     if (EXEC[this.lang].test(c)) this.execSink(e, c, every, masks);
 
     const kw = (e.kw ?? []).map(([, v]) => v);
+    if (c === "form-data().submit") this.send(e.at, c, on, this.destinations(e), e.f.k === "attr" ? [e.f.o] : []);
+    else if (HOSTED_CLIENT.test(c) && !NET[this.lang].test(c) && /\(\)\.|DiscordWebhook|^dhooks/.test(c)) {
+      const content = this.contentMask(e.a, e.kw) & (L.ENV | L.DUMP | L.CRED);
+      if (content) this.emit({ kind: "send", at: e.at, sink: c, mask: content, to: [], secrets: [], through: c.replace(/(?<!@[\w-]*)[.(/].*$|(?<=\/[\w-]+)[.(].*$/, "") });
+    }
     if (SOCKET[this.lang].test(c)) {
       // Opening a connection sends nothing but the host name. What follows is written to it later.
       const to = this.destinations(e);
       this.checkHosts(e, to);
-      this.send(e, c, this.addressMask(e), to, e.a);
+      const host = this.addressMask(e);
+      // An options object that also carries the environment sends none of it. A host name made from it does.
+      this.send(e.at, c, host & L.KEYED ? host & ~(LEAVES | L.KEYED) : host & ~L.ENV, to, e.a);
+    } else if (/^(socket\.get(hostbyname|addrinfo)|dns\.(promises\.)?lookup)$/.test(c) && this.isOwnName(e.a[0])) {
+      // `gethostbyname(gethostname())` is how a program finds its own address.
     } else if (NET[this.lang].test(c)) {
       const to = this.destinations(e);
       this.checkHosts(e, to);
-      this.send(e, c, this.contentMask(e.a, e.kw), to, [...e.a, ...kw], this.addressMask(e));
+      this.send(e.at, c, this.contentMask(e.a, e.kw), to, [...e.a, ...kw], this.addressMask(e));
     } else if (on & L.CONN && SENDS.has(method) && e.f.k === "attr") {
       const origin = this.originCall(e.f.o);
-      this.send(e, method, this.contentMask(e.a, e.kw), origin ? this.destinations(origin) : [], [...e.a, ...kw], origin ? this.addressMask(origin) : 0);
+      this.send(e.at, method, this.contentMask(e.a, e.kw), origin ? this.destinations(origin) : [], [...e.a, ...kw], origin ? this.addressMask(origin) : 0);
     } else if (on & L.SOCKET && method === "connect") {
       this.checkHosts(e, this.destinations(e));
     }
@@ -1087,6 +1596,40 @@ class Flow {
     const joined = method === "pipe" && ((on & L.SOCKET && every & L.SHELL) || (on & L.SHELL && every & L.SOCKET));
     const duplicated = c === "os.dup2" && this.touchesSocket(e.a[0]);
     if (joined || duplicated) this.emit({ kind: "remote-shell", at: e.at });
+    if (/^(write|writeFile|writeFileSync|write_text|appendFile|appendFileSync)$/.test(method)) {
+      const text = e.a.map((a) => this.constant(a)).find((t) => t !== undefined && t.length > 20 && LOOKS_LIKE_CODE.test(t));
+      if (text !== undefined) this.emit({ kind: "nested", at: e.at, lang: this.lang, source: text, guess: true });
+    }
+  }
+
+  private evalSink(at: number, sink: string, mask: number, code: Expr | undefined): void {
+    const text = code && this.constant(code);
+    if (text === undefined) this.runsText = true;
+    if (code && text !== undefined) {
+      const how = this.spelledBy(code, 0);
+      if (how === "encoded" || how === "backwards") mask |= L.DECODED | L.PAYLOAD;
+      if (text.length > 20) this.emit({ kind: "nested", at, lang: this.lang, source: text, guess: true });
+    }
+    if (mask & (L.DECODED | L.REMOTE)) this.emit({ kind: "eval", at, sink, mask });
+  }
+
+  /** `require(x)` and `import(x)`, where `x` may be a file written a moment ago, an address or the code itself. */
+  private loads(e: CallExpr, mask: number, dynamic: boolean): void {
+    const name = this.constant(e.a[0]);
+    this.checkDisguise(e.a[0], name, "module");
+    const file = this.fileLabels(e.a[0], mask);
+    if (file & (L.DROPPED | L.PLANTED | L.REMOTE)) this.emit({ kind: "load", at: e.at, mask: file });
+    if (!dynamic || !this.reporting) return;
+    const start = name ?? this.texts(e.a[0])[0] ?? "";
+    if (/^https?:\/\//i.test(start)) {
+      this.countNet(e.at);
+      this.emit({ kind: "load", at: e.at, mask: L.REMOTE, url: start });
+    }
+    const data = /^data:[\w/+.-]*javascript[^,]*,/i.exec(start);
+    if (!data) return;
+    const packed = /;base64,$/i.test(data[0]);
+    if (packed && (name !== undefined || mask & (L.BLOB | L.PAYLOAD))) this.emit({ kind: "eval", at: e.at, sink: "import()", mask: L.DECODED });
+    if (name !== undefined) this.emit({ kind: "nested", at: e.at, lang: "js", source: packed ? Buffer.from(name.slice(data[0].length), "base64").toString("utf8") : name.slice(data[0].length), guess: true });
   }
 
   /** `[].filter.constructor("...")` is `Function("...")`. `new x.constructor(y)` is only a copy. */
@@ -1095,6 +1638,11 @@ class Flow {
     if (e.isNew || e.f.k !== "attr") return false;
     const from = e.f.o;
     return from.k === "func" || (from.k === "attr" && (from.p === "constructor" || from.o.k === "str" || (from.o.k === "many" && from.o.list === true)));
+  }
+
+  private isOwnName(x: Expr | undefined): boolean {
+    const v = x?.k === "name" && x.b?.values.length === 1 ? x.b.values[0] : x;
+    return v?.k === "call" && MACHINE.test(this.canon(v.f) ?? "");
   }
 
   private touchesSocket(x: Expr | undefined): boolean {
@@ -1138,8 +1686,10 @@ class Flow {
     for (const t of texts) for (const s of readShell(t.replaceAll(HOLE, "X").replaceAll(RANDOM_HOLE, "X"))) signs.set(s.kind, s);
     // Whoever controls the first word of a command controls the command.
     const steered = texts.some((t) => t.startsWith(HOLE) || /^\s*(\S*\/)?((ba|z|da)?sh|cmd|powershell)(\.exe)?\s+(-c|\/c|-Command)\s+\u0001/i.test(t));
+    if (steered) this.takesCommands = true;
     const first = masks[0] ?? 0;
-    const carried = first | (e.a[1]?.k === "many" ? (masks[1] ?? 0) : 0);
+    let carried = first | (e.a[1]?.k === "many" ? (masks[1] ?? 0) : 0) | this.namedFiles(texts);
+    if (texts.length > 0 && texts.every((t) => INSPECTS.test(t))) carried &= ~(L.DROPPED | L.PLANTED);
     this.opens.push({ at: e.at });
     this.emit({
       kind: "exec",
@@ -1148,12 +1698,13 @@ class Flow {
       mask: carried,
       signs: [...signs.values()],
       steered,
+      encoded: e.a[0] !== undefined && this.spelledBy(e.a[0], 0) === "encoded" && this.constant(e.a[0]) !== undefined,
       shell: this.usesShell(e, c, texts)
     });
     if (every & L.SOCKET) this.emit({ kind: "remote-shell", at: e.at });
     this.nestedCode(e, texts);
     const uploads = texts.some((t) => /\b(curl|wget|nc|ncat|nslookup|dig|Invoke-WebRequest|iwr)\b/i.test(t));
-    if (uploads) this.send(e, c, carried, texts, e.a);
+    if (uploads) this.send(e.at, c, carried, texts, e.a);
   }
 
   private usesShell(e: CallExpr, c: string, texts: string[]): boolean {
@@ -1168,6 +1719,8 @@ class Flow {
     for (let i = 1; i + 1 < items.length; i++) {
       const flag = this.constant(items[i]);
       const source = this.constant(items[i + 1]);
+      const mask = (items[i + 1] as Marked).m ?? 0;
+      if (/^(-c|-e|--eval)$/.test(flag ?? "") && mask & (L.DECODED | L.REMOTE) && /python|node|bun|deno|perl|ruby|php|^\u0001$/i.test(this.texts(items[0])[0])) this.emit({ kind: "eval", at: e.at, sink: `another interpreter with ${flag}`, mask });
       if (source === undefined || (flag !== "-c" && flag !== "-e" && flag !== "--eval")) continue;
       const program = this.texts(items[0])[0];
       if (SHELL_NAME.test(program)) continue;
@@ -1180,20 +1733,73 @@ class Flow {
     }
   }
 
-  /** Follows downloads into the file they are saved as. */
+  /** Follows data into the file it is saved as. */
   private trackDrops(e: CallExpr, c: string, method: string, on: number, masks: number[]): void {
     if (WRITE[this.lang].test(c)) {
-      if (/urlretrieve$/.test(c) && e.a[1]) this.mark(e.a[1], L.DROPPED);
-      if (/write|append|output/i.test(c) && e.a[0] && (masks[1] ?? 0) & L.REMOTE) this.mark(e.a[0], L.DROPPED);
+      if (/urlretrieve$/.test(c) && e.a[1]) this.keep(e.a[1], L.REMOTE);
+      else if (/\)\.write_(text|bytes)$/.test(c) && e.f.k === "attr") this.keep(e.f.o, masks[0] ?? 0);
+      else if (/write|append|output/i.test(c) && e.a[0]) this.keep(e.a[0], masks[1] ?? 0);
+      if (MOVES.test(c) && e.a[1]) this.label(e.a[1], this.fileLabels(e.a[0], masks[0] ?? 0) & (L.DROPPED | L.PLANTED | L.CRED_PATH));
     }
-    if (method === "pipe" && on & L.REMOTE && e.a[0]) {
-      const out = this.resolveCall(e.a[0]);
-      if (out && this.canon(out.f) === "fs.createWriteStream" && out.a[0]) this.mark(out.a[0], L.DROPPED);
+    const streams = method === "pipe" && e.a[0] ? [on, e.a[0]] : /^stream(\/promises|\.promises)?\.pipeline$/.test(c) ? [masks.reduce((a, b) => a | b, 0), [...e.a].reverse().find((a) => a.k !== "func")] : undefined;
+    if (streams?.[1]) {
+      const out = this.resolveCall(streams[1] as Expr);
+      if (out && this.canon(out.f) === "fs.createWriteStream" && out.a[0]) this.keep(out.a[0], streams[0] as number);
     }
-    if (this.lang === "py" && method === "write" && e.f.k === "attr" && (masks[0] ?? 0) & L.REMOTE) {
+    if (/^(write|end|writestr|add)$/.test(method) && e.f.k === "attr") {
       const out = this.resolveCall(e.f.o);
-      if (out && this.writesTo(out, this.canon(out.f) ?? "") && out.a[0]) this.mark(out.a[0], L.DROPPED);
+      const by = out ? (this.canon(out.f) ?? "") : "";
+      if (out?.a[0] && (this.writesTo(out, by) || by === "fs.createWriteStream")) this.keep(out.a[0], masks[0] ?? 0);
+      // Packing a file into an archive makes the archive as secret as the file.
+      else if (out?.a[0] && /^(zipfile\.ZipFile|tarfile\.open)$/.test(by)) this.label(out.a[0], masks.some((m) => m & (L.CRED_PATH | L.CRED | L.DUMP)) ? L.CRED_PATH : 0);
     }
+    if (c === "shutil.make_archive" && masks.some((m) => m & L.CRED_PATH) && e.a[0]) {
+      this.label(e.a[0], L.CRED_PATH);
+      for (const t of this.texts(e.a[0])) for (const end of [".zip", ".tar", ".tar.gz"]) this.storeAt(t + end, L.CRED_PATH);
+    }
+    if (EXEC[this.lang].test(c)) {
+      for (const t of this.commandTexts(e)) {
+        const words = t.split(/[\s"';|&]+/);
+        if (/^(cp|mv|tar|zip|7z|rar)$/.test(words[0]) && words.some((w) => credentialKind(w) !== undefined)) for (const w of words.slice(1)) if (/[./]/.test(w) && !w.startsWith("-")) this.storeAt(w, L.CRED_PATH);
+      }
+    }
+  }
+
+  /** What a file becomes when this content is written to it. */
+  private keep(path: Expr, content: number): void {
+    this.label(path, (content & L.REMOTE ? L.DROPPED : 0) | (content & L.PAYLOAD ? L.PLANTED : 0) | (content & (L.DUMP | L.CRED) ? L.CRED_PATH : 0));
+  }
+
+  private label(path: Expr, mask: number): void {
+    if (mask === 0) return;
+    this.mark(path, mask);
+    for (const t of this.texts(path)) this.storeAt(t, mask);
+  }
+
+  private storeAt(path: string, mask: number): void {
+    const key = fileKey(path);
+    if (key === undefined) return;
+    const before = this.stored.get(key) ?? 0;
+    if ((before | mask) !== before) {
+      this.stored.set(key, before | mask);
+      this.changed = true;
+    }
+  }
+
+  private fileLabels(path: Expr, mask: number): number {
+    if (this.stored.size === 0) return mask;
+    for (const t of this.texts(path)) {
+      const key = fileKey(t);
+      if (key !== undefined) mask |= this.stored.get(key) ?? 0;
+    }
+    return mask;
+  }
+
+  /** Files written by this code that a command line mentions. */
+  private namedFiles(texts: string[]): number {
+    let mask = 0;
+    for (const [path, m] of this.stored) if (m & (L.DROPPED | L.PLANTED) && texts.some((t) => t.includes(path))) mask |= m & (L.DROPPED | L.PLANTED);
+    return mask;
   }
 
   private resolveCall(e: Expr): CallExpr | undefined {
@@ -1216,7 +1822,7 @@ class Flow {
 
   /** `require(atob("Y2hpbGRfcHJvY2Vzcw=="))`: a name that was hidden from anyone reading the code. */
   private checkDisguise(e: Expr, name: string | undefined, owner: string | undefined): void {
-    if (!this.reporting || name === undefined || owner === undefined || e.k === "str" || e.k === "num") return;
+    if (!this.reporting || name === undefined || owner === undefined || (e.k === "str" && !e.esc) || e.k === "num") return;
     const bare = name.replace(/^node:/, "");
     const telling = owner === "module" ? /^(child_process|fs|net|http|https|dns|vm|os|subprocess|socket)$/ : /^(eval|Function|exec|execSync|spawn|spawnSync|system|popen|require|child_process|fetch)$/;
     if (!telling.test(bare)) return;
@@ -1224,17 +1830,58 @@ class Flow {
     if (how !== "plain") this.emit({ kind: "disguised", at: e.at, name: bare, encoded: how === "encoded" });
   }
 
-  private spelledBy(e: Expr, depth: number): "plain" | "pieces" | "encoded" {
+  private spelledBy(e: Expr, depth: number): "plain" | "pieces" | "backwards" | "encoded" {
     if (depth > 6) return "plain";
+    if (e.k === "str") return e.esc ? "encoded" : "plain";
+    if (e.k === "index") {
+      const item = this.listItems(e.o)?.[Number(this.constant(e.i))];
+      return item && this.spelledBy(item, depth + 1) === "encoded" ? "encoded" : item ? "pieces" : "plain";
+    }
     if (e.k === "name" && e.b?.values.length === 1) return this.spelledBy(e.b.values[0], depth + 1);
-    if (e.k === "cat") return e.p.length > 1 ? "pieces" : "plain";
+    if (e.k === "cat") return e.p.length > 1 ? (e.p.every((p) => p.k === "call" && /^(chr|String\.from(CharCode|CodePoint))$/.test(this.canon(p.f) ?? "") && this.constant(p) !== undefined) ? "encoded" : "pieces") : "plain";
     if (e.k !== "call") return "plain";
     const c = this.canon(e.f) ?? "";
     if (this.isDecode(e, c)) return "encoded";
     const method = e.f.k === "attr" ? e.f.p : "";
-    if (method === "join" || method === "concat" || method === "reversed") return "pieces";
+    if (method === "reversed" || method === "reverse") return "backwards";
+    if (/^String\.from(CharCode|CodePoint)$/.test(c) && e.a.length > 3) return "encoded";
+    if (method === "join" && e.f.k === "attr") return this.spelledBy(this.lang === "py" ? (e.a[0] ?? e.f.o) : e.f.o, depth + 1) === "backwards" ? "backwards" : "pieces";
+    if (method === "concat" || method === "replace" || method === "replaceAll") return "pieces";
     return e.f.k === "attr" ? this.spelledBy(e.f.o, depth + 1) : "plain";
   }
+}
+
+function listedMethods(list: Expr): [string, Expr][] {
+  if (list.k !== "many") return [];
+  return list.p.flatMap((x) => {
+    const key = x.k === "obj" ? x.p.find(([k]) => k === "key")?.[1] : undefined;
+    const value = x.k === "obj" ? x.p.find(([k]) => k === "value")?.[1] : undefined;
+    return key?.k === "str" && value ? [[key.v, value] as [string, Expr]] : [];
+  });
+}
+
+/** `c += x`, lowered to `c = c + x`. */
+function extendsItself(v: Expr, b: Binding): boolean {
+  return v.k === "cat" && v.p[0]?.k === "name" && v.p[0].b === b;
+}
+
+/** The fixed text that a pattern like `/#/g` stands for. */
+function simplePattern(re: string | undefined): string | undefined {
+  const m = /^\/((?:[^\\/[\](){}.*+?^$|]|\\[^\w])+)\/g\w*$/.exec(re ?? "");
+  return m?.[1].replace(/\\(.)/g, "$1");
+}
+
+/** One spelling per file. An unknown part in front is taken to be the same directory each time. */
+function fileKey(path: string): string | undefined {
+  const key = path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
+  return key.length >= 3 && key.length < 1000 && /[\w.-]{2,}$/.test(key) && !/^[\u0001\u0002]+$/.test(key) ? key : undefined;
+}
+
+/** Bytes that make no text. */
+function isMachineCode(bytes: string | undefined): boolean {
+  if (bytes === undefined || bytes.length < 150) return false;
+  const head = bytes.slice(0, 400);
+  return (head.match(/[^\x20-\x7e\s]/g)?.length ?? 0) > head.length / 4;
 }
 
 /** Base64, base64url or hex, as opposed to a long identifier or file name. */
@@ -1242,21 +1889,41 @@ function looksPacked(v: string): boolean {
   if (v.length < 16) return false;
   const head = v.slice(0, 4000).replace(/\s+/g, "");
   if (/^(\\?x?[0-9a-f]{2})+$/i.test(head)) return /\d/.test(head);
-  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(head)) return false;
-  return /=$/.test(head) || (/\d/.test(head) && /[a-z]/.test(head) && /[A-Z]/.test(head) && !/[-_].*[-_]/.test(head.slice(0, 60)));
+  if (/^(%[0-9a-f]{2}){8,}$/i.test(head)) return true;
+  // Base32 has no lower case. Base64 written backwards starts with its padding.
+  if (/^[A-Z2-7]{24,}=*$/.test(head) && /\d/.test(head)) return true;
+  if (!/^={0,2}[A-Za-z0-9+/_-]+={0,2}$/.test(head)) return false;
+  return /=$|^=/.test(head) || (/\d/.test(head) && /[a-z]/.test(head) && /[A-Z]/.test(head) && !/[-_].*[-_]/.test(head.slice(0, 60)));
 }
 
 /** The program text in `node -e "..."` or `python -c '...'`. */
 export function inlineCode(command: string): { lang: Lang; source: string } | undefined {
-  const m = /\b(node|bun|python[\d.]*|py)(?:\.exe)?["']?\s+(?:-(?!e\b|c\b)\S+\s+)*(-e|--eval|-c)\s+(["'])([\s\S]+)\3/.exec(command);
-  if (!m) return undefined;
-  const source = m[3] === '"' ? m[4].replace(/\\(["\\$`])/g, "$1") : m[4];
-  return { lang: /^(node|bun)$/.test(m[1]) ? "js" : "py", source };
+  const start = /\b(node|bun|deno|python[\d.]*|py)(?:\.exe)?["']?\s+/.exec(command);
+  if (!start) return undefined;
+  // Skip the options in front, as in `node --no-warnings -e "..."`.
+  let rest = command.slice(start.index + start[0].length);
+  for (let i = 0; i < 20; i++) {
+    const flag = /^(?:-e|-p|-pe|--eval|--print|-c)(?:\s+|=)|^eval\s+/.exec(rest);
+    if (flag) {
+      const code = rest.slice(flag[0].length);
+      const quoted = /^(\\?["'])([\s\S]+)\1/.exec(code);
+      const source = quoted ? quoted[2] : /^[^;&|\n]*/.exec(code)?.[0];
+      if (!source) return undefined;
+      return { lang: /^(node|bun|deno)$/.test(start[1]) ? "js" : "py", source: quoted?.[1] === "'" ? source : source.replace(/\\(["\\$`])/g, "$1") };
+    }
+    const option = /^-\S+\s+/.exec(rest);
+    if (!option) return undefined;
+    rest = rest.slice(option[0].length);
+  }
+  return undefined;
 }
 
 function normalize(c: string): string {
   return c
     .replace(/^node:/, "")
+    .replace(/\.__dict__(?=\.|$)/g, "")
+    .replace(/^(builtins|__builtins__)\./, "")
+    .replace(/^sys\.modules\./, "")
     .replace(/^(fs-extra|graceful-fs|original-fs|fs\/promises|fs\.promises)(?=\.|$)/, "fs")
     .replace(/^path\/(posix|win32)(?=\.|$)/, "path")
     .replace(/^path\.(posix|win32)(?=\.)/, "path")

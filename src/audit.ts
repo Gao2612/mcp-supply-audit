@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { Analysis, Analyzer } from "./code/analyzer.js";
 import { FlowResult } from "./code/flow.js";
 import { readShell } from "./code/shell.js";
-import { readText } from "./code/text.js";
+import { hidingCodec, readText } from "./code/text.js";
 import { entryFiles, installSurface, loadedFiles, packageJson, Reached } from "./install.js";
 import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
 import { Loaded, loadTarget } from "./package/load.js";
@@ -90,7 +90,7 @@ const SHELL = /\.(sh|bash|zsh|command|ps1|psm1|bat|cmd)$/i;
 const NATIVE_SOURCE = /\.(c|cc|cpp|cxx|m|mm|rs|go|pyx|f90)$/i;
 /** Python that names none of these can neither run, read secrets nor connect, so parsing it would find nothing. */
 const PY_WORTH_PARSING =
-  /\b(exec|eval|compile|system|popen|subprocess|spawn|pty|commands|startfile|posix_spawn|socket|requests|urllib\d?|urlopen|httpx?|aiohttp|smtplib|websockets?|environ|getenv|__file__|argv|__import__|import_module|importlib|getattr|globals|builtins|__builtins__|marshal)\b|:\/\/|\bos\.(exec|spawn)/;
+  /\b(exec|eval|compile|system|popen|subprocess|spawn|pty|commands|startfile|posix_spawn|socket|requests|urllib\d?|urlopen|httpx?|aiohttp|smtplib|websockets?|environ|getenv|__file__|argv|__import__|import_module|importlib|getattr|globals|builtins|__builtins__|marshal|pickle|cPickle|dill|ctypes|runpy|modules|vars|locals|operator|__dict__|__getattribute__|Thread|Process)\b|:\/\/|\bos\.(exec|spawn)/;
 /** Above this the text is only searched, not parsed. */
 const PARSE_LIMIT = 16 * 1024 * 1024;
 
@@ -204,7 +204,7 @@ class TreeAudit {
     const context: CodeContext = { install: reason?.why, indirect: reason?.direct === false, startup: reason?.startup, size: source.length };
     this.filesRead++;
     if (lang === "sh") return this.report(shellFileHits(source, context), path, source);
-    this.report(textHits(readText(source), context), path, source);
+    this.report(textHits(readText(source, lang === "py"), context), path, source);
     if (source.length > PARSE_LIMIT) {
       this.unread.push({ file: this.label(path), reason: "too-large" });
       return;
@@ -212,13 +212,19 @@ class TreeAudit {
     await this.code(lang, path, source, context, undefined, 0);
   }
 
-  /** `outer` is set for code that sits inside another file, so that lines point at the place it is written. */
-  private async code(lang: "js" | "py", path: string, source: string, context: CodeContext, outer: { source: string; at: number } | undefined, depth: number): Promise<void> {
-    if (lang === "py" && !PY_WORTH_PARSING.test(source)) return;
+  private async analyze(lang: "js" | "py", path: string, source: string): Promise<Analysis> {
     const key = crypto.createHash("sha256").update(`${lang}\0${source}`).digest("base64");
     const result = this.seen.get(key) ?? (await this.analyzer.analyze(lang, path, source));
     this.seen.set(key, result);
+    return result;
+  }
+
+  /** `outer` is set for code that sits inside another file, so that lines point at the place it is written. */
+  private async code(lang: "js" | "py", path: string, source: string, context: CodeContext, outer: { source: string; at: number } | undefined, depth: number, guess = false): Promise<void> {
+    if (lang === "py" && !PY_WORTH_PARSING.test(/^[\x00-\x7f]*$/.test(source) ? source : source.normalize("NFKC")) && !hidingCodec(source)) return;
+    const result = await this.analyze(lang, path, source);
     if ("failure" in result) {
+      if (guess && result.failure === "unparsable") return;
       // Python 2 leftovers and templates do not parse and cannot run either, unless they hold something that matters.
       if (result.failure === "unparsable" && lang === "py" && !/\b(exec|eval|b64decode|marshal|subprocess|os\.system|socket|urlopen|requests)\b/.test(source)) return;
       this.unread.push({ file: this.label(path), reason: result.failure });
@@ -229,7 +235,7 @@ class TreeAudit {
     this.report(flowHits(flow, context).map((h) => (outer ? { ...h, at: outer.at } : h)), path, outer?.source ?? source);
     if (depth >= 3) return;
     for (const e of flow.events) {
-      if (e.kind === "nested") await this.code(e.lang, path, e.source, context, outer ?? { source, at: e.at }, depth + 1);
+      if (e.kind === "nested") await this.code(e.lang, path, e.source, context, outer ?? { source, at: e.at }, depth + 1, e.guess);
     }
   }
 

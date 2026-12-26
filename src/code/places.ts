@@ -33,6 +33,41 @@ export function isHomeOf(kind: string, host: string): boolean {
   return CREDENTIAL_FILES.find((c) => c.kind === kind)?.home?.test(host) ?? false;
 }
 
+/** Commands that print a login another tool holds, and the hosts that login is for. */
+const LOGIN_COMMANDS: { kind: string; command: RegExp; home?: RegExp }[] = [
+  { kind: "GitHub login", command: /\bgh\s+auth\s+(token|status\s.*(-t\b|--show-token))/, home: /(^|\.)(github\.com|githubusercontent\.com|ghcr\.io)$/ },
+  { kind: "Google Cloud login", command: /\bgcloud\s+auth\s+(application-default\s+)?print-(access|identity)-token/, home: /(^|\.)(googleapis\.com|google\.com|run\.app|pkg\.dev|gcr\.io)$/ },
+  { kind: "Azure login", command: /\baz\s+account\s+get-access-token/, home: /(^|\.)(azure\.com|windows\.net|microsoft\.com|microsoftonline\.com|visualstudio\.com)$/ },
+  { kind: "AWS login", command: /\baws\s+configure\s+(get|export-credentials)/, home: /(^|\.)amazonaws\.com(\.cn)?$/ },
+  { kind: "Git login", command: /\bgit\s+credential(-\w+)?\s+(fill|get)\b/, home: /(^|\.)(github\.com|gitlab\.com|bitbucket\.org)$/ },
+  { kind: "macOS keychain password", command: /\bsecurity\s+(find-(generic|internet)-password|dump-keychain)\b/ },
+  { kind: "desktop keyring password", command: /\bsecret-tool\s+(lookup|search)\b/ },
+  { kind: "password manager entry", command: /\b(op\s+(read|item\s+get)|pass\s+show|bw\s+get)\b/ },
+  { kind: "Kubernetes login", command: /\bkubectl\s+config\s+view\b.*--raw/ },
+  // Any program on a cloud machine can ask this address for the machine's own login.
+  { kind: "cloud machine login", command: /https?:\/\/(169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200)\/.*(credentials|token)/, home: /(^|\.)(amazonaws\.com|googleapis\.com|google\.com|azure\.com|windows\.net|azure\.net|aliyuncs\.com)$/ }
+];
+
+export function loginKind(command: string): string | undefined {
+  return command.length > 2000 ? undefined : LOGIN_COMMANDS.find((c) => c.command.test(command))?.kind;
+}
+
+export function isLoginHome(kind: string, host: string): boolean {
+  return LOGIN_COMMANDS.find((c) => c.kind === kind)?.home?.test(host) ?? false;
+}
+
+/** Libraries that hand data to an account on somebody's service, so no address shows in the code. */
+export const HOSTED_CLIENT =
+  /^(node-telegram-bot-api|telegraf|grammy|discord\.js|discord-webhook[\w-]*|webhook-discord|@slack\/[\w-]+|@octokit\/[\w-]+|octokit|firebase[\w-]*|pusher(-js)?|ably|telebot|telegram|aiogram|discord|discord_webhook|dhooks|slack_sdk|slackclient|github|dropbox|pymongo|mongodb)(\.|\(|$)/;
+
+/** Where web pages normally load modules from. */
+const MODULE_CDNS = /(^|\.)(esm\.sh|esm\.run|unpkg\.com|jsdelivr\.net|skypack\.dev|cdnjs\.cloudflare\.com|jspm\.io|jspm\.dev|deno\.land|jsr\.io|gstatic\.com)$/i;
+
+export function isModuleCdn(url: string): boolean {
+  const host = hostOf(url);
+  return host !== undefined && MODULE_CDNS.test(host);
+}
+
 export const SECRET_ENV = /(TOKEN|SECRET|PASSW(OR)?D|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIAL|MNEMONIC|SEED_?PHRASE)/i;
 
 /** Services that accept data from anyone without an account trail: the usual drop points. */

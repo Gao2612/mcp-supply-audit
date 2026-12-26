@@ -72,7 +72,26 @@ class Lowering {
   }
 
   private statements(list: readonly ts.Statement[]): Expr[] {
-    return list.map((s) => this.statement(s));
+    return list.flatMap((s) => {
+      const lowered = this.statement(s);
+      const names = ts.canHaveModifiers(s) && ts.getModifiers(s)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? this.exportedNames(s) : [];
+      return names.length > 0 ? [lowered, ...names.map(([as, name]) => this.exports(as, { k: "name", v: name, at: this.at(s) }))] : [lowered];
+    });
+  }
+
+  /** `export const a = 1` is lowered to `const a = 1; exports.a = a`, the form that CommonJS uses. */
+  private exports(as: string, v: Expr): Expr {
+    const at = v.at;
+    return { k: "set", t: { k: "attr", o: { k: "name", v: "exports", at }, p: as, at }, v, at };
+  }
+
+  private exportedNames(node: ts.Statement): [string, string][] {
+    if (ts.isVariableStatement(node)) return node.declarationList.declarations.flatMap((d) => (ts.isIdentifier(d.name) ? [[d.name.text, d.name.text] as [string, string]] : []));
+    if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name) {
+      const isDefault = ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+      return [[isDefault ? "default" : node.name.text, node.name.text]];
+    }
+    return [];
   }
 
   private get frame(): string[] {
@@ -140,6 +159,7 @@ class Lowering {
         const init = node.initializer;
         let t: Target;
         if (ts.isVariableDeclarationList(init)) {
+          if (!init.declarations[0]) return [v, this.statement(node.statement)];
           t = this.pattern(init.declarations[0].name, init.flags & ts.NodeFlags.BlockScoped ? this.scope : this.frame);
         } else {
           t = this.target(init);
@@ -183,10 +203,18 @@ class Lowering {
       this.scope.push(node.name.text);
       return { k: "set", t: { k: "name", v: node.name.text, at }, v: { k: "mod", v: from.text, at }, at };
     }
-    if (ts.isExportAssignment(node)) return this.expr(node.expression);
+    if (ts.isExportAssignment(node)) return this.exports("default", this.expr(node.expression));
     if (ts.isExportDeclaration(node)) {
-      const from = node.moduleSpecifier;
-      return from && ts.isStringLiteralLike(from) ? { k: "mod", v: from.text, at } : NOTHING;
+      if (node.isTypeOnly) return NOTHING;
+      const from = node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier) ? node.moduleSpecifier.text : undefined;
+      const mod: Expr = from === undefined ? NOTHING : { k: "mod", v: from, at };
+      const clause = node.exportClause;
+      if (!clause) return this.exports("*", mod);
+      if (ts.isNamespaceExport(clause)) return this.exports(clause.name.text, mod);
+      return { k: "many", p: clause.elements.map((el) => {
+        const name = (el.propertyName ?? el.name).text;
+        return this.exports(el.name.text, from === undefined ? { k: "name", v: name, at } : name === "default" ? mod : { k: "attr", o: mod, p: name, at });
+      }), at };
     }
     if (ts.isModuleDeclaration(node) && node.body && ts.isModuleBlock(node.body)) {
       const body = node.body;
@@ -284,8 +312,16 @@ class Lowering {
   private expr(node: ts.Expression): Expr {
     const at = this.at(node);
     if (ts.isIdentifier(node)) return node.text === "undefined" ? NOTHING : { k: "name", v: node.text, at };
-    if (ts.isStringLiteralLike(node)) return { k: "str", v: node.text, at };
+    if (ts.isStringLiteralLike(node)) return this.isEscaped(node) ? { k: "str", v: node.text, esc: true, at } : { k: "str", v: node.text, at };
+    if (ts.isRegularExpressionLiteral(node)) return { k: "drop", p: [], re: node.text, at };
     if (ts.isNumericLiteral(node)) return { k: "num", v: Number(node.text), at };
+    if (ts.isPropertyAccessExpression(node)) {
+      const o = node.expression;
+      // At the top of a file, `module.exports.x` and `exports.x` are the same place.
+      if (this.frames.length === 1 && ts.isPropertyAccessExpression(o) && o.name.text === "exports" && ts.isIdentifier(o.expression) && o.expression.text === "module") {
+        return { k: "attr", o: { k: "name", v: "exports", at }, p: node.name.text, at: this.at(node.name) };
+      }
+    }
     if (ts.isPropertyAccessExpression(node)) return { k: "attr", o: this.expr(node.expression), p: node.name.text, at: this.at(node.name) };
     if (ts.isElementAccessExpression(node)) {
       return { k: "index", o: this.expr(node.expression), i: this.expr(node.argumentExpression), at: this.at(node.argumentExpression) };
@@ -294,6 +330,8 @@ class Lowering {
       if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
         return { k: "call", f: { k: "name", v: "require", at }, a: this.args(node.arguments), at };
       }
+      const passedOn = this.compiledExport(node, at);
+      if (passedOn) return passedOn;
       const f = this.expr(node.expression);
       return { k: "call", f, a: this.args(node.arguments), at: "at" in f && f.k === "attr" ? f.at : at };
     }
@@ -357,7 +395,7 @@ class Lowering {
     ) {
       return this.expr(node.expression);
     }
-    if (ts.isYieldExpression(node)) return node.expression ? { k: "ret", v: this.expr(node.expression), at } : NOTHING;
+    if (ts.isYieldExpression(node)) return node.expression ? { k: "ret", v: this.expr(node.expression), yields: true, at } : NOTHING;
     if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) return { k: "drop", p: [this.expr(node.operand)], at };
     if (ts.isTypeOfExpression(node) || ts.isVoidExpression(node) || ts.isDeleteExpression(node)) {
       return { k: "drop", p: [this.expr(node.expression)], at };
@@ -366,6 +404,47 @@ class Lowering {
     if (node.kind === ts.SyntaxKind.ThisKeyword) return { k: "name", v: "this", at };
     if (ts.isJsxElement(node) || ts.isJsxFragment(node) || ts.isJsxSelfClosingElement(node)) return this.jsx(node, at);
     return NOTHING;
+  }
+
+  /** The calls that compilers turn `export` into, lowered back to `exports.x = ...`. */
+  private compiledExport(node: ts.CallExpression, at: number): Expr | undefined {
+    const callee = node.expression;
+    const [first, second, third] = node.arguments;
+    const isExports = (x: ts.Expression | undefined) => x !== undefined && /^(module\.)?exports$/.test(this.file.text.slice(x.pos, x.end).trim());
+    const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : "";
+    if (name === "defineProperty" && isExports(first) && second && ts.isStringLiteralLike(second) && third && ts.isObjectLiteralExpression(third)) {
+      for (const p of third.properties) {
+        const key = p.name && this.key(p.name);
+        if (key === "value" && ts.isPropertyAssignment(p)) return this.exports(second.text, this.expr(p.initializer));
+        const body = key !== "get" ? undefined : ts.isMethodDeclaration(p) ? p.body : ts.isPropertyAssignment(p) && (ts.isFunctionExpression(p.initializer) || ts.isArrowFunction(p.initializer)) ? p.initializer.body : undefined;
+        const last = body && (ts.isBlock(body) ? body.statements[body.statements.length - 1] : body);
+        const value = last && (ts.isReturnStatement(last as ts.Node) ? (last as ts.ReturnStatement).expression : ts.isStatement(last) ? undefined : (last as ts.Expression));
+        if (value) return this.exports(second.text, this.expr(value));
+      }
+    }
+    if (name === "__exportStar" && first) return this.exports("*", this.expr(first));
+    if (name === "__reExport" && second) return this.exports("*", this.expr(second));
+    if (name === "__export" && first && ts.isIdentifier(first) && second && ts.isObjectLiteralExpression(second)) {
+      const p: Expr[] = [];
+      for (const x of second.properties) {
+        if (!ts.isPropertyAssignment(x) || !ts.isArrowFunction(x.initializer) || ts.isBlock(x.initializer.body)) continue;
+        const v = this.expr(x.initializer.body);
+        p.push({ k: "set", t: { k: "attr", o: { k: "name", v: first.text, at }, p: this.key(x.name) ?? "", at }, v, at });
+      }
+      return { k: "many", p, at };
+    }
+    // Babel: `Object.keys(_c).forEach(function (key) { ... Object.defineProperty(exports, key, ...) })`
+    if (name === "forEach" && ts.isPropertyAccessExpression(callee) && ts.isCallExpression(callee.expression) && first && ts.isFunctionExpression(first) && first.end - first.pos < 1000 && /\bexports\b/.test(this.file.text.slice(first.pos, first.end)) && callee.expression.arguments[0]) {
+      return this.exports("*", this.expr(callee.expression.arguments[0]));
+    }
+    return undefined;
+  }
+
+  /** Letters that would print as they are, written as codes: `"\\x65\\x76\\x61\\x6c"`. */
+  private isEscaped(node: ts.StringLiteralLike): boolean {
+    if (node.text.length < 4 || node.end - node.pos < node.text.length * 2) return false;
+    const raw = this.file.text.slice(node.pos, Math.min(node.end, node.pos + 20_000));
+    return (raw.match(/\\(?:x[2-7][0-9a-f]|u00[2-7][0-9a-f]|u\{0*[2-7][0-9a-f]\})/gi)?.length ?? 0) >= Math.min(node.text.length, 5000) / 2;
   }
 
   private jsx(node: ts.JsxChild | ts.JsxSelfClosingElement, at: number): Expr {
@@ -413,6 +492,13 @@ class Lowering {
     // `c ^ key` is how hand-written decoders look, so arithmetic keeps its operands.
     if (op === S.CaretToken || op === S.MinusToken || op === S.PercentToken || op === S.AsteriskToken) {
       return { k: "many", p: [this.expr(node.left), this.expr(node.right)], xor: op === S.CaretToken, at };
+    }
+    // `name in list` tests the name, the same as `list.includes(name)`.
+    if (op === S.InKeyword) return { k: "call", f: { k: "attr", o: this.expr(node.right), p: "includes", at }, a: [this.expr(node.left)], at };
+    // So does `name === "PATH"`.
+    if (op === S.EqualsEqualsEqualsToken || op === S.EqualsEqualsToken) {
+      const [fixed, name] = ts.isStringLiteralLike(node.left) ? [node.left, node.right] : [node.right, node.left];
+      if (ts.isStringLiteralLike(fixed)) return { k: "call", f: { k: "attr", o: this.expr(fixed), p: "includes", at }, a: [this.expr(name)], at };
     }
     return { k: "drop", p: [this.expr(node.left), this.expr(node.right)], at };
   }

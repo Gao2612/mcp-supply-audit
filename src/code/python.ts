@@ -3,6 +3,7 @@ import os from "node:os";
 import readline from "node:readline";
 import { FuncExpr } from "./ir.js";
 import { PYTHON_LOWERING } from "./pythonSource.js";
+import { hidingCodec } from "./text.js";
 
 export type PythonResult = { ir: FuncExpr } | { error: "syntax" | "timeout" | "no-python" };
 
@@ -44,7 +45,7 @@ export class PythonParser {
         resolve(r);
       };
       this.waiting = { id, done };
-      child.stdin.write(JSON.stringify({ id, src: source }) + "\n");
+      child.stdin.write(JSON.stringify({ id, src: source, codec: hidingCodec(source) }) + "\n");
     });
   }
 

@@ -7,10 +7,10 @@ import { PythonParser } from "./python.js";
 const python = new PythonParser();
 
 async function analyze(job: AnalysisRequest): Promise<Analysis> {
-  if (job.lang === "js") return { flow: analyzeFlow(lowerJavaScript(job.source, job.name), "js", job.source) };
+  if (job.lang === "js") return { flow: analyzeFlow(lowerJavaScript(job.source, job.name), "js", job.source, job.links) };
   const parsed = await python.parse(job.source);
   if ("error" in parsed) return { failure: parsed.error === "syntax" ? "unparsable" : parsed.error };
-  return { flow: analyzeFlow(parsed.ir, "py", job.source) };
+  return { flow: analyzeFlow(parsed.ir, "py", job.source, job.links) };
 }
 
 parentPort?.on("message", async (job: AnalysisRequest) => {

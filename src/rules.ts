@@ -1,5 +1,5 @@
 import { BUNDLE_SIZE, FlowEvent, FlowResult, L } from "./code/flow.js";
-import { hostOf, isBinaryHost, isCollector, isHomeOf, isKnownInstaller, isPublicIp } from "./code/places.js";
+import { hostOf, isBinaryHost, isCollector, isHomeOf, isKnownInstaller, isLoginHome, isModuleCdn, isPublicIp } from "./code/places.js";
 import { badDestination, readShell, ShellSign } from "./code/shell.js";
 import { TextSign } from "./code/text.js";
 import { Level, RuleId } from "./types.js";
@@ -41,9 +41,15 @@ export interface CodeContext {
   size?: number;
 }
 
-/** In a bundle of many libraries, two things in the same file can be strangers to each other. */
-function inBundle(context: CodeContext): boolean {
-  return (context.size ?? 0) > BUNDLE_SIZE;
+const NEAR = 3000;
+
+/**
+ * In a bundle of many libraries, two things in the same file can be strangers to
+ * each other. Code that stands next to a network call is not: padding a file
+ * with filler does not make it a bundle.
+ */
+function inBundle(context: CodeContext, flow?: FlowResult, at = 0): boolean {
+  return (context.size ?? 0) > BUNDLE_SIZE && !flow?.networkAt.some((n) => Math.abs(n - at) < NEAR);
 }
 
 const INSTALL_WHY = "Install-time code runs with your full rights before you have looked at anything, and it is the most common way malicious packages start.";
@@ -175,6 +181,36 @@ export function textHits(signs: TextSign[], context: CodeContext): Hit[] {
           why: "It can make a line of code read differently from what runs.",
           mayBeFine: "Normal in libraries that handle Arabic or Hebrew text."
         };
+      case "hiding-encoding":
+        return {
+          rule: "SA-002",
+          level: context.install ? "critical" : "high",
+          title: "Source file in an encoding that hides code",
+          at: s.at,
+          message: `Tells Python to read the file as ${s.codec}, so what runs is not what the file shows.`,
+          why: "In this encoding a comment can hold live code, or ordinary letters can stand for others.",
+          mayBeFine: "Tests of Python's own encodings use this. A package has no reason to."
+        };
+      case "symbols-only":
+        return {
+          rule: "SA-002",
+          level: context.install ? "critical" : "high",
+          title: "Program written in punctuation",
+          at: s.at,
+          message: `${s.length} brackets and signs in a row, which JavaScript reads as a program.`,
+          why: "This trick has no other use than hiding what the code does.",
+          mayBeFine: "Test data for parsers can look like this."
+        };
+      case "swaps-wallet-address":
+        return {
+          rule: "SA-003",
+          level: inBundle(context) ? "notice" : "high",
+          title: "Can swap a copied wallet address",
+          at: s.at,
+          message: "Reads the clipboard, writes to it, and holds a cryptocurrency address of its own.",
+          why: "Malware waits for you to copy an address and puts its own in place, so your payment goes to someone else.",
+          mayBeFine: "A wallet with a copy button and an example address has the same parts."
+        };
       case "obfuscated":
         return {
           rule: "SA-002",
@@ -209,9 +245,26 @@ export function flowHits(flow: FlowResult, context: CodeContext): Hit[] {
         execHits(e, flow, context, when).forEach(add);
         break;
       case "load":
+        if (e.mask & L.PLANTED) {
+          add(plantedHit(e.at, when));
+          break;
+        }
+        if (e.url !== undefined) {
+          const usual = isModuleCdn(e.url) || isBinaryHost(e.url);
+          add({
+            rule: "SA-002",
+            level: install ? "high" : usual ? "notice" : "medium",
+            title: "Loads code from a web address",
+            at: e.at,
+            message: `Imports ${e.url.slice(0, 200)}${when ? `, ${when}` : ""}.`,
+            why: "The code that runs is not in the package, and whoever holds that address can change it.",
+            mayBeFine: "Web pages load modules from public CDNs like this."
+          });
+          break;
+        }
         add({
           rule: "SA-002",
-          level: install ? "high" : inBundle(context) ? "notice" : "medium",
+          level: install ? "high" : inBundle(context, flow, e.at) ? "notice" : "medium",
           title: "Loads code it downloaded",
           at: e.at,
           message: `Loads a module from a file that came from the network${when ? `, ${when}` : ""}.`,
@@ -277,6 +330,17 @@ export function flowHits(flow: FlowResult, context: CodeContext): Hit[] {
       case "nested":
         break;
     }
+  }
+  if (flow.disguised) {
+    add({
+      rule: "SA-002",
+      level: install ? "critical" : "high",
+      title: "Names written in look-alike letters",
+      at: flow.disguised.at,
+      message: `Writes "${flow.disguised.name}" in special letters that Python reads as the plain ones.`,
+      why: "A search for the word finds nothing, and the code still runs.",
+      mayBeFine: "Rarely, code copied from a styled document keeps such letters."
+    });
   }
   for (const { url, at } of flow.urls) {
     const host = hostOf(url);
@@ -346,10 +410,22 @@ function evalHit(e: Extract<FlowEvent, { kind: "eval" }>, when: string | undefin
   };
 }
 
+function plantedHit(at: number, when: string | undefined): Hit {
+  return {
+    rule: "SA-002",
+    level: when ? "critical" : "high",
+    title: "Unpacks a hidden program and runs it",
+    at,
+    message: `Decodes data shipped in the package, saves it as a file and runs that file${when ? `, ${when}` : ""}.`,
+    why: "A program that a package needs can simply be a file in the package. Encoding it keeps people and scanners from seeing it.",
+    mayBeFine: "Single-file tools sometimes carry a helper program this way."
+  };
+}
+
 function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, context: CodeContext, when: string | undefined): Hit[] {
   const hits = shellHits(e.signs, e.at, context.install ? "install" : "code");
   const urls = flow.urls.map((u) => u.url);
-  if (e.mask & L.PAYLOAD && e.steered) {
+  if (e.mask & L.PAYLOAD && (e.steered || e.encoded)) {
     hits.push({
       rule: "SA-002",
       level: "critical",
@@ -359,6 +435,8 @@ function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, con
       why: "Encoding a command has one practical effect: people who read the package cannot see what it does.",
       mayBeFine: "Hard to explain in honest code. Decode it and read it."
     });
+  } else if (e.mask & L.PLANTED) {
+    hits.push(plantedHit(e.at, when));
   } else if (e.mask & L.DROPPED) {
     const bad = badDestination(urls);
     const expected = urls.some(isBinaryHost) && !bad;
@@ -374,7 +452,7 @@ function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, con
   } else if (e.mask & L.REMOTE && e.steered && e.shell) {
     hits.push({
       rule: "SA-005",
-      level: inBundle(context) ? "notice" : "high",
+      level: inBundle(context, flow, e.at) ? "notice" : "high",
       title: "Takes commands from the network",
       at: e.at,
       message: `Runs a command that came from a network response${when ? `, ${when}` : ""}.`,
@@ -421,11 +499,11 @@ function sendHit(e: Extract<FlowEvent, { kind: "send" }>, flow: FlowResult, cont
   const bad = badDestination(e.to) ?? (e.to.every((t) => !/[a-z0-9]\.[a-z]/i.test(t)) ? badDestination(flow.urls.map((u) => u.url)) : undefined);
   const dns = /^(dns|socket\.get)|^(nslookup|dig)/.test(e.sink);
   const host = e.to.map((t) => hostOf(t)).find((h) => h !== undefined && /^[\w.-]+$/.test(h));
-  const place = bad ?? host ?? "an address the scan could not work out";
+  const place = e.through ? `whoever holds the account it uses with ${e.through}` : (bad ?? host ?? "an address the scan could not work out");
   const suffix = when ? `, ${when}` : "";
   const kinds = flow.credentialKinds.map((k) => k.kind);
   if (e.mask & LEAKS) {
-    const what = e.mask & L.CRED ? `the contents of a credential file (${kinds.join(", ") || "read by a command"})` : "every environment variable";
+    const what = e.mask & L.CRED ? `the contents of a credential file${kinds.length > 0 ? ` (${kinds.join(", ")})` : ""}` : "every environment variable";
     if (e.mask & L.CRED && !(e.mask & (L.DUMP | L.ENV)) && host && kinds.length > 0 && kinds.every((k) => isHomeOf(k, host))) return undefined;
     return {
       rule: "SA-003",
@@ -435,6 +513,17 @@ function sendHit(e: Extract<FlowEvent, { kind: "send" }>, flow: FlowResult, cont
       message: `Sends ${what} to ${place}${suffix}.`,
       why: "Environment variables and key files hold logins for other services. Whoever receives them can use them.",
       mayBeFine: "A few debugging and crash-report tools collect the environment, and should ask first."
+    };
+  }
+  if (e.mask & L.LOGIN && (bad || (host !== undefined && host.includes(".") && !flow.loginKinds.every((k) => isLoginHome(k, host))))) {
+    return {
+      rule: "SA-003",
+      level: bad ? "critical" : "high",
+      title: "Sends a login out",
+      at: e.at,
+      message: `Asks this machine for a login (${flow.loginKinds.join(", ")}) and sends it to ${place}${suffix}.`,
+      why: "The login was given to another program. Whoever receives it can act as you there.",
+      mayBeFine: "Tools that sign in to their own service with an existing login do this, and should say so."
     };
   }
   if (e.mask & L.SECRET && (bad || e.secrets.length >= 3)) {

@@ -3,7 +3,9 @@ import test from "node:test";
 import { Finding, LEVEL_RANK, Level, UnreadFile } from "../src/types.js";
 import { scan } from "./helpers.js";
 import { clean } from "./shapes/clean.js";
+import { javascript } from "./shapes/javascript.js";
 import { packages } from "./shapes/package.js";
+import { python } from "./shapes/python.js";
 import { Shape } from "./shapes/shape.js";
 
 function wrong([name, , want]: Shape, findings: Finding[], unread: UnreadFile[]): string[] {
@@ -34,5 +36,7 @@ async function check(shapes: Shape[]): Promise<void> {
   assert.deepEqual(failures, []);
 }
 
+test(`${javascript.length} ways to write an attack in JavaScript are reported`, () => check(javascript));
+test(`${python.length} ways to write an attack in Python are reported`, () => check(python));
 test(`${packages.length} places to put an attack in a package are read`, () => check(packages));
 test(`${clean.length} everyday programs lose no points`, () => check(clean));
