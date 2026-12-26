@@ -202,6 +202,11 @@ type Marked = { m?: number; c?: string | null; pm?: Map<string, number>; /** Doe
 /** Labels worth following from one file into another. */
 export const TRAVELS = L.ENV | L.DUMP | L.CRED | L.LOGIN | L.SECRET | L.PAYLOAD | L.DECODED | L.BLOB | L.NUMBERS | L.REMOTE | L.KEYED;
 
+/** For names out of the package, where `constructor` and `toString` are names like any other. */
+export function byName<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
 export function analyzeFlow(program: FuncExpr, lang: Lang, source: string, links?: Links): FlowResult {
   return new Flow(program, lang, source, links).run();
 }
@@ -218,7 +223,7 @@ class Flow {
   private readonly alsoCalls = new Map<CallExpr, CallExpr>();
   private readonly instances = new Map<Binding, Binding>();
   private readonly modules = new Set<string>();
-  private readonly handsOver: Record<string, number[]> = {};
+  private readonly handsOver = byName<number[]>();
   private decodes = false;
   private runsText = false;
   private takesCommands = false;
@@ -330,8 +335,8 @@ class Flow {
   }
 
   private summary({ values, functions }: ReturnType<Flow["exported"]>): Pick<FlowResult, "exports" | "aliases"> {
-    const exports: Record<string, number> = {};
-    const aliases: Record<string, string[]> = {};
+    const exports = byName<number>();
+    const aliases = byName<string[]>();
     const note = (name: string, mask: number) => {
       if (mask & TRAVELS) exports[name] = (exports[name] ?? 0) | (mask & TRAVELS);
     };
@@ -347,7 +352,7 @@ class Flow {
   }
 
   private fromElsewhere(c: string | undefined): number {
-    return c === undefined || !this.links ? 0 : (this.links.imports[c] ?? 0);
+    return c === undefined || !this.links || !Object.hasOwn(this.links.imports, c) ? 0 : this.links.imports[c];
   }
 
   // ---- Names ---------------------------------------------------------------
@@ -1551,7 +1556,10 @@ class Flow {
     if (EVAL[this.lang].test(c) || isConstructor) {
       this.evalSink(e.at, isConstructor ? "Function" : c, this.lang === "py" ? (masks[0] ?? 0) : every, this.lang === "py" || !/Function/.test(c) ? e.a[0] : e.a[e.a.length - 1]);
     } else if (/^(setTimeout|setInterval|setImmediate)$/.test(c) && this.lang === "js" && e.a[0] && e.a[0].k !== "func") {
-      if ((masks[0] ?? 0) & L.DECODED || e.a[0].k === "str" || e.a[0].k === "cat") this.evalSink(e.at, c, (masks[0] ?? 0) & ~L.REMOTE, e.a[0]);
+      // `request.resolve` out of a queue is a function, whatever else the object around it holds.
+      const [f] = e.a;
+      const mask = f.k === "attr" ? this.property(f.o, f.p).reduce((m, v) => m | ((v as Marked).m ?? 0), 0) : (masks[0] ?? 0);
+      if (mask & L.DECODED || f.k === "str" || f.k === "cat") this.evalSink(e.at, c, mask & ~L.REMOTE, f);
     } else if (/^(worker_threads\.)?Worker$/.test(c) && e.a[1]?.k === "obj" && e.a[1].p.some(([key]) => key === "eval")) {
       // Bundlers ship their own workers encoded like this, so it is not proof of a payload.
       this.evalSink(e.at, "Worker", (masks[0] ?? 0) & ~L.PAYLOAD, e.a[0]);
@@ -1645,11 +1653,12 @@ class Flow {
     return v?.k === "call" && MACHINE.test(this.canon(v.f) ?? "");
   }
 
-  private touchesSocket(x: Expr | undefined): boolean {
-    if (!x) return false;
+  private touchesSocket(x: Expr | undefined, depth = 0): boolean {
+    // `s = s.next()` leads back to itself.
+    if (!x || depth > 12) return false;
     if (((x as Marked).m ?? 0) & L.SOCKET) return true;
-    if (x.k === "call" && x.f.k === "attr") return this.touchesSocket(x.f.o);
-    return x.k === "name" && (x.b?.values ?? []).some((v) => v.k === "call" && this.touchesSocket(v));
+    if (x.k === "call" && x.f.k === "attr") return this.touchesSocket(x.f.o, depth + 1);
+    return x.k === "name" && (x.b?.values ?? []).some((v) => v.k === "call" && this.touchesSocket(v, depth + 1));
   }
 
   private originCall(e: Expr, depth = 0): CallExpr | undefined {

@@ -1,5 +1,5 @@
 import path from "node:path/posix";
-import { FlowResult, L, Links } from "./code/flow.js";
+import { byName, FlowResult, L, Links } from "./code/flow.js";
 import { badDestination } from "./code/shell.js";
 import { resolve } from "./install.js";
 import { PackageTree } from "./types.js";
@@ -72,7 +72,7 @@ class Exports {
     if (known !== undefined) return known;
     // Files can pass a name on in a circle.
     this.masks.set(key, 0);
-    let mask = file.flow.exports[at.member] ?? 0;
+    let mask = Object.hasOwn(file.flow.exports, at.member) ? file.flow.exports[at.member] : 0;
     for (const next of this.passedOn(at)) mask |= this.mask(next, hops + 1);
     this.masks.set(key, mask);
     return mask;
@@ -110,7 +110,7 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
   const links = new Map<string, Links>();
   const of = (file: string): Links => {
     let l = links.get(file);
-    if (!l) links.set(file, (l = { imports: {}, seeds: {} }));
+    if (!l) links.set(file, (l = { imports: byName(), seeds: byName() }));
     return l;
   };
   const all = new Exports(tree, files);

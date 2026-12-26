@@ -42,6 +42,7 @@ export const javascript: Shape[] = [
   ["eval.call", `eval.call(null,atob('${PAYLOAD}'))`, "SA-002:high"],
   ["Function.prototype.call", `Function.call(null,atob('${PAYLOAD}'))()`, "SA-002:high"],
   ["Function apply", `Function.apply(null,[atob('${PAYLOAD}')])()`, "SA-002:high"],
+  ["setTimeout with a stored string", `class A{constructor(){this.x=atob('${PAYLOAD}')}go(){setTimeout(this.x,1)}}new A().go()`, "SA-002:high"],
   ["setTimeout string", `setTimeout(atob('${PAYLOAD}'),1)`, "SA-002:high"],
   ["setInterval string", `setInterval(Buffer.from('${PAYLOAD}','base64').toString(),1000)`, "SA-002:high"],
   ["AsyncFunction", `const A=Object.getPrototypeOf(async function(){}).constructor;new A(atob('${PAYLOAD}'))()`, "SA-002:high"],
