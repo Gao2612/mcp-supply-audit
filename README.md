@@ -31,9 +31,9 @@ Every finding comes with the file, line and column, what was found, why it is su
 
 | Rule | Looks for | Highest level |
 | --- | --- | --- |
-| **SA-001** Runs code at install time | `preinstall`, `install` and `postinstall` scripts, `setup.py`, in-tree build backends, `binding.gyp` commands and `.pth` files that download and run something. Scripts are followed into the files they use. | critical |
-| **SA-002** Hidden payload | base64, hex or compressed text that is decoded and then executed; code fetched from the network and executed; code pushed past the edge of the editor; data in invisible characters; machine-obfuscated code; function names spelled in encoded form | critical |
-| **SA-003** Sends secrets out | the whole environment, SSH and cloud keys, npm and PyPI tokens, browser data or wallets that end up in a request, a socket, a DNS lookup or a `curl` command | critical |
+| **SA-001** Runs code at install time | `preinstall`, `install` and `postinstall` scripts (also of packages bundled inside), `setup.py`, `setup.cfg`, build scripts and in-tree build backends, `binding.gyp` commands and `.pth` files that download and run something. Scripts are followed into the other scripts and files they use. | critical |
+| **SA-002** Hidden payload | base64, hex or compressed text that is decoded and then executed; code fetched from the network and executed; a hidden program that is saved as a file and started; code pushed past the edge of the editor; data in invisible characters; look-alike letters and encodings that hide Python code; programs written in punctuation; machine-obfuscated code; function names spelled in encoded form | critical |
+| **SA-003** Sends secrets out | the whole environment, SSH and cloud keys, npm and PyPI tokens, browser data, wallets, or a login asked from `gh`, `gcloud` or the cloud machine, that end up in a request, a socket, a DNS lookup, a chat bot or a `curl` command; code that swaps a copied wallet address | critical |
 | **SA-004** Spreads itself | code that copies itself, writes into other installed packages, or publishes packages | notice |
 | **SA-005** Suspicious network use | bare IP addresses, generated host names, data-drop services, other registries, dependencies from plain web addresses, remote shells | critical for remote shells, high for insecure dependency addresses, otherwise mostly notice |
 | **SA-006** Odd package metadata | names one typo away from a well-known package, a publisher who is new to the package, version jumps, and install hooks or missing provenance that earlier releases did not have | high |
@@ -87,24 +87,28 @@ There is no release yet, so the example follows `main`. Pin a commit if you use 
 
 - **It is not an antivirus.** There is no signature database and no sandbox. Use ClamAV or VirusTotal for known malware.
 - **It does not read dependencies.** The report says how many there are. Audit the ones you do not know.
-- **It follows data within one file**, plus the chain of files that run at install time. A payload that is read in one file and sent from another can slip through.
+- **It follows data from file to file only a few steps.** A secret or payload that passes through a long chain of files can slip through, and so can a fixed command that one file hands to another to run.
+- **It reads very large files less strictly.** In a bundle of many libraries, two suspicious halves may have nothing to do with each other, so they count only when they stand close together.
 - **It does not read compiled code**, and it says so instead of giving a grade.
 - **A careful attacker can write around any static check.** This raises the effort and catches the common shapes.
 
 ## Tried on real packages
 
-On 26 December 2026 the rules were run over 324 popular packages (193 from npm, 131 from PyPI, among them about 40 MCP servers), some 125,000 code files. 319 lost no points and none was rated critical. The other five do what the report says, and mean no harm by it:
+On 26 December 2026 the rules were run over 543 popular packages (340 from npm, 203 from PyPI), some 187,000 code files. 534 lost no points. The other nine:
 
 | Package | Score | Why |
 | --- | --- | --- |
+| `dotenv-expand` | 85 | its version number really does jump, from 13.0.0 to 1000.0.0 |
 | `@wonderwhy-er/desktop-commander` | 85 | a `postinstall` script starts programs and sends install statistics |
 | `gradio` | 85 | downloads a tunnel program and runs it when you share an app |
 | `browser-use`, `open-interpreter` | 55 | run code they receive: a local REPL worker, and profiles loaded from a web address |
+| `monaco-editor`, `streamlit` | 55 | a module loader for the browser fetches scripts and evaluates them |
 | `pkg` | 55 | unpacks and runs the program it was built to bundle |
+| `pyodide` | 20 | **a false alarm**: linking WebAssembly modules evaluates text taken from a downloaded module |
 
-Two things to know about these numbers. The rules were adjusted while running them on these packages, so expect more false alarms elsewhere: on 93 packages that had not been used before, the first run gave one false critical and one needless medium, both since fixed. And 52 of the 324 hold compiled or otherwise unreadable files, so without `--accept-unread` they get no grade.
+The other rows do what the report says, and mean no harm by it. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 133 packages that had not been used before, the first run gave one false alarm, since fixed. 82 of the 543 hold compiled or otherwise unreadable files, so without `--accept-unread` they get no grade.
 
-The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026).
+The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 226 ways, with 69 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
 
 ## Development
 
@@ -116,7 +120,7 @@ npm test            # unit tests, including every sample
 npm run self-test   # the samples alone, one line each
 ```
 
-[`samples/`](samples/README.md) holds 16 packages that must be reported and 8 that must stay clean. All of them are inert.
+[`samples/`](samples/README.md) holds 17 packages that must be reported and 9 that must stay clean. All of them are inert.
 
 ## Responsible use
 
