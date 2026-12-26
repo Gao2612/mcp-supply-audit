@@ -1,0 +1,54 @@
+name: "mcp-supply-audit"
+description: "Check an npm or PyPI package, or an MCP server, for signs of a supply-chain attack before you install it."
+author: "Gao2612"
+
+branding:
+  icon: "package"
+  color: "red"
+
+inputs:
+  target:
+    description: "npm:<name>[@version], pypi:<name>[==version], a directory or an archive"
+    required: false
+    default: "."
+  format:
+    description: "Report format: console or json"
+    required: false
+    default: "console"
+  output:
+    description: "Optional file to write the report to"
+    required: false
+    default: ""
+  fail-on:
+    description: "Fail the step when a finding reaches this level (medium, high, critical) or code was left unread. Empty to only report"
+    required: false
+    default: "high"
+  accept-unread:
+    description: "Grade the package although it holds compiled or other unreadable files (true/false)"
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Build mcp-supply-audit
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        npm ci --silent --ignore-scripts
+        npm run --silent build
+
+    - name: Audit the package
+      shell: bash
+      env:
+        AUDIT_TARGET: ${{ inputs.target }}
+        AUDIT_FORMAT: ${{ inputs.format }}
+        AUDIT_OUTPUT: ${{ inputs.output }}
+        AUDIT_FAIL_ON: ${{ inputs.fail-on }}
+        AUDIT_ACCEPT_UNREAD: ${{ inputs.accept-unread }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run-action.sh"

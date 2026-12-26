@@ -1,0 +1,241 @@
+/**
+ * Runs under `python3 -I`. Reads one JSON object per line, `{"id", "src"}`,
+ * parses each source with the stdlib `ast` module and writes the lowered tree.
+ * The sources are only ever parsed: nothing here compiles, imports or runs them.
+ */
+export const PYTHON_LOWERING = String.raw`
+import ast, json, sys, warnings
+warnings.simplefilter("ignore")
+sys.setrecursionlimit(6000)
+
+NOTHING = {"k": "drop", "p": [], "at": 0}
+
+class Lower:
+    def __init__(self, src):
+        self.starts = [0]
+        self.lines = src.split("\n")
+        for line in self.lines:
+            self.starts.append(self.starts[-1] + len(line.encode("utf-16-le", "surrogatepass")) // 2 + 1)
+        self.frames = []
+
+    def at(self, node):
+        line = getattr(node, "lineno", 1)
+        col = getattr(node, "col_offset", 0)
+        text = self.lines[line - 1] if line <= len(self.lines) else ""
+        if not text.isascii():
+            col = len(text.encode("utf-8", "surrogatepass")[:col].decode("utf-8", "ignore").encode("utf-16-le", "surrogatepass")) // 2
+        return self.starts[line - 1] + col
+
+    def declare(self, name):
+        names, outer = self.frames[-1]
+        if name not in outer:
+            names[name] = True
+
+    def func(self, name, args, body, at):
+        outer = set()
+        stack = list(body)
+        while stack:
+            n = stack.pop()
+            if isinstance(n, (ast.Global, ast.Nonlocal)):
+                outer.update(n.names)
+            if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                stack.extend(ast.iter_child_nodes(n))
+        self.frames.append(({}, outer))
+        params, defaults = [], []
+        if args is not None:
+            every = args.posonlyargs + args.args
+            pad = [None] * (len(every) - len(args.defaults)) + list(args.defaults)
+            pairs = list(zip(every, pad)) + list(zip(args.kwonlyargs, args.kw_defaults))
+            pairs += [(a, None) for a in (args.vararg, args.kwarg) if a]
+            for a, d in pairs:
+                self.declare(a.arg)
+                t = {"k": "name", "v": a.arg, "at": at}
+                params.append(t)
+                if d is not None:
+                    defaults.append({"k": "set", "t": t, "v": self.e(d), "at": at})
+        out = defaults + [self.s(n) for n in body]
+        names, _ = self.frames.pop()
+        return {"k": "func", "name": name, "params": params, "vars": list(names), "body": out, "at": at}
+
+    def target(self, n):
+        at = self.at(n)
+        if isinstance(n, ast.Name):
+            self.declare(n.id)
+            return {"k": "name", "v": n.id, "at": at}
+        if isinstance(n, (ast.Tuple, ast.List)):
+            return {"k": "pat", "p": [[None if isinstance(x, ast.Starred) else str(i), self.target(x)] for i, x in enumerate(n.elts)], "at": at}
+        if isinstance(n, ast.Starred):
+            return self.target(n.value)
+        return self.e(n)
+
+    def body(self, nodes, at):
+        return [self.s(n) for n in nodes]
+
+    def s(self, n):
+        at = self.at(n)
+        if isinstance(n, ast.Expr):
+            return self.e(n.value)
+        if isinstance(n, ast.Assign):
+            v = self.e(n.value)
+            return {"k": "many", "p": [{"k": "set", "t": self.target(t), "v": v, "at": at} for t in n.targets], "at": at}
+        if isinstance(n, ast.AnnAssign):
+            return {"k": "set", "t": self.target(n.target), "v": self.e(n.value), "at": at} if n.value else NOTHING
+        if isinstance(n, ast.AugAssign):
+            t = self.target(n.target)
+            return {"k": "set", "t": t, "v": {"k": "cat", "p": [t, self.e(n.value)], "at": at}, "at": at}
+        if isinstance(n, ast.Return):
+            return {"k": "ret", "v": self.e(n.value), "at": at} if n.value else NOTHING
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self.declare(n.name)
+            fn = self.func(n.name, n.args, n.body, at)
+            out = {"k": "set", "t": {"k": "name", "v": n.name, "at": at}, "v": fn, "at": at}
+            return {"k": "many", "p": [self.e(d) for d in n.decorator_list] + [out], "at": at}
+        if isinstance(n, ast.ClassDef):
+            self.declare(n.name)
+            props, rest = [], [self.e(b) for b in n.bases]
+            for m in n.body:
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fn = self.func(None, m.args, m.body, self.at(m))
+                    static = any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in m.decorator_list)
+                    if fn["params"] and not static:
+                        fn["self"] = fn["params"].pop(0)["v"]
+                    props.append([m.name, fn])
+                elif isinstance(m, ast.Assign) and len(m.targets) == 1 and isinstance(m.targets[0], ast.Name):
+                    props.append([m.targets[0].id, self.e(m.value)])
+                else:
+                    rest.append(self.s(m))
+            return {"k": "many", "p": rest + [{"k": "set", "t": {"k": "name", "v": n.name, "at": at}, "v": {"k": "obj", "p": props, "at": at}, "at": at}], "at": at}
+        if isinstance(n, ast.Import):
+            p = []
+            for a in n.names:
+                name = a.asname or a.name.split(".")[0]
+                self.declare(name)
+                p.append({"k": "set", "t": {"k": "name", "v": name, "at": at}, "v": {"k": "mod", "v": a.name if a.asname else name, "at": at}, "at": at})
+            return {"k": "many", "p": p, "at": at}
+        if isinstance(n, ast.ImportFrom):
+            p = []
+            mod = "." * n.level + (n.module or "")
+            for a in n.names:
+                name = a.asname or a.name
+                self.declare(name)
+                p.append({"k": "set", "t": {"k": "name", "v": name, "at": at}, "v": {"k": "mod", "v": mod + "." + a.name, "at": at}, "at": at})
+            return {"k": "many", "p": p, "at": at}
+        if isinstance(n, (ast.For, ast.AsyncFor)):
+            return {"k": "drop", "p": [{"k": "each", "t": self.target(n.target), "v": self.e(n.iter), "at": at}] + self.body(n.body, at) + self.body(n.orelse, at), "at": at}
+        if isinstance(n, (ast.While, ast.If)):
+            return {"k": "drop", "p": [self.e(n.test)] + self.body(n.body, at) + self.body(n.orelse, at), "at": at}
+        if isinstance(n, (ast.With, ast.AsyncWith)):
+            p = []
+            for i in n.items:
+                v = self.e(i.context_expr)
+                p.append({"k": "set", "t": self.target(i.optional_vars), "v": v, "at": at} if i.optional_vars else v)
+            return {"k": "drop", "p": p + self.body(n.body, at), "at": at}
+        if isinstance(n, ast.Try) or type(n).__name__ == "TryStar":
+            body = {"k": "drop", "p": self.body(n.body, at), "at": at}
+            rest = []
+            for h in n.handlers:
+                if h.name:
+                    self.declare(h.name)
+                rest += self.body(h.body, at)
+            rest += self.body(n.orelse, at) + self.body(n.finalbody, at)
+            return {"k": "try", "body": body, "handler": {"k": "drop", "p": rest, "at": at}, "at": at}
+        if type(n).__name__ == "Match":
+            p = [self.e(n.subject)]
+            for c in n.cases:
+                p += self.body(c.body, at)
+            return {"k": "drop", "p": p, "at": at}
+        if isinstance(n, ast.Raise):
+            return {"k": "drop", "p": [self.e(n.exc)], "at": at} if n.exc else NOTHING
+        if isinstance(n, ast.Assert):
+            return {"k": "drop", "p": [self.e(n.test)], "at": at}
+        return NOTHING
+
+    def comp(self, n, values):
+        # Comprehension names leak into the enclosing frame; harmless for this analysis.
+        at = self.at(n)
+        p = []
+        for g in n.generators:
+            p.append({"k": "each", "t": self.target(g.target), "v": self.e(g.iter), "at": at})
+            p += [self.e(i) for i in g.ifs]
+        return {"k": "many", "p": [{"k": "drop", "p": p, "at": at}] + [self.e(v) for v in values], "at": at}
+
+    def e(self, n):
+        if n is None:
+            return NOTHING
+        at = self.at(n)
+        if isinstance(n, ast.Name):
+            return {"k": "name", "v": n.id, "at": at}
+        if isinstance(n, ast.Constant):
+            if isinstance(n.value, str):
+                return {"k": "str", "v": n.value.encode("utf-8", "replace").decode("utf-8"), "at": at}
+            if isinstance(n.value, bytes):
+                return {"k": "str", "v": n.value.decode("latin-1"), "at": at}
+            if isinstance(n.value, int) and not isinstance(n.value, bool) and abs(n.value) < 2 ** 53:
+                return {"k": "num", "v": n.value, "at": at}
+            return NOTHING
+        if isinstance(n, ast.Attribute):
+            return {"k": "attr", "o": self.e(n.value), "p": n.attr, "at": at}
+        if isinstance(n, ast.Subscript):
+            if isinstance(n.slice, ast.Slice):
+                step = n.slice.step
+                if isinstance(step, ast.UnaryOp) and isinstance(step.op, ast.USub):
+                    return {"k": "call", "f": {"k": "attr", "o": self.e(n.value), "p": "reversed", "at": at}, "a": [], "at": at}
+                return {"k": "many", "p": [self.e(n.value)], "at": at}
+            return {"k": "index", "o": self.e(n.value), "i": self.e(n.slice), "at": at}
+        if isinstance(n, ast.Call):
+            return {"k": "call", "f": self.e(n.func), "a": [self.e(a) for a in n.args], "kw": [[k.arg, self.e(k.value)] for k in n.keywords], "at": at}
+        if isinstance(n, ast.JoinedStr):
+            return {"k": "cat", "p": [self.e(v.value if isinstance(v, ast.FormattedValue) else v) for v in n.values], "at": at}
+        if isinstance(n, ast.BinOp):
+            if isinstance(n.op, (ast.Add, ast.Mod)):
+                parts, cur, op = [], n, type(n.op)
+                while isinstance(cur, ast.BinOp) and type(cur.op) is op:
+                    parts.append(self.e(cur.right))
+                    cur = cur.left
+                parts.append(self.e(cur))
+                parts.reverse()
+                return {"k": "cat", "p": parts, "at": at}
+            if isinstance(n.op, ast.Div):
+                return {"k": "call", "f": {"k": "mod", "v": "os.path.join", "at": at}, "a": [self.e(n.left), self.e(n.right)], "at": at}
+            return {"k": "many", "p": [self.e(n.left), self.e(n.right)], "xor": isinstance(n.op, ast.BitXor), "at": at}
+        if isinstance(n, ast.BoolOp):
+            return {"k": "many", "p": [self.e(v) for v in n.values], "at": at}
+        if isinstance(n, ast.IfExp):
+            return {"k": "many", "p": [{"k": "drop", "p": [self.e(n.test)], "at": at}, self.e(n.body), self.e(n.orelse)], "at": at}
+        if isinstance(n, (ast.List, ast.Tuple, ast.Set)):
+            return {"k": "many", "list": True, "p": [self.e(x) for x in n.elts], "at": at}
+        if isinstance(n, ast.Dict):
+            p = []
+            for k, v in zip(n.keys, n.values):
+                p.append([k.value if isinstance(k, ast.Constant) and isinstance(k.value, str) else None, self.e(v)])
+            return {"k": "obj", "p": p, "at": at}
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            return self.comp(n, [n.elt])
+        if isinstance(n, ast.DictComp):
+            return self.comp(n, [n.key, n.value])
+        if isinstance(n, ast.Lambda):
+            return self.func(None, n.args, [ast.copy_location(ast.Return(n.body), n.body)], at)
+        if isinstance(n, (ast.Await, ast.Starred)):
+            return self.e(n.value)
+        if isinstance(n, (ast.Yield, ast.YieldFrom)):
+            return {"k": "ret", "v": self.e(n.value), "at": at}
+        if isinstance(n, ast.NamedExpr):
+            return {"k": "set", "t": self.target(n.target), "v": self.e(n.value), "at": at}
+        if isinstance(n, ast.UnaryOp):
+            return {"k": "drop", "p": [self.e(n.operand)], "at": at}
+        if isinstance(n, ast.Compare):
+            return {"k": "drop", "p": [self.e(n.left)] + [self.e(c) for c in n.comparators], "at": at}
+        return NOTHING
+
+for line in sys.stdin:
+    job = json.loads(line)
+    try:
+        src = job["src"].replace("\r\n", "\n").replace("\r", "\n")
+        tree = ast.parse(src)
+        out = {"id": job["id"], "ir": Lower(src).func(None, None, tree.body, 0)}
+        text = json.dumps(out)
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as err:
+        text = json.dumps({"id": job["id"], "error": type(err).__name__})
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+`;

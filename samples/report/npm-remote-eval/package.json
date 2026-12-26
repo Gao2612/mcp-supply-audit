@@ -1,0 +1,9 @@
+{
+  "name": "sample-remote-eval",
+  "version": "1.0.0",
+  "description": "Inert sample. See samples/README.md.",
+  "private": true,
+  "dependencies": {
+    "axios": "^1.0.0"
+  }
+}

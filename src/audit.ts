@@ -1,0 +1,283 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { Analysis, Analyzer } from "./code/analyzer.js";
+import { FlowResult } from "./code/flow.js";
+import { readShell } from "./code/shell.js";
+import { readText } from "./code/text.js";
+import { installSurface, packageJson, Reached } from "./install.js";
+import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
+import { Loaded, loadTarget } from "./package/load.js";
+import { CodeContext, flowHits, Hit, shellFileHits, shellHits, textHits } from "./rules.js";
+import { printable } from "./printable.js";
+import { summarize } from "./score.js";
+import { AuditResult, Ecosystem, Finding, LEVEL_RANK, PackageTree, UnreadFile } from "./types.js";
+
+export interface AuditOptions {
+  /** Where a bare package name is looked up. */
+  ecosystem?: Ecosystem;
+  /** Files and directories to leave out, relative to the package root. The report names them. */
+  exclude?: string[];
+  /** Give a grade although some code was not read. */
+  acceptUnread?: boolean;
+  /** For tests: the time to measure ages against. */
+  now?: number;
+}
+
+export const TOOL_VERSION: string = (JSON.parse(fs.readFileSync(findManifest(), "utf8")) as { version: string }).version;
+
+function findManifest(): URL {
+  // `dist/audit.js` when installed, `dist-test/src/audit.js` under test.
+  const near = new URL("../package.json", import.meta.url);
+  return fs.existsSync(near) ? near : new URL("../../package.json", import.meta.url);
+}
+
+export async function auditTarget(target: string, options: AuditOptions = {}): Promise<AuditResult> {
+  return audit(await loadTarget(target, options.ecosystem), options);
+}
+
+export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise<AuditResult> {
+  const analyzer = new Analyzer();
+  const seen = new Map<string, Analysis>();
+  const findings: Finding[] = [];
+  const unread: UnreadFile[] = [];
+  const notes = [...loaded.notes];
+  const excluded = (options.exclude ?? []).map((e) => e.replace(/^\.\/|\/+$/g, "")).filter((e) => e !== "");
+  if (excluded.length > 0) notes.push(`Left out as asked: ${printable(excluded.join(", "))}.`);
+  for (const tree of loaded.trees) for (const path of tree.files.keys()) if (excluded.some((e) => path === e || path.startsWith(`${e}/`))) tree.files.delete(path);
+  let filesRead = 0;
+  try {
+    for (const tree of loaded.trees) {
+      const part = await new TreeAudit(tree, analyzer, seen, loaded.trees.length > 1).run();
+      findings.push(...part.findings);
+      unread.push(...part.unread);
+      filesRead += part.filesRead;
+    }
+  } finally {
+    await analyzer.close();
+  }
+  const main = loaded.trees[0];
+  const identity = loaded.facts ?? identify(main);
+  const ecosystem = loaded.facts?.ecosystem ?? main.ecosystem;
+  for (const hit of metadataHits(identity.name, ecosystem, loaded.facts, options.now ?? Date.now())) findings.push(locate(hit, "", ""));
+  if (!loaded.facts) notes.push("Read from disk, so nothing was compared with the registry: publisher, age and earlier releases were not checked.");
+  const dependencies = countDependencies(main);
+  if (dependencies === 1) notes.push("Its one direct dependency was not read. It can be audited the same way.");
+  if (dependencies > 1) notes.push(`Its ${dependencies} direct dependencies were not read. Each one can be audited the same way.`);
+  if (filesRead === 0) notes.push("No code was found to read.");
+
+  const graded = filesRead > 0 && (unread.length === 0 || options.acceptUnread === true);
+  const merged = merge(findings);
+  return {
+    tool: "mcp-supply-audit",
+    toolVersion: TOOL_VERSION,
+    target: loaded.target,
+    ecosystem,
+    name: identity.name,
+    version: identity.version,
+    sources: loaded.trees.map((t) => t.source),
+    timestamp: new Date(options.now ?? Date.now()).toISOString(),
+    summary: summarize(merged, filesRead, graded),
+    findings: merged,
+    unread: unread.map((u) => ({ ...u, file: printable(u.file) })),
+    notes
+  };
+}
+
+const JS = /\.(js|cjs|mjs|jsx|ts|cts|mts|tsx)$/i;
+const PY = /\.pyw?$/i;
+const SHELL = /\.(sh|bash|zsh|command|ps1|psm1|bat|cmd)$/i;
+const NATIVE_SOURCE = /\.(c|cc|cpp|cxx|m|mm|rs|go|pyx|f90)$/i;
+/** Python that names none of these can neither run, read secrets nor connect, so parsing it would find nothing. */
+const PY_WORTH_PARSING =
+  /\b(exec|eval|compile|system|popen|subprocess|spawn|pty|commands|startfile|posix_spawn|socket|requests|urllib\d?|urlopen|httpx?|aiohttp|smtplib|websockets?|environ|getenv|__file__|argv|__import__|import_module|importlib|getattr|globals|builtins|__builtins__|marshal)\b|:\/\/|\bos\.(exec|spawn)/;
+/** Above this the text is only searched, not parsed. */
+const PARSE_LIMIT = 16 * 1024 * 1024;
+
+class TreeAudit {
+  private readonly findings: Finding[] = [];
+  private readonly unread: UnreadFile[] = [];
+  private filesRead = 0;
+
+  constructor(
+    private readonly tree: PackageTree,
+    private readonly analyzer: Analyzer,
+    /** Results by content. A wheel and its source archive hold mostly the same files. */
+    private readonly seen: Map<string, Analysis>,
+    /** Name the archive in front of each path when there is more than one. */
+    private readonly prefixed: boolean
+  ) {}
+
+  async run(): Promise<{ findings: Finding[]; unread: UnreadFile[]; filesRead: number }> {
+    const surface = installSurface(this.tree);
+    for (const c of surface.commands) {
+      const source = this.text(c.file);
+      const hits = shellHits(readShell(c.command), c.at, "install");
+      if (c.published && c.hook !== "binding.gyp") {
+        hits.push({
+          rule: "SA-001",
+          level: "notice",
+          title: "Runs a command at install time",
+          at: c.at,
+          message: `The ${c.hook} script runs: ${c.command.slice(0, 300)}`,
+          why: "Install-time code runs with your full rights before you have looked at anything.",
+          mayBeFine: "Packages with a native part usually need one. You can install with --ignore-scripts and see whether it still works."
+        });
+      }
+      this.report(hits, c.file, source);
+    }
+    for (const i of surface.inline) {
+      const context: CodeContext = { install: `written in ${i.file}`, startup: i.startup };
+      if (i.startup) {
+        this.report(
+          [
+            {
+              rule: "SA-001",
+              level: "notice",
+              title: "Runs code whenever Python starts",
+              at: i.at,
+              message: "A line in a .pth file runs in every Python process, whether or not this package is imported.",
+              why: "It keeps running after you stop using the package, and nothing on screen shows it.",
+              mayBeFine: "setuptools, coverage and editable installs use this openly."
+            }
+          ],
+          i.file,
+          this.text(i.file)
+        );
+      }
+      await this.code(i.lang, i.file, i.source, context, { source: this.text(i.file), at: i.at }, 0);
+    }
+    this.report(dependencyHits(this.tree), "package.json", this.text("package.json"));
+    const native: string[] = [];
+    for (const [path, file] of this.tree.files) {
+      const reason = surface.reachable.get(path);
+      if (/(^|\/)(\.npmrc|pip\.conf)$/.test(path)) this.report(registryConfigHits(this.text(path)), path, this.text(path));
+      if (isCompiled(path, file.data)) {
+        this.unread.push({ file: this.label(path), reason: "compiled" });
+      } else if (NATIVE_SOURCE.test(path)) {
+        native.push(path);
+      } else {
+        const lang = languageOf(path, file.data, reason !== undefined);
+        if (lang) await this.file(path, lang, reason);
+      }
+    }
+    // C or Rust that is only shipped is dead text. It matters when installing compiles it.
+    if (native.length > 0 && (this.tree.files.has("binding.gyp") || (this.tree.ecosystem === "pypi" && !/\.whl$/.test(this.tree.source)))) {
+      this.unread.push({ file: `${this.label(native[0])}${native.length > 1 ? ` and ${native.length - 1} more` : ""}`, reason: "native-source" });
+    }
+    for (const path of this.tree.tooLarge) if (JS.test(path) || PY.test(path)) this.unread.push({ file: this.label(path), reason: "too-large" });
+    return { findings: this.findings, unread: this.unread, filesRead: this.filesRead };
+  }
+
+  private text(path: string): string {
+    return (this.tree.files.get(path)?.data.toString("utf8") ?? "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  }
+
+  private label(path: string): string {
+    return this.prefixed ? `${this.tree.source}!/${path}` : path;
+  }
+
+  private async file(path: string, lang: "js" | "py" | "sh", reason: Reached | undefined): Promise<void> {
+    const source = this.text(path);
+    const context: CodeContext = { install: reason?.why, indirect: reason?.direct === false, size: source.length };
+    this.filesRead++;
+    if (lang === "sh") return this.report(shellFileHits(source, context), path, source);
+    this.report(textHits(readText(source), context), path, source);
+    if (source.length > PARSE_LIMIT) {
+      this.unread.push({ file: this.label(path), reason: "too-large" });
+      return;
+    }
+    await this.code(lang, path, source, context, undefined, 0);
+  }
+
+  /** `outer` is set for code that sits inside another file, so that lines point at the place it is written. */
+  private async code(lang: "js" | "py", path: string, source: string, context: CodeContext, outer: { source: string; at: number } | undefined, depth: number): Promise<void> {
+    if (lang === "py" && !PY_WORTH_PARSING.test(source)) return;
+    const key = crypto.createHash("sha256").update(`${lang}\0${source}`).digest("base64");
+    const result = this.seen.get(key) ?? (await this.analyzer.analyze(lang, path, source));
+    this.seen.set(key, result);
+    if ("failure" in result) {
+      // Python 2 leftovers and templates do not parse and cannot run either, unless they hold something that matters.
+      if (result.failure === "unparsable" && lang === "py" && !/\b(exec|eval|b64decode|marshal|subprocess|os\.system|socket|urlopen|requests)\b/.test(source)) return;
+      this.unread.push({ file: this.label(path), reason: result.failure });
+      return;
+    }
+    const flow: FlowResult = result.flow;
+    if (!flow.settled) this.unread.push({ file: this.label(path), reason: "timeout" });
+    this.report(flowHits(flow, context).map((h) => (outer ? { ...h, at: outer.at } : h)), path, outer?.source ?? source);
+    if (depth >= 3) return;
+    for (const e of flow.events) {
+      if (e.kind === "nested") await this.code(e.lang, path, e.source, context, outer ?? { source, at: e.at }, depth + 1);
+    }
+  }
+
+  private report(hits: Hit[], path: string, source: string): void {
+    for (const h of hits) this.findings.push(locate(h, this.label(path), source));
+  }
+}
+
+function languageOf(path: string, data: Buffer, reachable: boolean): "js" | "py" | "sh" | undefined {
+  if (/\.d\.[cm]?ts$/i.test(path)) return undefined;
+  if (JS.test(path)) return "js";
+  if (PY.test(path)) return "py";
+  if (SHELL.test(path)) return "sh";
+  const shebang = /^#!.*?\b(node|bun|deno|python[\d.]*|(?:ba|z|da)?sh)\b/.exec(data.toString("latin1", 0, 200))?.[1];
+  if (shebang) return shebang.startsWith("python") ? "py" : shebang.endsWith("sh") ? "sh" : "js";
+  // Something that runs at install time under another extension is still code.
+  return reachable && !data.subarray(0, 8000).includes(0) && !/\.(json|md|txt|ya?ml|toml|gyp|html|css|map)$/i.test(path) ? "js" : undefined;
+}
+
+function isCompiled(path: string, data: Buffer): boolean {
+  if (/\.(pyc|pyo)$/i.test(path)) return true;
+  if (data.length < 4) return false;
+  const magic = data.readUInt32BE(0);
+  if (magic === 0x7f454c46) return true;
+  if ([0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe].includes(magic)) return true;
+  if (magic === 0xcafebabe) return true;
+  return magic >>> 16 === 0x4d5a && data.length > 256;
+}
+
+export function locate(hit: Hit, file: string, source: string): Finding {
+  const { at, ...rest } = hit;
+  if (at < 0) return { ...rest, file, line: 0, column: 0, snippet: "" };
+  const start = source.lastIndexOf("\n", at - 1) + 1;
+  const end = source.indexOf("\n", at);
+  const column = at - start;
+  const line = source.slice(0, start).split("\n").length;
+  const from = Math.max(0, column - 60);
+  const text = source.slice(start, end < 0 ? undefined : end);
+  const shown = text.slice(from, from + 220).replace(/\s+/g, " ").trim();
+  return { ...rest, file, line, column: column + 1, snippet: `${from > 0 ? "…" : ""}${shown}${from + 220 < text.length ? "…" : ""}` };
+}
+
+/** Keeps the first of each kind per file, worst first. */
+function merge(findings: Finding[]): Finding[] {
+  const kept = new Map<string, Finding>();
+  for (const f of findings) {
+    const key = `${f.rule}|${f.title}|${f.level}|${f.file}|${f.line === 0 ? f.message : ""}`;
+    const first = kept.get(key);
+    if (first) first.repeats = (first.repeats ?? 0) + 1;
+    else kept.set(key, { ...f, file: printable(f.file), message: printable(f.message), snippet: printable(f.snippet) });
+  }
+  return [...kept.values()].sort((a, b) => LEVEL_RANK[b.level] - LEVEL_RANK[a.level] || a.rule.localeCompare(b.rule) || a.file.localeCompare(b.file) || a.line - b.line);
+}
+
+function identify(tree: PackageTree): { name?: string; version?: string } {
+  const manifest = packageJson(tree);
+  if (typeof manifest?.name === "string") return { name: manifest.name, version: typeof manifest.version === "string" ? manifest.version : undefined };
+  for (const [path, { data }] of tree.files) {
+    if (path !== "PKG-INFO" && !/^[^/]+\.dist-info\/METADATA$/.test(path)) continue;
+    const head = data.toString("utf8", 0, 4000);
+    return { name: /^Name:\s*(\S+)/m.exec(head)?.[1], version: /^Version:\s*(\S+)/m.exec(head)?.[1] };
+  }
+  const project = tree.files.get("pyproject.toml")?.data.toString("utf8", 0, 200_000);
+  return { name: project && /^[ \t]*name\s*=\s*["']([^"']+)["']/m.exec(project)?.[1], version: project && /^[ \t]*version\s*=\s*["']([^"']+)["']/m.exec(project)?.[1] };
+}
+
+function countDependencies(tree: PackageTree): number {
+  const list = packageJson(tree)?.dependencies;
+  if (typeof list === "object" && list !== null) return Object.keys(list).length;
+  for (const [path, { data }] of tree.files) {
+    if (path === "PKG-INFO" || /^[^/]+\.dist-info\/METADATA$/.test(path)) return [...data.toString("utf8").matchAll(/^Requires-Dist:(?!.*\bextra\s*==)/gm)].length;
+  }
+  return 0;
+}

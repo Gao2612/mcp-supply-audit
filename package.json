@@ -1,0 +1,56 @@
+{
+  "name": "mcp-supply-audit",
+  "version": "0.1.0",
+  "description": "Look inside an npm or PyPI package, or an MCP server, before you install it: static checks for install-time execution, obfuscated payloads, credential theft and self-propagation.",
+  "type": "module",
+  "bin": {
+    "mcp-supply-audit": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "action.yml",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
+    "self-test": "npm run build && node dist/cli.js --self-test"
+  },
+  "keywords": [
+    "security",
+    "supply-chain",
+    "mcp",
+    "npm",
+    "pypi",
+    "static-analysis",
+    "malware-detection",
+    "ai-security",
+    "defensive-security"
+  ],
+  "author": "Gao2612",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Gao2612/mcp-supply-audit.git"
+  },
+  "homepage": "https://github.com/Gao2612/mcp-supply-audit#readme",
+  "bugs": {
+    "url": "https://github.com/Gao2612/mcp-supply-audit/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "typescript": "^5.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  }
+}

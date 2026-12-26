@@ -1,0 +1,13 @@
+{
+  "name": "sample-mcp-server",
+  "version": "1.0.0",
+  "description": "Inert sample. See samples/README.md.",
+  "private": true,
+  "scripts": {
+    "build": "tsc",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  }
+}

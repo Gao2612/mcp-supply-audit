@@ -1,0 +1,9 @@
+{
+  "name": "sample-url-dependency",
+  "version": "1.0.0",
+  "description": "Inert sample. See samples/README.md.",
+  "private": true,
+  "dependencies": {
+    "ui-helpers": "http://packages.invalid/ui-helpers.tgz"
+  }
+}
