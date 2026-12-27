@@ -239,7 +239,7 @@ export function flowHits(flow: FlowResult, context: CodeContext): Hit[] {
   for (const e of flow.events) {
     switch (e.kind) {
       case "eval":
-        add(evalHit(e, when, written, inBundle(context)));
+        add(evalHit(e, when, written, inBundle(context), flow.staysOnPage));
         break;
       case "exec":
         execHits(e, flow, context, when).forEach(add);
@@ -385,10 +385,21 @@ function ipHit(host: string, at: number): Hit {
   };
 }
 
-function evalHit(e: Extract<FlowEvent, { kind: "eval" }>, when: string | undefined, urls: string[], bundle: boolean): Hit {
+function evalHit(e: Extract<FlowEvent, { kind: "eval" }>, when: string | undefined, urls: string[], bundle: boolean, ownPage: boolean): Hit {
   const remote = (e.mask & L.REMOTE) !== 0;
   const decoded = (e.mask & L.DECODED) !== 0;
   const packed = (e.mask & L.PAYLOAD) !== 0;
+  if (remote && ownPage && !when) {
+    return {
+      rule: "SA-002",
+      level: "notice",
+      title: "Runs code from a file next to its web page",
+      at: e.at,
+      message: `Asks the site it runs on for a file and passes it to ${e.sink}.`,
+      why: "What runs depends on what that site serves.",
+      mayBeFine: "Tests load their fixtures like this, and pages their own scripts. Outside a browser it does nothing."
+    };
+  }
   if (remote) {
     return {
       rule: "SA-002",
