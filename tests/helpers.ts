@@ -34,6 +34,13 @@ export function scored(result: AuditResult): string[] {
   return result.findings.filter((f) => f.level !== "notice").map((f) => `${f.rule} ${f.level} ${f.title} (${f.file}:${f.line})`);
 }
 
+/** Writes the checksum into a tar header. */
+export function seal(header: Buffer): Buffer {
+  header.fill(32, 148, 156);
+  header.write(`${header.subarray(0, 512).reduce((a, b) => a + b, 0).toString(8).padStart(6, "0")}\0`, 148);
+  return header;
+}
+
 /** A list of pairs instead of an object can name a file twice. */
 export function tarball(files: Record<string, string | Buffer> | [string, string][]): Buffer {
   const parts: Buffer[] = [];
@@ -45,6 +52,7 @@ export function tarball(files: Record<string, string | Buffer> | [string, string
     header.write(data.length.toString(8).padStart(11, "0") + "\0", 124);
     header.write("0", 156);
     header.write("ustar\0" + "00", 257);
+    seal(header);
     parts.push(header, data, Buffer.alloc((512 - (data.length % 512)) % 512));
   }
   return zlib.gzipSync(Buffer.concat([...parts, Buffer.alloc(1024)]));

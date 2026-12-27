@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Ecosystem, OtherView, PackageFile, PackageTree, RegistryFacts, UnreadFile } from "../types.js";
-import { ArchiveEntry, isZip, LIMITS, unpack } from "./archive.js";
+import { ArchiveEntry, isZip, LIMITS, unpack, Unpacked } from "./archive.js";
 import { fetchNpm, fetchPypi } from "./registry.js";
 
 export interface Loaded {
@@ -45,34 +45,50 @@ function loadLocal(target: string): Loaded {
 
 /** `ecosystem` says which installer the archive is for, when that is known. */
 export function treeFromArchive(name: string, data: Buffer, ecosystem?: Ecosystem): PackageTree {
-  const { entries, tooLarge } = unpack(name, data);
+  const all = unpack(name, data);
   const wheel = /\.whl$/i.test(name);
-  const npm = !isZip(name, data) && (ecosystem === "npm" || (ecosystem === undefined && entries.some((e) => /^[^/]+\/package\.json$/.test(e.path))));
-  const top = topDirectory([...entries.map((e) => e.path), ...tooLarge]);
-  // npm drops the first directory of every path, so two of them end up in one. pip and
-  // everything that unpacks a .zip only drop a directory that holds the whole archive.
-  const place = (path: string): string => (wheel ? path : npm ? path.slice(path.indexOf("/") + 1) : top ? path.slice(top.length + 1) : path);
-  // npm leaves out links and whatever lies beside the first directory, so neither replaces a file.
-  const order = npm ? [...entries.filter((e) => e.link || !e.path.includes("/")), ...entries.filter((e) => !e.link && e.path.includes("/"))] : entries;
-  const { files, others, repeated } = arrange(order, place);
-  const folded = foldNames(files);
-  if (folded) others.push({ files: folded, when: "case" });
-  if (!wheel && !top && !isZip(name, data) && ecosystem === undefined) others.push({ files: arrange(entries, (path) => (npm ? path : path.slice(path.indexOf("/") + 1))).files, when: "folders" });
-  return {
-    source: name,
-    ecosystem: ecosystemOf(files, wheel),
-    local: false,
-    files,
-    tooLarge: tooLarge.map(place),
-    unread: repeated.map((file) => ({ file, reason: "repeated" })),
-    ...(others.length > 0 ? { others } : {})
-  };
+  const zipped = isZip(name, data);
+  const npm = !zipped && (ecosystem === "npm" || (ecosystem === undefined && all.entries.some((e) => /^[^/]+\/package\.json$/.test(e.path))));
+  const pip = (all.short ? [all.short, all] : [all]).map((a) => pipView(a, wheel));
+  const views = npm ? [npmView(all)] : pip;
+  // From disk an archive could be meant for either, so it is read as both when that makes a difference.
+  if (!zipped && ecosystem === undefined && (all.short || !topDirectory(all.names))) views.push(...(npm ? pip : [npmView(all)]));
+  const { files } = views[0];
+  // The same file can have a longer path in the next view.
+  const longer = (a: string, b: string) => a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+  const tooLarge: string[] = [];
+  const unread: UnreadFile[] = [];
+  for (const v of views) {
+    tooLarge.push(...v.tooLarge.filter((f) => v === views[0] || !tooLarge.some((g) => longer(f, g))));
+    unread.push(...v.unread.filter((u) => v === views[0] || !unread.some((w) => longer(u.file, w.file))));
+  }
+  const others = [...views[0].others, ...views.slice(1).flatMap((v) => [{ files: v.files, when: "folders" as const }, ...v.others])];
+  return { source: name, ecosystem: ecosystemOf(files, wheel), local: false, files, tooLarge, unread, ...(others.length > 0 ? { others } : {}) };
 }
 
-/** The directory that holds everything, if there is one. */
-function topDirectory(paths: string[]): string | undefined {
-  const top = paths[0]?.split("/", 1)[0];
-  return top !== undefined && paths.every((p) => p.startsWith(`${top}/`)) ? top : undefined;
+interface View extends Pick<PackageTree, "files" | "tooLarge"> {
+  unread: UnreadFile[];
+  others: OtherView[];
+}
+
+/** npm drops the first directory of every path, so two of them end up in one. */
+function npmView({ entries, tooLarge, unread }: Unpacked): View {
+  // It leaves out links and whatever lies beside the first directory, so neither replaces a file.
+  const ignored = (e: ArchiveEntry) => e.link === true || !e.path.includes("/");
+  return arrange([...entries.filter(ignored), ...entries.filter((e) => !ignored(e))], tooLarge, unread, (path) => path.slice(path.indexOf("/") + 1));
+}
+
+/** pip, and everything that unpacks a .zip, only drops a directory that holds the whole archive. */
+function pipView({ entries, tooLarge, unread, names }: Unpacked, wheel: boolean): View {
+  const top = wheel ? undefined : topDirectory(names);
+  return arrange(entries, tooLarge, unread, (path) => (top && path.startsWith(`${top}/`) ? path.slice(top.length + 1) : path));
+}
+
+/** The directory that holds everything, if there is one. Like pip, this goes by the names as they are written. */
+function topDirectory(names: string[]): string | undefined {
+  const tops = new Set(names.map((n) => /^[/\\]*(\.\/)*([^/\\]*)/.exec(n)?.[2]));
+  const [top] = tops;
+  return tops.size === 1 && top ? top : undefined;
 }
 
 /**
@@ -80,7 +96,7 @@ function topDirectory(paths: string[]): string | undefined {
  * stays, with npm as with pip. A tool that keeps the first one ends up with
  * something else, and that is read too.
  */
-function arrange(entries: ArchiveEntry[], place: (path: string) => string): { files: Map<string, PackageFile>; others: OtherView[]; repeated: string[] } {
+function arrange(entries: ArchiveEntry[], tooLarge: string[], unread: UnreadFile[], place: (path: string) => string): View {
   const copies = new Map<string, Buffer[]>();
   for (const { path, data } of entries) {
     const known = copies.get(place(path)) ?? [];
@@ -91,11 +107,18 @@ function arrange(entries: ArchiveEntry[], place: (path: string) => string): { fi
   }
   const pick = (which: (all: Buffer[]) => Buffer) => new Map([...copies].map(([path, all]) => [path, { path, data: which(all) }]));
   const several = [...copies].filter(([, all]) => all.length > 1);
+  const files = pick((all) => all[all.length - 1]);
+  const others: OtherView[] = [];
+  if (several.some(([, all]) => !all[0].equals(all[all.length - 1]))) others.push({ files: pick((all) => (all[0].equals(all[all.length - 1]) ? all[all.length - 1] : all[0])), when: "first-copy" });
+  const folded = foldNames(files);
+  if (folded) others.push({ files: folded, when: "case" });
+  // No tool goes for one in the middle, but what was not read is not called clean.
+  const between = several.filter(([, all]) => all.some((d) => !d.equals(all[0]) && !d.equals(all[all.length - 1])));
   return {
-    files: pick((all) => all[all.length - 1]),
-    others: several.some(([, all]) => !all[0].equals(all[all.length - 1])) ? [{ files: pick((all) => (all[0].equals(all[all.length - 1]) ? all[all.length - 1] : all[0])), when: "first-copy" }] : [],
-    // No tool goes for one in the middle, but what was not read is not called clean.
-    repeated: several.filter(([, all]) => all.some((d) => !d.equals(all[0]) && !d.equals(all[all.length - 1]))).map(([path]) => path)
+    files,
+    others,
+    tooLarge: tooLarge.map(place),
+    unread: [...unread.map((u) => ({ ...u, file: place(u.file) })), ...between.map(([file]): UnreadFile => ({ file, reason: "repeated" }))]
   };
 }
 

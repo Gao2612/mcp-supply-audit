@@ -173,7 +173,7 @@ test("dependency aliases that hide the real package", async () => {
 
 test("archives are read in memory, with hostile paths made harmless", () => {
   const tar = treeFromArchive("a.tgz", tarball({ "package/package.json": '{"name":"a"}', "package/../../evil.js": "x", "package/a/b.js": "y" }));
-  assert.deepEqual([...tar.files.keys()], ["package.json", "evil.js", "a/b.js"]);
+  assert.deepEqual([...tar.files.keys()].sort(), ["a/b.js", "evil.js", "package.json"]);
   assert.equal(tar.ecosystem, "npm");
   const whl = treeFromArchive("a-1.0-py3-none-any.whl", zip({ "a/__init__.py": "print(1)", "a-1.0.dist-info/METADATA": "Name: a\nVersion: 1.0\n" }));
   assert.equal(whl.files.get("a/__init__.py")?.data.toString(), "print(1)");

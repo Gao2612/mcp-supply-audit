@@ -9,7 +9,7 @@ import { analyzeFlow } from "../src/code/flow.js";
 import { lowerJavaScript } from "../src/code/javascript.js";
 import { readShell } from "../src/code/shell.js";
 import { treeFromArchive } from "../src/package/load.js";
-import { js, level, scan, scored, tarball, zip } from "./helpers.js";
+import { js, level, scan, scored, seal, tarball, zip } from "./helpers.js";
 import { clean } from "./shapes/clean.js";
 import { javascript } from "./shapes/javascript.js";
 
@@ -27,6 +27,7 @@ function record(name: string, data: string, options: { type?: string; link?: str
   header.write(options.type ?? "0", 156);
   header.write(options.link ?? "", 157, 100);
   header.write("ustar\0" + "00", 257);
+  seal(header);
   return Buffer.concat([header, body, Buffer.alloc((512 - (body.length % 512)) % 512)]);
 }
 const END = Buffer.alloc(1024);
@@ -57,6 +58,7 @@ test("files that npm or pip would unpack cannot hide in an odd archive", () => {
   const size = `${"size=".length + String(RUNS.length).length + 5} size=${RUNS.length}\n`;
   const hidden = record("package/i.js", RUNS);
   hidden.write("0".repeat(11), 124);
+  seal(hidden);
   assert.equal(text(Buffer.concat([record("x", size, { type: "x" }), hidden, END]), "x.tgz", "i.js"), RUNS);
   // A size in binary is legal too.
   const binary = Buffer.alloc(12);
