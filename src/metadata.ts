@@ -112,7 +112,35 @@ export function dependencyHits(tree: PackageTree): Hit[] {
           mayBeFine: "Short names collide by chance."
         });
       }
-      if (/^https?:\/\//i.test(spec)) {
+      const alias = /^npm:((?:@[\w.-]+\/)?[\w.-]+)(?:@|$)/i.exec(spec)?.[1];
+      if (alias && alias !== name) {
+        // `npm:` installs a different package under this name. The usual honest
+        // reason is two versions side by side, named after the real package
+        // (`react17` for `react`), so only an unrelated name is worth a hint.
+        const bare = (n: string) => n.replace(/[^a-z0-9]/gi, "").toLowerCase();
+        const likeAlias = lookalike(alias, "npm");
+        if (likeAlias && !Object.hasOwn(list, alias)) {
+          hits.push({
+            rule: "SA-006",
+            level: "notice",
+            title: "Dependency alias installs a look-alike package",
+            at,
+            message: `"${name}" is an alias for "${alias}", one small change away from "${likeAlias}".`,
+            why: "The name a reviewer reads is not the package that gets installed, and the real one imitates a well-known name.",
+            mayBeFine: "Aliases also pin a second version of a package next to the first."
+          });
+        } else if (!bare(name).includes(bare(alias)) && !bare(alias).endsWith(bare(name))) {
+          hits.push({
+            rule: "SA-006",
+            level: "notice",
+            title: "Dependency name hides another package",
+            at,
+            message: `"${name}" is an alias for "${alias}", which is what actually gets installed.`,
+            why: "Anyone reviewing the dependency list sees the trusted name, not the package that arrives.",
+            mayBeFine: "Aliases pin a second version next to the first, usually named after it, like react17 for react."
+          });
+        }
+      } else if (/^https?:\/\//i.test(spec)) {
         const host = hostOf(spec) ?? spec;
         const code = /(^|\.)(github\.com|githubusercontent\.com|gitlab\.com|bitbucket\.org|npmjs\.org|npmjs\.com)$/.test(host);
         const bad = isCollector(spec) || isPublicIp(host) || /^http:/i.test(spec);

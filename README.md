@@ -36,7 +36,7 @@ Every finding comes with the file, line and column, what was found, why it is su
 | **SA-003** Sends secrets out | the whole environment, SSH and cloud keys, npm and PyPI tokens, browser data, wallets, or a login asked from `gh`, `gcloud` or the cloud machine, that end up in a request, a socket, a DNS lookup, a chat bot or a `curl` command; code that swaps a copied wallet address | critical |
 | **SA-004** Spreads itself | code that copies itself, writes into other installed packages, or publishes packages | notice |
 | **SA-005** Suspicious network use | bare IP addresses, generated host names, data-drop services, other registries, dependencies from plain web addresses, remote shells | critical for remote shells, high for insecure dependency addresses, otherwise mostly notice |
-| **SA-006** Odd package metadata | names one typo away from a well-known package, a publisher who is new to the package, version jumps, and install hooks or missing provenance that earlier releases did not have | high |
+| **SA-006** Odd package metadata | names one typo away from a well-known package, dependency aliases that install a different package than the name suggests, a publisher who is new to the package, version jumps, and install hooks or missing provenance that earlier releases did not have | high |
 
 The code rules follow data and not words. `process.env` handed to a child process is fine, and the same object in a request body is not. One API key sent to one service is how every client works, so it is not reported. JavaScript and TypeScript are parsed with the TypeScript compiler, Python with Python's own `ast` module.
 

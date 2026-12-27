@@ -133,6 +133,20 @@ test("lookalike names", async () => {
   assert.deepEqual(await titles(facts(["1.0.0"], { name: "lodahs" }, 2000)), []);
 });
 
+test("dependency aliases that hide the real package", async () => {
+  const deps = (dependencies: Record<string, string>) =>
+    scan({ "index.js": "module.exports = 1;\n", "package.json": JSON.stringify({ name: "x", version: "1.0.0", dependencies }) });
+  const hidden = await deps({ express: "npm:totally-unrelated-pkg@1.0.0" });
+  assert.equal(level(hidden, "SA-006"), "notice");
+  assert.deepEqual(scored(hidden), []);
+  const lookalikeAlias = await deps({ helper: "npm:lodahs@1.0.0" });
+  assert.match(lookalikeAlias.findings[0]?.title ?? "", /look-alike/);
+  // Two versions side by side, named after the real package, stay quiet.
+  for (const dependencies of [{ react17: "npm:react@17.0.2" }, { "string-width-cjs": "npm:string-width@^4.2.0" }, { react: "npm:react@18" }, { sdk: "npm:@modelcontextprotocol/sdk@1.0.0" }] as Record<string, string>[]) {
+    assert.deepEqual((await deps(dependencies)).findings, [], JSON.stringify(dependencies));
+  }
+});
+
 test("archives are read in memory, with hostile paths made harmless", () => {
   const tar = treeFromArchive("a.tgz", tarball({ "package/package.json": '{"name":"a"}', "package/../../evil.js": "x", "package/a/b.js": "y" }));
   assert.deepEqual([...tar.files.keys()], ["package.json", "evil.js", "a/b.js"]);
