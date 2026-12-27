@@ -20,6 +20,8 @@ export interface AuditOptions {
   exclude?: string[];
   /** Give a grade although some code was not read. */
   acceptUnread?: boolean;
+  /** How many files are analyzed at the same time. Up to four, depending on the machine, if not given. The report is the same either way. */
+  workers?: number;
   /** For tests: the time to measure ages against. */
   now?: number;
 }
@@ -37,8 +39,8 @@ export async function auditTarget(target: string, options: AuditOptions = {}): P
 }
 
 export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise<AuditResult> {
-  const analyzer = new Analyzer();
-  const seen = new Map<string, Analysis>();
+  const analyzer = new Analyzer(options.workers);
+  const seen = new Map<string, Promise<Analysis>>();
   const findings: Finding[] = [];
   const unread: UnreadFile[] = [];
   const notes = [...loaded.notes];
@@ -102,17 +104,24 @@ const MAX_SECOND_READS = 400;
 /** Above this the text is only searched, not parsed. */
 const PARSE_LIMIT = 16 * 1024 * 1024;
 
+interface ReadFile extends LinkedFile {
+  context: CodeContext;
+  source: string;
+  /** Keys of the findings that are already in the report. */
+  reported: Set<string>;
+}
+
 class TreeAudit {
   private readonly findings: Finding[] = [];
   private readonly unread: UnreadFile[] = [];
   private filesRead = 0;
-  private readonly files = new Map<string, LinkedFile & { context: CodeContext; source: string; reported: Set<string> }>();
+  private readonly files = new Map<string, ReadFile>();
 
   constructor(
     private readonly tree: PackageTree,
     private readonly analyzer: Analyzer,
     /** Results by content. A wheel and its source archive hold mostly the same files. */
-    private readonly seen: Map<string, Analysis>,
+    private readonly seen: Map<string, Promise<Analysis>>,
     /** Name the archive in front of each path when there is more than one. */
     private readonly prefixed: boolean
   ) {}
@@ -159,6 +168,9 @@ class TreeAudit {
     this.report(dependencyHits(this.tree), "package.json", this.text("package.json"));
     const native: string[] = [];
     const loaded = this.loadedByCode();
+    const language = (path: string, data: Buffer) =>
+      isCompiled(path, data) || NATIVE_SOURCE.test(path) ? undefined : languageOf(path, data, surface.reachable.has(path) || loaded.has(path));
+    this.readAhead(language);
     for (const [path, file] of this.tree.files) {
       const reason = surface.reachable.get(path);
       if (/(^|\/)(\.npmrc|pip\.conf)$/.test(path)) this.report(registryConfigHits(this.text(path)), path, this.text(path));
@@ -167,7 +179,7 @@ class TreeAudit {
       } else if (NATIVE_SOURCE.test(path)) {
         native.push(path);
       } else {
-        const lang = languageOf(path, file.data, reason !== undefined || loaded.has(path));
+        const lang = language(path, file.data);
         if (lang) await this.file(path, lang, reason);
       }
     }
@@ -181,6 +193,27 @@ class TreeAudit {
     return { findings: this.findings, unread: this.unread, filesRead: this.filesRead };
   }
 
+  /**
+   * Has the workers analyze files before their turn comes. Findings are still put
+   * together file by file, in the order of the package, so the report is the
+   * same whichever file is done first. The largest files come first, so that
+   * none of them is left over at the end with only one worker busy.
+   */
+  private readAhead(language: (path: string, data: Buffer) => "js" | "py" | "sh" | undefined): void {
+    const all = [...this.tree.files];
+    const isLarge = ([, { data }]: (typeof all)[number]) => data.length > 500_000;
+    const files = [...all.filter(isLarge).sort((a, b) => b[1].data.length - a[1].data.length), ...all.filter((f) => !isLarge(f))].values();
+    const lane = async (): Promise<void> => {
+      for (const [path, { data }] of files) {
+        const lang = language(path, data);
+        if (lang === undefined || lang === "sh") continue;
+        const source = this.decode(path);
+        if (source.length <= PARSE_LIMIT && worthParsing(lang, source)) await this.analyze(lang, path, source);
+      }
+    };
+    for (let i = 0; i < this.analyzer.size; i++) void lane();
+  }
+
   /** Reads files again that turn out to pass each other something telling, such as a payload or the environment. */
   private async link(): Promise<void> {
     const known = new Map<string, string>();
@@ -189,20 +222,30 @@ class TreeAudit {
     // them further mixes up more than it finds.
     for (let round = 0; round < 3; round++) {
       let changed = false;
+      const again: { path: string; file: ReadFile; result: Promise<{ flow: FlowResult; exports: FlowResult["exports"] } | undefined> }[] = [];
       for (const [path, links] of linksBetween(this.tree, this.files, round > 1)) {
         const file = this.files.get(path);
         const key = JSON.stringify(links);
         if (!file || known.get(path) === key || left-- <= 0) continue;
         known.set(path, key);
-        const result = await this.analyze(file.lang, path, file.source, links);
-        if ("failure" in result) continue;
+        again.push({ path, file, result: this.readAgain(path, file, links) });
+      }
+      for (const { path, file, result } of again) {
+        const linked = await result;
+        if (!linked) continue;
         changed = true;
-        file.flow = { ...result.flow, exports: await this.ownExports(path, file, links, result.flow) };
-        this.report(flowHits(result.flow, file.context).filter((h) => !file.reported.has(hitKey(h))), path, file.source);
-        for (const h of flowHits(result.flow, file.context)) file.reported.add(hitKey(h));
+        file.flow = { ...linked.flow, exports: linked.exports };
+        const hits = flowHits(linked.flow, file.context);
+        this.report(hits.filter((h) => !file.reported.has(hitKey(h))), path, file.source);
+        for (const h of hits) file.reported.add(hitKey(h));
       }
       if (!changed) return;
     }
+  }
+
+  private async readAgain(path: string, file: ReadFile, links: Links): Promise<{ flow: FlowResult; exports: FlowResult["exports"] } | undefined> {
+    const result = await this.analyze(file.lang, path, file.source, links);
+    return "failure" in result ? undefined : { flow: result.flow, exports: await this.ownExports(path, file, links, result.flow) };
   }
 
   /**
@@ -210,7 +253,7 @@ class TreeAudit {
    * about what other callers get back: `unquote(x)` is as secret as its `x`.
    * Whether it decodes a payload does say something.
    */
-  private async ownExports(path: string, file: LinkedFile & { source: string }, links: Links, flow: FlowResult): Promise<FlowResult["exports"]> {
+  private async ownExports(path: string, file: ReadFile, links: Links, flow: FlowResult): Promise<FlowResult["exports"]> {
     if (Object.keys(links.seeds).length === 0) return flow.exports;
     const alone = Object.keys(links.imports).length === 0 ? { flow: file.flow } : await this.analyze(file.lang, path, file.source, { imports: links.imports, seeds: {} });
     const own = "failure" in alone ? file.flow.exports : alone.flow.exports;
@@ -258,16 +301,16 @@ class TreeAudit {
     await this.code(lang, path, source, context, undefined, 0);
   }
 
-  private async analyze(lang: "js" | "py", path: string, source: string, links?: Links): Promise<Analysis> {
+  private analyze(lang: "js" | "py", path: string, source: string, links?: Links): Promise<Analysis> {
     const key = crypto.createHash("sha256").update(`${lang}\0${links ? JSON.stringify(links) : ""}\0${source}`).digest("base64");
-    const result = this.seen.get(key) ?? (await this.analyzer.analyze(lang, path, source, links));
-    this.seen.set(key, result);
+    let result = this.seen.get(key);
+    if (!result) this.seen.set(key, (result = this.analyzer.analyze(lang, path, source, links)));
     return result;
   }
 
   /** `outer` is set for code that sits inside another file, so that lines point at the place it is written. */
   private async code(lang: "js" | "py", path: string, source: string, context: CodeContext, outer: { source: string; at: number } | undefined, depth: number, guess = false): Promise<void> {
-    if (lang === "py" && !PY_WORTH_PARSING.test(/^[\x00-\x7f]*$/.test(source) ? source : source.normalize("NFKC")) && !hidingCodec(source)) return;
+    if (!worthParsing(lang, source)) return;
     const result = await this.analyze(lang, path, source);
     if ("failure" in result) {
       if (guess && result.failure === "unparsable") return;
@@ -290,6 +333,10 @@ class TreeAudit {
   private report(hits: Hit[], path: string, source: string): void {
     for (const h of hits) this.findings.push(locate(h, this.label(path), source));
   }
+}
+
+function worthParsing(lang: "js" | "py", source: string): boolean {
+  return lang === "js" || PY_WORTH_PARSING.test(/^[\x00-\x7f]*$/.test(source) ? source : source.normalize("NFKC")) || hidingCodec(source) !== undefined;
 }
 
 function hitKey(h: Hit): string {

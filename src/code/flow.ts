@@ -187,7 +187,7 @@ const SHELL_NAME = /^(\/(usr\/)?bin\/)?((ba|z|da|k)?sh|cmd(\.exe)?|powershell(\.
 const HOLE = "\u0001";
 const RANDOM_HOLE = "\u0002";
 const MAX_TEXT = 100_000;
-const SETTLE_MS = 30_000;
+const SETTLE_MS = 45_000;
 /** Files over this length are usually many libraries in one. */
 export const BUNDLE_SIZE = 300_000;
 

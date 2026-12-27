@@ -64,6 +64,8 @@ mcp-supply-audit . --exclude test/fixtures       # leave a path out; the report 
 
 A bare name means npm; `--ecosystem pypi` changes that. It needs Node.js 20 or newer, and Python 3.8 or newer to read Python code. Behind a proxy, Node.js 22.21 or newer uses it when `NODE_USE_ENV_PROXY=1` is set.
 
+Most packages take a few seconds. Up to four files are analyzed at the same time, as far as the machine has the cores and the memory. A package with several bundles of some megabytes each can still take a minute.
+
 ### GitHub Action
 
 ```yaml
