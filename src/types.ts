@@ -86,8 +86,8 @@ export interface PackageTree {
 
 export interface OtherView {
   files: Map<string, PackageFile>;
-  /** With a tool that keeps the first of several copies, or with one that drops folders in another way. */
-  when: "first-copy" | "folders";
+  /** With a tool that keeps the first of several copies, with one that drops folders in another way, or on a disk that takes `A.js` and `a.js` for one file. */
+  when: "first-copy" | "folders" | "case";
 }
 
 /** What a registry says about a package, reduced to what the metadata rule needs. */

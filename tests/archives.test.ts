@@ -83,3 +83,20 @@ test("nothing is reported twice because an archive is read twice", async () => {
   assert.deepEqual(twice.unread, once.unread);
   assert.equal(once.unread.length, 1);
 });
+
+test("names that differ in case are one file on some disks", async () => {
+  const npm = (...pairs: Pairs) => open("x-1.0.0.tgz", tarball([["package/package.json", HOOK], ...pairs]), "npm");
+  const r = await npm(["package/i.js", FINE], ["package/I.js", BAD]);
+  assert.equal(level(r, "SA-001"), "critical", "on a Mac the hook runs the second one");
+  assert.equal(level(r, "SA-006"), "notice");
+  assert.equal(r.summary.filesRead, 2);
+  // The hook is what the last package.json says, whatever its case.
+  const manifest = await open("x-1.0.0.tgz", tarball([["package/package.json", MANIFEST], ["package/Package.json", `{"scripts":{"postinstall":"${RUN}"}}`], ["package/i.js", FINE]]), "npm");
+  assert.equal(level(manifest, "SA-001"), "critical");
+  assert.equal(level(await npm(["package/i.js", FINE], ["package/i.js.", BAD]), "SA-001"), "critical", "Windows drops a dot at the end");
+  assert.equal(level(await npm(["package/lib/é.js", FINE], ["package/lib/e\u0301.js", "exports.a = 1;"], ["package/i.js", FINE]), "SA-006"), "notice");
+  // Two everyday modules cost nothing, and two texts are not worth a word.
+  const fine = await npm(["package/i.js", FINE], ["package/lib/List.js", "exports.a = 1;"], ["package/lib/list.js", "exports.b = 1;"]);
+  assert.deepEqual(scored(fine), []);
+  assert.deepEqual((await npm(["package/i.js", FINE], ["package/README.md", "a"], ["package/readme.md", "b"], ["package/a.js", FINE], ["package/A.js", FINE])).findings.filter((f) => f.rule === "SA-006"), []);
+});

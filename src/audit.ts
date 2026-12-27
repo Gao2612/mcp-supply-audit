@@ -62,7 +62,7 @@ export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise
       filesRead += part.filesRead;
       for (const { files, when } of tree.others ?? []) {
         for (const [path, { data }] of when === "folders" ? [] : files) {
-          if (matters(path) && tree.files.get(path)?.data !== data) findings.push(locate(differentCopies(), loaded.trees.length > 1 ? `${tree.source}!/${path}` : path, ""));
+          if (matters(path) && tree.files.get(path)?.data !== data) findings.push(locate(differentCopies(when === "case"), loaded.trees.length > 1 ? `${tree.source}!/${path}` : path, ""));
         }
         const other = await new TreeAudit({ ...tree, files, tooLarge: [], unread: [] }, analyzer, seen, loaded.trees.length > 1, told, tree.files).run();
         findings.push(...other.findings);
@@ -374,7 +374,18 @@ function matters(path: string): boolean {
   return JS.test(path) || PY.test(path) || SHELL.test(path) || /(^|\/)(package\.json|binding\.gyp|setup\.cfg|pyproject\.toml|\.npmrc|[^/]+\.pth)$/i.test(path);
 }
 
-function differentCopies(): Hit {
+function differentCopies(onSomeDisks: boolean): Hit {
+  if (onSomeDisks) {
+    return {
+      rule: "SA-006",
+      level: "notice",
+      title: "Names that are one file on some systems",
+      at: -1,
+      message: "Another file has the same name but for upper and lower case, and holds something else.",
+      why: "macOS and Windows keep only one of the two, so what runs there can differ from what runs on Linux.",
+      mayBeFine: "Usually a slip. Both files were read, and what each would do in the place of the other."
+    };
+  }
   return {
     rule: "SA-006",
     level: "medium",
