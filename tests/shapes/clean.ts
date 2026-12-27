@@ -2,6 +2,7 @@ import { FILLER, manifest, PAYLOAD, Shape } from "./shape.js";
 
 /** Everyday code that looks a little like the rest and must not lose a point. */
 export const clean: Shape[] = [
+  ["functions handed over by name", `const {promisify}=require('util');const {execFile,exec}=require('child_process');const run=promisify(exec);['git status','git log'].map((c)=>run(c));fetch('https://x.invalid/v').then(r=>r.json()).then(JSON.stringify).then(console.log);['https://x.invalid/a'].map(fetch);Promise.resolve(process.env).then(e=>run('make',{env:e}));/a/.exec('a');'x'.replace(/x/,String)`, "clean"],
   ["a socket put in the place of another", {'a.py':`import os,socket\ndef swap(old):\n    a,b=socket.socketpair()\n    fd=old.fileno()\n    old.close()\n    os.dup2(b.fileno(),fd)\n    return a`}, "clean", "pypi"],
   ["a lookup of the own name in another thread", {'setup.py':`import socket\nfrom concurrent.futures import ThreadPoolExecutor\ndef names():\n    return {'fqdn':socket.getfqdn()}\nme=names()['fqdn']\nwith ThreadPoolExecutor() as pool:\n    print(pool.submit(socket.getaddrinfo,me,None,socket.AF_INET).result())`}, "clean", "pypi"],
   ["a wide table in a string", {'a.py':`OUT = """\nrepository${' '.repeat(210)}12 kB/s | 2.5 kB\n(done)\n"""`}, "clean", "pypi"],
