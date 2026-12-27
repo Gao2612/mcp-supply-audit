@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Ecosystem, PackageFile, PackageTree, RegistryFacts, UnreadFile } from "../types.js";
-import { LIMITS, unpack } from "./archive.js";
+import { Ecosystem, OtherView, PackageFile, PackageTree, RegistryFacts, UnreadFile } from "../types.js";
+import { ArchiveEntry, isZip, LIMITS, unpack } from "./archive.js";
 import { fetchNpm, fetchPypi } from "./registry.js";
 
 export interface Loaded {
@@ -29,7 +29,7 @@ export async function loadTarget(target: string, fallback: Ecosystem = "npm"): P
   const fetched = await (ecosystem === "npm" ? fetchNpm : fetchPypi)(m[1], m[2]);
   return {
     target: `${ecosystem}:${fetched.facts.name}${ecosystem === "npm" ? "@" : "=="}${fetched.facts.version}`,
-    trees: fetched.downloads.map((d) => treeFromArchive(d.file, d.data)),
+    trees: fetched.downloads.map((d) => treeFromArchive(d.file, d.data, ecosystem)),
     facts: fetched.facts,
     notes: fetched.notes
   };
@@ -43,14 +43,56 @@ function loadLocal(target: string): Loaded {
   return { target, trees: [treeFromArchive(path.basename(target), fs.readFileSync(target))], notes: [] };
 }
 
-export function treeFromArchive(name: string, data: Buffer): PackageTree {
+/** `ecosystem` says which installer the archive is for, when that is known. */
+export function treeFromArchive(name: string, data: Buffer, ecosystem?: Ecosystem): PackageTree {
   const { entries, tooLarge } = unpack(name, data);
   const wheel = /\.whl$/i.test(name);
-  // npm and sdists wrap everything in one directory, whatever it is called.
-  const strip = (p: string) => (wheel ? p : p.slice(p.indexOf("/") + 1));
-  const files = new Map<string, PackageFile>();
-  for (const e of entries) files.set(strip(e.path), { path: strip(e.path), data: e.data });
-  return { source: name, ecosystem: ecosystemOf(files, wheel), local: false, files, tooLarge: tooLarge.map(strip) };
+  const npm = !isZip(name, data) && (ecosystem === "npm" || (ecosystem === undefined && entries.some((e) => /^[^/]+\/package\.json$/.test(e.path))));
+  const top = topDirectory([...entries.map((e) => e.path), ...tooLarge]);
+  // npm drops the first directory of every path, so two of them end up in one. pip and
+  // everything that unpacks a .zip only drop a directory that holds the whole archive.
+  const place = (path: string): string => (wheel ? path : npm ? path.slice(path.indexOf("/") + 1) : top ? path.slice(top.length + 1) : path);
+  // npm leaves out links and whatever lies beside the first directory, so neither replaces a file.
+  const order = npm ? [...entries.filter((e) => e.link || !e.path.includes("/")), ...entries.filter((e) => !e.link && e.path.includes("/"))] : entries;
+  const { files, others, repeated } = arrange(order, place);
+  if (!wheel && !top && !isZip(name, data) && ecosystem === undefined) others.push({ files: arrange(entries, (path) => (npm ? path : path.slice(path.indexOf("/") + 1))).files, when: "folders" });
+  return {
+    source: name,
+    ecosystem: ecosystemOf(files, wheel),
+    local: false,
+    files,
+    tooLarge: tooLarge.map(place),
+    unread: repeated.map((file) => ({ file, reason: "repeated" })),
+    ...(others.length > 0 ? { others } : {})
+  };
+}
+
+/** The directory that holds everything, if there is one. */
+function topDirectory(paths: string[]): string | undefined {
+  const top = paths[0]?.split("/", 1)[0];
+  return top !== undefined && paths.every((p) => p.startsWith(`${top}/`)) ? top : undefined;
+}
+
+/**
+ * Puts every file where it is unpacked. When several share a place the last one
+ * stays, with npm as with pip. A tool that keeps the first one ends up with
+ * something else, and that is read too.
+ */
+function arrange(entries: ArchiveEntry[], place: (path: string) => string): { files: Map<string, PackageFile>; others: OtherView[]; repeated: string[] } {
+  const copies = new Map<string, Buffer[]>();
+  for (const { path, data } of entries) {
+    const known = copies.get(place(path));
+    if (!known) copies.set(place(path), [data]);
+    else if (!known[known.length - 1].equals(data)) known.push(data);
+  }
+  const pick = (which: (all: Buffer[]) => Buffer) => new Map([...copies].map(([path, all]) => [path, { path, data: which(all) }]));
+  const several = [...copies].filter(([, all]) => all.length > 1);
+  return {
+    files: pick((all) => all[all.length - 1]),
+    others: several.some(([, all]) => !all[0].equals(all[all.length - 1])) ? [{ files: pick((all) => all[0]), when: "first-copy" }] : [],
+    // No tool goes for one in the middle, but what was not read is not called clean.
+    repeated: several.filter(([, all]) => all.some((d) => !d.equals(all[0]) && !d.equals(all[all.length - 1]))).map(([path]) => path)
+  };
 }
 
 function treeFromDirectory(root: string): { tree: PackageTree; skipped: string[] } {

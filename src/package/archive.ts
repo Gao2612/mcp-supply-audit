@@ -4,6 +4,8 @@ import zlib from "node:zlib";
 export interface ArchiveEntry {
   path: string;
   data: Buffer;
+  /** Comes from a link. pip follows those, npm leaves them out. */
+  link?: boolean;
 }
 
 export interface Unpacked {
@@ -22,9 +24,13 @@ export const LIMITS = {
   entries: 60_000
 };
 
+export function isZip(name: string, data: Buffer): boolean {
+  return data.subarray(0, 2).equals(Buffer.from([0x50, 0x4b])) || /\.(whl|zip)$/i.test(name);
+}
+
 /** Unpacks in memory. Nothing is written to disk, so hostile paths and links have nothing to act on. */
 export function unpack(name: string, data: Buffer): Unpacked {
-  if (data.subarray(0, 2).equals(Buffer.from([0x50, 0x4b])) || /\.(whl|zip)$/i.test(name)) return unzip(data);
+  if (isZip(name, data)) return unzip(data);
   if (data[0] === 0x1f && data[1] === 0x8b) return untar(inflate(() => zlib.gunzipSync(data, { maxOutputLength: LIMITS.total })));
   if (data.length > 262 && data.toString("latin1", 257, 262) === "ustar") return untar(data);
   throw new Error(`${name} is not a .tgz, .tar.gz, .whl or .zip archive`);
@@ -104,7 +110,7 @@ function followLinks(out: Unpacked, links: { path: string; target: string }[]): 
     for (const { path, target } of links) {
       const data = files.get(clean(posix.normalize(target)));
       if (data === undefined || files.has(clean(path))) continue;
-      add(out, path, () => data, data.length);
+      add(out, path, () => data, data.length, true);
       files.set(clean(path), data);
     }
   }
@@ -179,7 +185,7 @@ function unzip(zip: Buffer): Unpacked {
   return out;
 }
 
-function add(out: Unpacked, path: string, read: () => Buffer, size: number): void {
+function add(out: Unpacked, path: string, read: () => Buffer, size: number, link?: boolean): void {
   if (out.entries.length >= LIMITS.entries) throw new Error(`the archive holds more than ${LIMITS.entries} files`);
   const name = clean(path);
   if (size > LIMITS.file) {
@@ -189,7 +195,7 @@ function add(out: Unpacked, path: string, read: () => Buffer, size: number): voi
   const data = read();
   out.size += data.length;
   if (out.size > LIMITS.total) throw new Error("the archive unpacks to more than the size limit");
-  out.entries.push({ path: name, data });
+  out.entries.push(link ? { path: name, data, link } : { path: name, data });
 }
 
 function clean(path: string): string {

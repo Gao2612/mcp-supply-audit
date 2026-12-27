@@ -31,7 +31,7 @@ export interface Finding {
 
 export interface UnreadFile {
   file: string;
-  reason: "compiled" | "too-large" | "unparsable" | "timeout" | "no-python" | "native-source" | "unreadable" | "outside-link";
+  reason: "compiled" | "too-large" | "unparsable" | "timeout" | "no-python" | "native-source" | "unreadable" | "outside-link" | "repeated";
 }
 
 export interface AuditSummary {
@@ -75,8 +75,19 @@ export interface PackageTree {
   local: boolean;
   files: Map<string, PackageFile>;
   tooLarge: string[];
-  /** Files on disk that could not be opened, and links that lead out of the directory. */
+  /** Files that could not be opened, and links that lead out of the directory. */
   unread?: UnreadFile[];
+  /**
+   * What the same archive unpacks to elsewhere, when it holds different files
+   * under one name. `files` is what the usual installer ends up with.
+   */
+  others?: OtherView[];
+}
+
+export interface OtherView {
+  files: Map<string, PackageFile>;
+  /** With a tool that keeps the first of several copies, or with one that drops folders in another way. */
+  when: "first-copy" | "folders";
 }
 
 /** What a registry says about a package, reduced to what the metadata rule needs. */
