@@ -36,7 +36,7 @@ Every finding comes with the file, line and column, what was found, why it is su
 | **SA-003** Sends secrets out | the whole environment, SSH and cloud keys, npm and PyPI tokens, browser data, wallets, or a login asked from `gh`, `gcloud` or the cloud machine, that end up in a request, a socket, a DNS lookup, a chat bot or a `curl` command; code that swaps a copied wallet address | critical |
 | **SA-004** Spreads itself | code that copies itself, writes into other installed packages, or publishes packages | notice |
 | **SA-005** Suspicious network use | bare IP addresses, generated host names, data-drop services, other registries, dependencies from plain web addresses, remote shells | critical for remote shells, high for insecure dependency addresses, otherwise mostly notice |
-| **SA-006** Odd package metadata | names one typo away from a well-known package, dependency aliases that install a different package than the name suggests, a publisher who is new to the package, version jumps, and install hooks or missing provenance that earlier releases did not have | high |
+| **SA-006** Odd package metadata | names one typo away from a well-known package, dependency aliases that install a different package than the name suggests, a publisher who is new to the package, version jumps, install hooks or missing provenance that earlier releases did not have, and two different files under one name in the archive | high |
 
 The code rules follow data and not words. `process.env` handed to a child process is fine, and the same object in a request body is not. One API key sent to one service is how every client works, so it is not reported. JavaScript and TypeScript are parsed with the TypeScript compiler, Python with Python's own `ast` module.
 
@@ -45,6 +45,8 @@ The code rules follow data and not words. `process.env` handed to a child proces
 The score starts at 100. Each rule takes points once, at its worst level: 80 for critical, 45 for high, 15 for medium. **A notice never costs anything.** Self-copying and most network oddities also occur in honest deployment and backup code, so they are shown as hints and not as verdicts.
 
 A package with code that could not be read, such as a compiled binary, gets **no grade**, because a good grade would claim something nobody checked. Pass `--accept-unread` once you have dealt with those files another way.
+
+An archive is read the way npm and pip unpack it. When it holds two different files under one name, or names that are one file on macOS and Windows, every version is read. Entries that only some tools would unpack are read too, or listed as not read.
 
 A clean result means none of these signs were found. It does not prove that a package is safe.
 
@@ -91,6 +93,7 @@ There is no release yet, so the example follows `main`. Pin a commit if you use 
 - **It does not read dependencies.** The report says how many there are. Audit the ones you do not know.
 - **It follows data from file to file only a few steps.** A secret or payload that passes through a long chain of files can slip through, and so can a fixed command that one file hands to another to run.
 - **It reads very large files less strictly.** In a bundle of many libraries, two suspicious halves may have nothing to do with each other, so they count only when they stand close together.
+- **It does not open archives inside the package.** A `.zip` or `.tgz` that is shipped as a file is not read, and the report does not say so yet.
 - **It does not read compiled code**, and it says so instead of giving a grade.
 - **A careful attacker can write around any static check.** This raises the effort and catches the common shapes.
 
