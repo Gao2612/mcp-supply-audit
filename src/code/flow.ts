@@ -71,8 +71,6 @@ export interface FlowResult {
   networkCalls: number;
   /** Where the network is used. */
   networkAt: number[];
-  /** Asks for nothing but files next to the web page it runs in, by a path that is written out. */
-  staysOnPage: boolean;
   writes: number;
   /** A Python name written in letters that only look like the plain ones. */
   disguised?: { name: string; at: number };
@@ -241,8 +239,6 @@ class Flow {
   private reporting = false;
   private net = 0;
   private readonly netAt: number[] = [];
-  /** Requests that go to the page's own site, and all others. An XMLHttpRequest is one of the others until it is opened. */
-  private readonly requests = { own: 0, other: 0 };
   private writes = 0;
   /** Most files never mention a credential path, and those skip the text rebuilding it needs. */
   private readonly mentionsCredentials: boolean;
@@ -251,7 +247,7 @@ class Flow {
   constructor(
     private readonly program: FuncExpr,
     private readonly lang: Lang,
-    private readonly source: string,
+    source: string,
     private readonly links?: Links
   ) {
     this.large = source.length > BUNDLE_SIZE;
@@ -289,7 +285,6 @@ class Flow {
       loginKinds: [...this.logins],
       networkCalls: this.net,
       networkAt: this.netAt,
-      staysOnPage: this.staysOnPage(),
       writes: this.writes,
       disguised: this.program.disguised,
       opensProcess: this.opens,
@@ -1388,24 +1383,6 @@ class Flow {
     if (this.reporting && this.netAt.length < 5000) this.netAt.push(at);
   }
 
-  private staysOnPage(): boolean {
-    const given = [...Object.values(this.links?.imports ?? {}), ...Object.values(this.links?.seeds ?? {}).flat()];
-    // A `<base>` element changes what a relative path means.
-    return this.lang === "js" && this.requests.own > 0 && this.requests.other === 0 && !given.some((m) => m & L.REMOTE) && !/createElement\(\s*["'`]base\b|<base\b/i.test(this.source);
-  }
-
-  /** Only a browser takes `fetch("data/x.js")`. Elsewhere it is an error. */
-  private noteRequest(e: CallExpr, c: string, method: string, on: number): void {
-    const opens = method === "open" && (on & L.CONN) !== 0 && e.f.k === "attr" && this.canon(this.originCall(e.f.o)?.f ?? e) === "XMLHttpRequest";
-    if (opens || c === "fetch") {
-      const url = e.a[opens ? 1 : 0];
-      const texts = url ? this.texts(url) : [];
-      const own = texts.length > 0 && texts.every((t) => /^(\/(?![/\\])|\.{1,2}\/|[\w-]+\/)/.test(t));
-      this.requests[own ? "own" : "other"]++;
-      if (opens && own) this.requests.other--;
-    } else if (NET[this.lang].test(c) || SOCKET[this.lang].test(c)) this.requests.other++;
-  }
-
   private isNet(c: string, at: number): boolean {
     if (!NET[this.lang].test(c)) return false;
     this.countNet(at);
@@ -1596,7 +1573,6 @@ class Flow {
       this.trackDrops(e, c, method, on, masks);
       return;
     }
-    this.noteRequest(e, c, method, on);
     const isConstructor = this.lang === "js" && method === "constructor" && this.buildsFunction(e, c);
     if (EVAL[this.lang].test(c) || isConstructor) {
       this.evalSink(e.at, isConstructor ? "Function" : c, this.lang === "py" ? (masks[0] ?? 0) : every, this.lang === "py" || !/Function/.test(c) ? e.a[0] : e.a[e.a.length - 1]);
