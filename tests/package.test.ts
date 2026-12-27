@@ -134,17 +134,41 @@ test("lookalike names", async () => {
 });
 
 test("dependency aliases that hide the real package", async () => {
-  const deps = (dependencies: Record<string, string>) =>
-    scan({ "index.js": "module.exports = 1;\n", "package.json": JSON.stringify({ name: "x", version: "1.0.0", dependencies }) });
-  const hidden = await deps({ express: "npm:totally-unrelated-pkg@1.0.0" });
-  assert.equal(level(hidden, "SA-006"), "notice");
-  assert.deepEqual(scored(hidden), []);
-  const lookalikeAlias = await deps({ helper: "npm:lodahs@1.0.0" });
-  assert.match(lookalikeAlias.findings[0]?.title ?? "", /look-alike/);
-  // Two versions side by side, named after the real package, stay quiet.
-  for (const dependencies of [{ react17: "npm:react@17.0.2" }, { "string-width-cjs": "npm:string-width@^4.2.0" }, { react: "npm:react@18" }, { sdk: "npm:@modelcontextprotocol/sdk@1.0.0" }] as Record<string, string>[]) {
-    assert.deepEqual((await deps(dependencies)).findings, [], JSON.stringify(dependencies));
-  }
+  const alias = async (name: string, target: string) => {
+    const r = await scan({ "index.js": "module.exports = 1;\n", "package.json": JSON.stringify({ name: "x", version: "1.0.0", dependencies: { [name]: `npm:${target}` } }) });
+    assert.deepEqual(scored(r), [], name);
+    return r.findings.map((f) => f.title).join();
+  };
+  const hidden: [string, string][] = [
+    ["express", "totally-unrelated-pkg@1.0.0"],
+    // The real name ends or starts with the one that is shown.
+    ["express", "@other/express@1.0.0"],
+    ["express", "other-express@1.0.0"],
+    ["express", "express-other"],
+    ["express", "@ex/press@1"],
+    ["react", "not-react"],
+    ["express-4", "@other/express@4"],
+    ["internal-lib", "other-internal-lib@1"],
+    ["helper", "he@1"],
+    ["axios", "other~pkg@1"]
+  ];
+  for (const [name, target] of hidden) assert.equal(await alias(name, target), "Dependency name hides another package", `${name} for ${target}`);
+  assert.equal(await alias("helper", "lodahs@1.0.0"), "Dependency alias installs a look-alike package");
+  assert.equal(await alias("lodash", "lodahs@1.0.0"), "Dependency alias installs a look-alike package");
+  // Named after the real package, most often to have two versions side by side.
+  const plain: [string, string][] = [
+    ["react", "react@18"],
+    ["react17", "react@17.0.2"],
+    ["typescript-5", "typescript@5"],
+    ["string-width-cjs", "string-width@^4.2.0"],
+    ["@jest/react-is-18", "react-is@^18"],
+    ["pglite-2", "@electric-sql/pglite@0.2.17"],
+    ["sdk", "@modelcontextprotocol/sdk@1.0.0"],
+    ["babel-core", "@babel/core@7"],
+    ["types-react", "@types/react@18"],
+    ["@openai/codex-linux-x64", "@openai/codex@0.180.0-linux-x64"]
+  ];
+  for (const [name, target] of plain) assert.equal(await alias(name, target), "", `${name} for ${target}`);
 });
 
 test("archives are read in memory, with hostile paths made harmless", () => {
