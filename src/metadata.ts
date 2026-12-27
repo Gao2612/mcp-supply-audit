@@ -85,6 +85,21 @@ function releaseHits(facts: RegistryFacts, now: number, add: (level: Level, titl
   }
 }
 
+/**
+ * Whether the name of a dependency lets a reader know what its alias installs.
+ * The usual honest reason for an alias is two versions side by side, named after
+ * the real package: `react17` for `react`, `pglite-2` for `@electric-sql/pglite`.
+ */
+function tellsTarget(name: string, target: string): boolean {
+  const bare = (n: string) => n.replace(/[^a-z0-9]/gi, "").toLowerCase();
+  const [, scope, own] = /^(?:@([^/]+)\/)?(.+)$/.exec(target.toLowerCase()) as RegExpExecArray;
+  // Whoever reads `express` expects that very package, and not somebody's `@other/express`.
+  if (POPULAR_NPM.has(name)) return false;
+  if (scope !== undefined && POPULAR_NPM.has(own) && !bare(name).includes(bare(scope))) return false;
+  // `sdk` for `@modelcontextprotocol/sdk` only leaves the scope out.
+  return name === own || bare(name) === bare(target) || (bare(own).length > 2 && bare(name).includes(bare(own)));
+}
+
 /** Dependencies named in package.json that do not come from the registry, or look like something else. */
 export function dependencyHits(tree: PackageTree): Hit[] {
   const manifest = packageJson(tree);
@@ -112,12 +127,9 @@ export function dependencyHits(tree: PackageTree): Hit[] {
           mayBeFine: "Short names collide by chance."
         });
       }
-      const alias = /^npm:((?:@[\w.-]+\/)?[\w.-]+)(?:@|$)/i.exec(spec)?.[1];
+      // `npm:` installs a different package under this name.
+      const alias = /^npm:((?:@[\w.~-]+\/)?[\w.~-]+)(?:@|$)/i.exec(spec)?.[1];
       if (alias && alias !== name) {
-        // `npm:` installs a different package under this name. The usual honest
-        // reason is two versions side by side, named after the real package
-        // (`react17` for `react`), so only an unrelated name is worth a hint.
-        const bare = (n: string) => n.replace(/[^a-z0-9]/gi, "").toLowerCase();
         const likeAlias = lookalike(alias, "npm");
         if (likeAlias && !Object.hasOwn(list, alias)) {
           hits.push({
@@ -129,7 +141,7 @@ export function dependencyHits(tree: PackageTree): Hit[] {
             why: "The name a reviewer reads is not the package that gets installed, and the real one imitates a well-known name.",
             mayBeFine: "Aliases also pin a second version of a package next to the first."
           });
-        } else if (!bare(name).includes(bare(alias)) && !bare(alias).endsWith(bare(name))) {
+        } else if (!tellsTarget(name, alias)) {
           hits.push({
             rule: "SA-006",
             level: "notice",

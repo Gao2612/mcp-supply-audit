@@ -1142,6 +1142,20 @@ class Flow {
     return out;
   }
 
+  /** `code.then(eval)` calls `eval(code)`. Functions of this file get their labels where they are bound. */
+  private handedTo(e: CallExpr, callee: Extract<Expr, { k: "attr" }>, method: string): [Expr | undefined, Expr[]] {
+    const at = /^(then|map|flatMap|forEach|filter|some|every|find|findLast|reduce)$/.test(method) ? 0 : /^(on|once|addListener|addEventListener|replace|replaceAll)$/.test(method) ? 1 : -1;
+    let f: Expr | undefined = e.a[at];
+    const before: Expr[] = [];
+    // `eval.bind(null)`
+    if (f?.k === "call" && f.f.k === "attr" && f.f.p === "bind") {
+      before.push(...f.a.slice(1));
+      f = f.f.o;
+    }
+    if (f === undefined || f.k === "func" || this.localFunctions(f).length > 0) return [undefined, []];
+    return [f, [...before, callee.o]];
+  }
+
   /** The call that `Thread(target=f, args=(a,))` or `setTimeout(f, 0, a)` leads to. */
   private later(e: CallExpr, c: string, method: string): CallExpr | undefined {
     const known = this.alsoCalls.get(e);
@@ -1157,7 +1171,11 @@ class Flow {
       else if (method === "register" && c === "atexit.register") [f, a] = [e.a[0], e.a.slice(1)];
     } else if (/^(setTimeout|setInterval)$/.test(c)) [f, a] = [e.a[0], e.a.slice(2)];
     else if (/^(setImmediate|process\.nextTick)$/.test(c)) [f, a] = [e.a[0], e.a.slice(1)];
-    if (f === undefined || a.length === 0 || (this.localFunctions(f).length === 0 && !EXEC[this.lang].test(this.canon(f) ?? "") && !EVAL[this.lang].test(this.canon(f) ?? "") && !NET[this.lang].test(this.canon(f) ?? ""))) return undefined;
+    else if (e.f.k === "attr") [f, a] = this.handedTo(e, e.f, method);
+    if (f === undefined || a.length === 0) return undefined;
+    const target = this.canon(f) ?? "";
+    const matters = [EXEC, EVAL, NET].some((r) => r[this.lang].test(target)) || (this.lang === "js" && (DECODE.js.test(target) || SERIALIZES.test(target)));
+    if (!matters && this.localFunctions(f).length === 0) return undefined;
     const call: CallExpr = { k: "call", f, a, at: e.at };
     this.alsoCalls.set(e, call);
     return call;
@@ -1200,7 +1218,7 @@ class Flow {
       if (file & (L.DROPPED | L.PLANTED | L.REMOTE)) this.emit({ kind: "load", at: e.at, mask: file });
     }
     const also = this.later(e, c, method);
-    if (also) this.call(also);
+    const handedBack = also ? this.call(also) & ~HANDLES : 0;
 
     const local = this.localFunctions(e.f);
     this.sinks(e, c, method, on, masks, every);
@@ -1222,7 +1240,9 @@ class Flow {
       if (e.f.k !== "func" && e.isNew) result |= every & ~HANDLES;
     } else {
       result = this.outcome(e, c, method, on, masks, every) | this.fromElsewhere(`${c}()`) | (REQUIRES.test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
-      const forCallback = (result | on) & ~HANDLES;
+      // `.then(atob)` and `.map(JSON.stringify)` hand back what that function returns.
+      if (/^(then|map|flatMap)$/.test(method)) result |= handedBack;
+      const forCallback = ((result | on) & ~HANDLES) | (method === "then" ? on & L.ENV : 0);
       for (const a of e.a) {
         for (const cb of this.localFunctions(a)) {
           for (const p of cb.paramBindings ?? []) this.add(p, forCallback);
@@ -1280,6 +1300,7 @@ class Flow {
       else mask |= L.LOCAL_FILE;
       return mask;
     }
+    if (c === "Promise.resolve") return masks[0] ?? 0;
     if (this.isDecode(e, c)) {
       this.decodes = true;
       const data = (every | on) & ~HANDLES;
