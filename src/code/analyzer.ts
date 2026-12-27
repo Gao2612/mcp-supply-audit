@@ -1,5 +1,5 @@
 import { Worker } from "node:worker_threads";
-import type { FlowResult } from "./flow.js";
+import type { FlowResult, Links } from "./flow.js";
 
 export type CodeLanguage = "js" | "py";
 export type AnalysisFailure = "unparsable" | "timeout" | "no-python";
@@ -10,6 +10,7 @@ export interface AnalysisRequest {
   lang: CodeLanguage;
   name: string;
   source: string;
+  links?: Links;
 }
 export type AnalysisReply = { id: number } & Analysis;
 
@@ -26,7 +27,7 @@ export class Analyzer {
   constructor(private readonly timeoutMs = 90_000) {}
 
   /** One file at a time: wait for the result before asking for the next. */
-  analyze(lang: CodeLanguage, name: string, source: string): Promise<Analysis> {
+  analyze(lang: CodeLanguage, name: string, source: string, links?: Links): Promise<Analysis> {
     const worker = this.worker ?? this.start();
     const id = this.nextId++;
     return new Promise((resolve) => {
@@ -39,7 +40,7 @@ export class Analyzer {
           resolve(result);
         }
       };
-      worker.postMessage({ id, lang, name, source } satisfies AnalysisRequest);
+      worker.postMessage({ id, lang, name, source, links } satisfies AnalysisRequest);
     });
   }
 

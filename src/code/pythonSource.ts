@@ -4,11 +4,12 @@
  * The sources are only ever parsed: nothing here compiles, imports or runs them.
  */
 export const PYTHON_LOWERING = String.raw`
-import ast, json, sys, warnings
+import ast, json, re, sys, warnings
 warnings.simplefilter("ignore")
 sys.setrecursionlimit(6000)
 
 NOTHING = {"k": "drop", "p": [], "at": 0}
+ESCAPE = re.compile(rb"\\(?:x[2-7][0-9a-fA-F]|u00[2-7][0-9a-fA-F]|N\{|0?[4-7][0-7]|1[0-7][0-7])")
 
 class Lower:
     def __init__(self, src):
@@ -17,6 +18,7 @@ class Lower:
         for line in self.lines:
             self.starts.append(self.starts[-1] + len(line.encode("utf-16-le", "surrogatepass")) // 2 + 1)
         self.frames = []
+        self.disguised = None
 
     def at(self, node):
         line = getattr(node, "lineno", 1)
@@ -111,6 +113,8 @@ class Lower:
                 name = a.asname or a.name.split(".")[0]
                 self.declare(name)
                 p.append({"k": "set", "t": {"k": "name", "v": name, "at": at}, "v": {"k": "mod", "v": a.name if a.asname else name, "at": at}, "at": at})
+                if "." in a.name:
+                    p.append({"k": "mod", "v": a.name, "at": at})
             return {"k": "many", "p": p, "at": at}
         if isinstance(n, ast.ImportFrom):
             p = []
@@ -118,7 +122,7 @@ class Lower:
             for a in n.names:
                 name = a.asname or a.name
                 self.declare(name)
-                p.append({"k": "set", "t": {"k": "name", "v": name, "at": at}, "v": {"k": "mod", "v": mod + "." + a.name, "at": at}, "at": at})
+                p.append({"k": "set", "t": {"k": "name", "v": name, "at": at}, "v": {"k": "mod", "v": mod + ("." if n.module else "") + a.name, "at": at}, "at": at})
             return {"k": "many", "p": p, "at": at}
         if isinstance(n, (ast.For, ast.AsyncFor)):
             return {"k": "drop", "p": [{"k": "each", "t": self.target(n.target), "v": self.e(n.iter), "at": at}] + self.body(n.body, at) + self.body(n.orelse, at), "at": at}
@@ -150,6 +154,20 @@ class Lower:
             return {"k": "drop", "p": [self.e(n.test)], "at": at}
         return NOTHING
 
+    def letters(self, name, n, at):
+        # Python reads fullwidth and "mathematical" letters as the plain ones, so exec can be spelled without the word showing up.
+        if self.disguised is None and len(name) >= 3 and name.isascii():
+            line = self.lines[n.lineno - 1]
+            if not line.isascii() and line.encode("utf-8", "surrogatepass")[n.col_offset:n.end_col_offset].decode("utf-8", "ignore") != name:
+                self.disguised = {"name": name, "at": at}
+
+    def escaped(self, n, v):
+        # Letters that would print as they are, written as codes.
+        if len(v) < 4 or n.lineno != n.end_lineno or n.end_col_offset - n.col_offset < 2 * len(v):
+            return False
+        raw = self.lines[n.lineno - 1].encode("utf-8", "surrogatepass")[n.col_offset:n.end_col_offset]
+        return len(ESCAPE.findall(raw)) >= len(v) / 2
+
     def comp(self, n, values):
         # Comprehension names leak into the enclosing frame; harmless for this analysis.
         at = self.at(n)
@@ -164,12 +182,15 @@ class Lower:
             return NOTHING
         at = self.at(n)
         if isinstance(n, ast.Name):
+            self.letters(n.id, n, at)
             return {"k": "name", "v": n.id, "at": at}
         if isinstance(n, ast.Constant):
-            if isinstance(n.value, str):
-                return {"k": "str", "v": n.value.encode("utf-8", "replace").decode("utf-8"), "at": at}
-            if isinstance(n.value, bytes):
-                return {"k": "str", "v": n.value.decode("latin-1"), "at": at}
+            if isinstance(n.value, (str, bytes)):
+                v = n.value.encode("utf-8", "replace").decode("utf-8") if isinstance(n.value, str) else n.value.decode("latin-1")
+                out = {"k": "str", "v": v, "at": at}
+                if self.escaped(n, v):
+                    out["esc"] = True
+                return out
             if isinstance(n.value, int) and not isinstance(n.value, bool) and abs(n.value) < 2 ** 53:
                 return {"k": "num", "v": n.value, "at": at}
             return NOTHING
@@ -212,7 +233,9 @@ class Lower:
         if isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
             return self.comp(n, [n.elt])
         if isinstance(n, ast.DictComp):
-            return self.comp(n, [n.key, n.value])
+            out = self.comp(n, [n.key])
+            out["p"][1] = {"k": "obj", "p": [[None, self.e(n.value)]], "at": at}
+            return out
         if isinstance(n, ast.Lambda):
             return self.func(None, n.args, [ast.copy_location(ast.Return(n.body), n.body)], at)
         if isinstance(n, (ast.Await, ast.Starred)):
@@ -223,6 +246,10 @@ class Lower:
             return {"k": "set", "t": self.target(n.target), "v": self.e(n.value), "at": at}
         if isinstance(n, ast.UnaryOp):
             return {"k": "drop", "p": [self.e(n.operand)], "at": at}
+        if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], (ast.In, ast.NotIn)):
+            return {"k": "call", "f": {"k": "attr", "o": self.e(n.comparators[0]), "p": "includes", "at": at}, "a": [self.e(n.left)], "at": at}
+        if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], ast.Eq) and isinstance(n.comparators[0], ast.Constant) and isinstance(n.comparators[0].value, str):
+            return {"k": "call", "f": {"k": "attr", "o": self.e(n.comparators[0]), "p": "includes", "at": at}, "a": [self.e(n.left)], "at": at}
         if isinstance(n, ast.Compare):
             return {"k": "drop", "p": [self.e(n.left)] + [self.e(c) for c in n.comparators], "at": at}
         return NOTHING
@@ -231,10 +258,16 @@ for line in sys.stdin:
     job = json.loads(line)
     try:
         src = job["src"].replace("\r\n", "\n").replace("\r", "\n")
+        if job.get("codec"):
+            src = src.encode("latin-1", "replace").decode(job["codec"], "replace").replace("\r", "\n")
         tree = ast.parse(src)
-        out = {"id": job["id"], "ir": Lower(src).func(None, None, tree.body, 0)}
+        lower = Lower(src)
+        ir = lower.func(None, None, tree.body, 0)
+        if lower.disguised:
+            ir["disguised"] = lower.disguised
+        out = {"id": job["id"], "ir": ir}
         text = json.dumps(out)
-    except (SyntaxError, ValueError, RecursionError, MemoryError) as err:
+    except (SyntaxError, ValueError, LookupError, RecursionError, MemoryError) as err:
         text = json.dumps({"id": job["id"], "error": type(err).__name__})
     sys.stdout.write(text + "\n")
     sys.stdout.flush()

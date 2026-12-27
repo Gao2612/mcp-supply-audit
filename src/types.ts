@@ -31,7 +31,7 @@ export interface Finding {
 
 export interface UnreadFile {
   file: string;
-  reason: "compiled" | "too-large" | "unparsable" | "timeout" | "no-python" | "native-source";
+  reason: "compiled" | "too-large" | "unparsable" | "timeout" | "no-python" | "native-source" | "unreadable" | "outside-link";
 }
 
 export interface AuditSummary {
@@ -75,6 +75,8 @@ export interface PackageTree {
   local: boolean;
   files: Map<string, PackageFile>;
   tooLarge: string[];
+  /** Files on disk that could not be opened, and links that lead out of the directory. */
+  unread?: UnreadFile[];
 }
 
 /** What a registry says about a package, reduced to what the metadata rule needs. */

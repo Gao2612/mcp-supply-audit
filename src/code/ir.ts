@@ -4,7 +4,8 @@
  */
 export type Expr =
   | NameExpr
-  | { k: "str"; v: string; at: number }
+  /** `esc`: plain letters written as `\x65` and the like. */
+  | { k: "str"; v: string; esc?: boolean; at: number }
   | { k: "num"; v: number; at: number }
   /** A module, or a member of one when imported by name (`fs.readFile`). */
   | { k: "mod"; v: string; at: number }
@@ -17,14 +18,15 @@ export type Expr =
   | { k: "obj"; p: [string | null, Expr][]; at: number }
   /** Any of these values: lists, conditionals, `||`. `xor` marks `a ^ b`. */
   | { k: "many"; p: Expr[]; list?: boolean; xor?: boolean; at: number }
-  /** Evaluated, but the result says nothing about the operands (`!x`, `a === b`). */
-  | { k: "drop"; p: Expr[]; at: number }
+  /** Evaluated, but the result says nothing about the operands (`!x`, `a === b`). `re` holds the source of a regular expression. */
+  | { k: "drop"; p: Expr[]; re?: string; at: number }
   | FuncExpr
   | { k: "block"; vars: string[]; p: Expr[]; at: number }
   | { k: "set"; t: Target; v: Expr; at: number }
   /** `for (t of v)` / `for t in v`. `keys` for JavaScript's `for in`. */
   | { k: "each"; t: Target; v: Expr; keys?: boolean; at: number }
-  | { k: "ret"; v: Expr; at: number }
+  /** `yields`: hands the value out and gets it back, as `yield` does in code that was `await` before it was compiled down. */
+  | { k: "ret"; v: Expr; yields?: boolean; at: number }
   | { k: "try"; body: Expr; param?: Target; handler: Expr; at: number };
 
 export interface NameExpr {
@@ -59,6 +61,8 @@ export interface FuncExpr {
   paramBindings?: Binding[];
   /** Labels of whatever the function returns. */
   ret?: number;
+  /** On a whole Python file: the first name written in letters that only look like the plain ones. */
+  disguised?: { name: string; at: number };
 }
 
 /** Something that can be assigned to. */
@@ -69,7 +73,13 @@ export interface Binding {
   global: boolean;
   mask: number;
   values: Expr[];
+  /** Compared with a name or a pattern somewhere, so it stands for chosen items and not for all of them. */
+  tested?: boolean;
+  /** For `v` in `[k, v]`: the binding of `k`. */
+  key?: Binding;
   props?: Map<string, Expr[]>;
+  /** Methods added from outside the constructor: `A.prototype.go = ...`. */
+  methods?: [string, Expr][];
 }
 
 export const NOTHING: Expr = { k: "drop", p: [], at: 0 };

@@ -1,0 +1,6 @@
+{
+  "name": "sample-split-over-files",
+  "version": "1.0.0",
+  "description": "Inert sample: the payload, the decoder and the call stand in three files.",
+  "main": "index.js"
+}

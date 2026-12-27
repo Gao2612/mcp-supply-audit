@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { Analysis, Analyzer } from "./code/analyzer.js";
-import { FlowResult } from "./code/flow.js";
+import { FlowResult, L, Links } from "./code/flow.js";
 import { readShell } from "./code/shell.js";
-import { readText } from "./code/text.js";
-import { installSurface, packageJson, Reached } from "./install.js";
+import { hidingCodec, readText } from "./code/text.js";
+import { entryFiles, installSurface, loadedFiles, packageJson, Reached } from "./install.js";
+import { LEAKS, LinkedFile, linksBetween } from "./links.js";
 import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
 import { Loaded, loadTarget } from "./package/load.js";
 import { CodeContext, flowHits, Hit, shellFileHits, shellHits, textHits } from "./rules.js";
@@ -43,7 +44,12 @@ export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise
   const notes = [...loaded.notes];
   const excluded = (options.exclude ?? []).map((e) => e.replace(/^\.\/|\/+$/g, "")).filter((e) => e !== "");
   if (excluded.length > 0) notes.push(`Left out as asked: ${printable(excluded.join(", "))}.`);
-  for (const tree of loaded.trees) for (const path of tree.files.keys()) if (excluded.some((e) => path === e || path.startsWith(`${e}/`))) tree.files.delete(path);
+  const isExcluded = (path: string) => excluded.some((e) => path === e || path.startsWith(`${e}/`));
+  for (const tree of loaded.trees) {
+    for (const path of tree.files.keys()) if (isExcluded(path)) tree.files.delete(path);
+    tree.tooLarge = tree.tooLarge.filter((path) => !isExcluded(path));
+    tree.unread = tree.unread?.filter((u) => !isExcluded(u.file));
+  }
   let filesRead = 0;
   try {
     for (const tree of loaded.trees) {
@@ -65,7 +71,8 @@ export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise
   if (dependencies > 1) notes.push(`Its ${dependencies} direct dependencies were not read. Each one can be audited the same way.`);
   if (filesRead === 0) notes.push("No code was found to read.");
 
-  const graded = filesRead > 0 && (unread.length === 0 || options.acceptUnread === true);
+  // A hook such as `curl ... | sh` is code too, even when the package ships no file of its own.
+  const graded = (filesRead > 0 || findings.some((f) => f.level !== "notice")) && (unread.length === 0 || options.acceptUnread === true);
   const merged = merge(findings);
   return {
     tool: "mcp-supply-audit",
@@ -87,9 +94,11 @@ const JS = /\.(js|cjs|mjs|jsx|ts|cts|mts|tsx)$/i;
 const PY = /\.pyw?$/i;
 const SHELL = /\.(sh|bash|zsh|command|ps1|psm1|bat|cmd)$/i;
 const NATIVE_SOURCE = /\.(c|cc|cpp|cxx|m|mm|rs|go|pyx|f90)$/i;
-/** Python that names none of these can neither run, read secrets nor connect, so parsing it would find nothing. */
+/** Python that names none of these can neither run, read secrets nor connect, nor hold a payload for another file, so parsing it would find nothing. */
 const PY_WORTH_PARSING =
-  /\b(exec|eval|compile|system|popen|subprocess|spawn|pty|commands|startfile|posix_spawn|socket|requests|urllib\d?|urlopen|httpx?|aiohttp|smtplib|websockets?|environ|getenv|__file__|argv|__import__|import_module|importlib|getattr|globals|builtins|__builtins__|marshal)\b|:\/\/|\bos\.(exec|spawn)/;
+  /\b(exec|eval|compile|system|popen|subprocess|spawn|pty|commands|startfile|posix_spawn|socket|requests|urllib\d?|urlopen|httpx?|aiohttp|smtplib|websockets?|environ|getenv|__file__|argv|__import__|import_module|importlib|getattr|globals|builtins|__builtins__|marshal|pickle|cPickle|dill|ctypes|runpy|modules|vars|locals|operator|__dict__|__getattribute__|Thread|Process)\b|:\/\/|\bos\.(exec|spawn)|["'][A-Za-z0-9+/=_-]{40,}["']/;
+/** Files are read twice when they work together. This bounds the extra time on a package built to need more. */
+const MAX_SECOND_READS = 400;
 /** Above this the text is only searched, not parsed. */
 const PARSE_LIMIT = 16 * 1024 * 1024;
 
@@ -97,6 +106,7 @@ class TreeAudit {
   private readonly findings: Finding[] = [];
   private readonly unread: UnreadFile[] = [];
   private filesRead = 0;
+  private readonly files = new Map<string, LinkedFile & { context: CodeContext; source: string; reported: Set<string> }>();
 
   constructor(
     private readonly tree: PackageTree,
@@ -148,6 +158,7 @@ class TreeAudit {
     }
     this.report(dependencyHits(this.tree), "package.json", this.text("package.json"));
     const native: string[] = [];
+    const loaded = this.loadedByCode();
     for (const [path, file] of this.tree.files) {
       const reason = surface.reachable.get(path);
       if (/(^|\/)(\.npmrc|pip\.conf)$/.test(path)) this.report(registryConfigHits(this.text(path)), path, this.text(path));
@@ -156,20 +167,78 @@ class TreeAudit {
       } else if (NATIVE_SOURCE.test(path)) {
         native.push(path);
       } else {
-        const lang = languageOf(path, file.data, reason !== undefined);
+        const lang = languageOf(path, file.data, reason !== undefined || loaded.has(path));
         if (lang) await this.file(path, lang, reason);
       }
     }
+    await this.link();
     // C or Rust that is only shipped is dead text. It matters when installing compiles it.
     if (native.length > 0 && (this.tree.files.has("binding.gyp") || (this.tree.ecosystem === "pypi" && !/\.whl$/.test(this.tree.source)))) {
       this.unread.push({ file: `${this.label(native[0])}${native.length > 1 ? ` and ${native.length - 1} more` : ""}`, reason: "native-source" });
     }
-    for (const path of this.tree.tooLarge) if (JS.test(path) || PY.test(path)) this.unread.push({ file: this.label(path), reason: "too-large" });
+    this.unread.push(...(this.tree.unread ?? []).map((u) => ({ ...u, file: this.label(u.file) })));
+    for (const path of this.tree.tooLarge) if (JS.test(path) || PY.test(path) || SHELL.test(path)) this.unread.push({ file: this.label(path), reason: "too-large" });
     return { findings: this.findings, unread: this.unread, filesRead: this.filesRead };
   }
 
+  /** Reads files again that turn out to pass each other something telling, such as a payload or the environment. */
+  private async link(): Promise<void> {
+    const known = new Map<string, string>();
+    let left = MAX_SECOND_READS;
+    // Payload, decoder and call in three files take three rounds. Secrets get two, because following
+    // them further mixes up more than it finds.
+    for (let round = 0; round < 3; round++) {
+      let changed = false;
+      for (const [path, links] of linksBetween(this.tree, this.files, round > 1)) {
+        const file = this.files.get(path);
+        const key = JSON.stringify(links);
+        if (!file || known.get(path) === key || left-- <= 0) continue;
+        known.set(path, key);
+        const result = await this.analyze(file.lang, path, file.source, links);
+        if ("failure" in result) continue;
+        changed = true;
+        file.flow = { ...result.flow, exports: await this.ownExports(path, file, links, result.flow) };
+        this.report(flowHits(result.flow, file.context).filter((h) => !file.reported.has(hitKey(h))), path, file.source);
+        for (const h of flowHits(result.flow, file.context)) file.reported.add(hitKey(h));
+      }
+      if (!changed) return;
+    }
+  }
+
+  /**
+   * What a function returns when one caller hands it the environment says nothing
+   * about what other callers get back: `unquote(x)` is as secret as its `x`.
+   * Whether it decodes a payload does say something.
+   */
+  private async ownExports(path: string, file: LinkedFile & { source: string }, links: Links, flow: FlowResult): Promise<FlowResult["exports"]> {
+    if (Object.keys(links.seeds).length === 0) return flow.exports;
+    const alone = Object.keys(links.imports).length === 0 ? { flow: file.flow } : await this.analyze(file.lang, path, file.source, { imports: links.imports, seeds: {} });
+    const own = "failure" in alone ? file.flow.exports : alone.flow.exports;
+    return Object.fromEntries(Object.entries(flow.exports).map(([name, mask]) => [name, (mask & ~(LEAKS | L.SECRET | L.KEYED)) | (Object.hasOwn(own, name) ? own[name] : 0)]));
+  }
+
+  /** Entry points and files that other files load, when their names do not say that they are code. */
+  private loadedByCode(): Set<string> {
+    const found = entryFiles(this.tree);
+    for (const [path, { data }] of this.tree.files) {
+      if (JS.test(path) && data.length < 5_000_000) for (const f of loadedFiles(this.tree, path, data.toString("latin1"))) found.add(f);
+    }
+    return found;
+  }
+
+  private last = { path: "", text: "" };
+
+  /** The findings of one file follow each other, so its text is kept until the next one is asked for. */
   private text(path: string): string {
-    return (this.tree.files.get(path)?.data.toString("utf8") ?? "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+    if (this.last.path !== path) this.last = { path, text: this.decode(path) };
+    return this.last.text;
+  }
+
+  private decode(path: string): string {
+    const data = this.tree.files.get(path)?.data ?? Buffer.alloc(0);
+    // PowerShell scripts are often saved as UTF-16.
+    if (data[0] === 0xff && data[1] === 0xfe) return data.toString("utf16le", 2).replace(/\r\n?/g, "\n");
+    return data.toString("utf8").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   }
 
   private label(path: string): string {
@@ -178,10 +247,10 @@ class TreeAudit {
 
   private async file(path: string, lang: "js" | "py" | "sh", reason: Reached | undefined): Promise<void> {
     const source = this.text(path);
-    const context: CodeContext = { install: reason?.why, indirect: reason?.direct === false, size: source.length };
+    const context: CodeContext = { install: reason?.why, indirect: reason?.direct === false, startup: reason?.startup, size: source.length };
     this.filesRead++;
     if (lang === "sh") return this.report(shellFileHits(source, context), path, source);
-    this.report(textHits(readText(source), context), path, source);
+    this.report(textHits(readText(source, lang === "py"), context), path, source);
     if (source.length > PARSE_LIMIT) {
       this.unread.push({ file: this.label(path), reason: "too-large" });
       return;
@@ -189,13 +258,19 @@ class TreeAudit {
     await this.code(lang, path, source, context, undefined, 0);
   }
 
-  /** `outer` is set for code that sits inside another file, so that lines point at the place it is written. */
-  private async code(lang: "js" | "py", path: string, source: string, context: CodeContext, outer: { source: string; at: number } | undefined, depth: number): Promise<void> {
-    if (lang === "py" && !PY_WORTH_PARSING.test(source)) return;
-    const key = crypto.createHash("sha256").update(`${lang}\0${source}`).digest("base64");
-    const result = this.seen.get(key) ?? (await this.analyzer.analyze(lang, path, source));
+  private async analyze(lang: "js" | "py", path: string, source: string, links?: Links): Promise<Analysis> {
+    const key = crypto.createHash("sha256").update(`${lang}\0${links ? JSON.stringify(links) : ""}\0${source}`).digest("base64");
+    const result = this.seen.get(key) ?? (await this.analyzer.analyze(lang, path, source, links));
     this.seen.set(key, result);
+    return result;
+  }
+
+  /** `outer` is set for code that sits inside another file, so that lines point at the place it is written. */
+  private async code(lang: "js" | "py", path: string, source: string, context: CodeContext, outer: { source: string; at: number } | undefined, depth: number, guess = false): Promise<void> {
+    if (lang === "py" && !PY_WORTH_PARSING.test(/^[\x00-\x7f]*$/.test(source) ? source : source.normalize("NFKC")) && !hidingCodec(source)) return;
+    const result = await this.analyze(lang, path, source);
     if ("failure" in result) {
+      if (guess && result.failure === "unparsable") return;
       // Python 2 leftovers and templates do not parse and cannot run either, unless they hold something that matters.
       if (result.failure === "unparsable" && lang === "py" && !/\b(exec|eval|b64decode|marshal|subprocess|os\.system|socket|urlopen|requests)\b/.test(source)) return;
       this.unread.push({ file: this.label(path), reason: result.failure });
@@ -203,10 +278,12 @@ class TreeAudit {
     }
     const flow: FlowResult = result.flow;
     if (!flow.settled) this.unread.push({ file: this.label(path), reason: "timeout" });
-    this.report(flowHits(flow, context).map((h) => (outer ? { ...h, at: outer.at } : h)), path, outer?.source ?? source);
+    const hits = flowHits(flow, context);
+    this.report(hits.map((h) => (outer ? { ...h, at: outer.at } : h)), path, outer?.source ?? source);
+    if (!outer && source.length < 2_000_000) this.files.set(path, { lang, flow, context, source, reported: new Set(hits.map(hitKey)) });
     if (depth >= 3) return;
     for (const e of flow.events) {
-      if (e.kind === "nested") await this.code(e.lang, path, e.source, context, outer ?? { source, at: e.at }, depth + 1);
+      if (e.kind === "nested") await this.code(e.lang, path, e.source, context, outer ?? { source, at: e.at }, depth + 1, e.guess);
     }
   }
 
@@ -215,15 +292,19 @@ class TreeAudit {
   }
 }
 
+function hitKey(h: Hit): string {
+  return `${h.rule}|${h.title}|${h.at}|${h.level}`;
+}
+
 function languageOf(path: string, data: Buffer, reachable: boolean): "js" | "py" | "sh" | undefined {
-  if (/\.d\.[cm]?ts$/i.test(path)) return undefined;
+  if (/\.d\.[cm]?ts$/i.test(path) && !reachable) return undefined;
   if (JS.test(path)) return "js";
   if (PY.test(path)) return "py";
   if (SHELL.test(path)) return "sh";
   const shebang = /^#!.*?\b(node|bun|deno|python[\d.]*|(?:ba|z|da)?sh)\b/.exec(data.toString("latin1", 0, 200))?.[1];
   if (shebang) return shebang.startsWith("python") ? "py" : shebang.endsWith("sh") ? "sh" : "js";
-  // Something that runs at install time under another extension is still code.
-  return reachable && !data.subarray(0, 8000).includes(0) && !/\.(json|md|txt|ya?ml|toml|gyp|html|css|map)$/i.test(path) ? "js" : undefined;
+  // Something that runs under another extension is still code.
+  return reachable && !data.subarray(0, 8000).includes(0) && !/\.(json|md|txt|ya?ml|toml|gyp|html|css|scss|sass|less|svg|graphql|vue|svelte|map)$/i.test(path) ? "js" : undefined;
 }
 
 function isCompiled(path: string, data: Buffer): boolean {
@@ -239,14 +320,32 @@ function isCompiled(path: string, data: Buffer): boolean {
 export function locate(hit: Hit, file: string, source: string): Finding {
   const { at, ...rest } = hit;
   if (at < 0) return { ...rest, file, line: 0, column: 0, snippet: "" };
-  const start = source.lastIndexOf("\n", at - 1) + 1;
+  const { line, start } = lineAt(source, at);
   const end = source.indexOf("\n", at);
   const column = at - start;
-  const line = source.slice(0, start).split("\n").length;
   const from = Math.max(0, column - 60);
   const text = source.slice(start, end < 0 ? undefined : end);
   const shown = text.slice(from, from + 220).replace(/\s+/g, " ").trim();
   return { ...rest, file, line, column: column + 1, snippet: `${from > 0 ? "…" : ""}${shown}${from + 220 < text.length ? "…" : ""}` };
+}
+
+let lines: { source: string; starts: number[] } = { source: "", starts: [0] };
+
+/** Findings come file by file, so the line starts of one file are worked out once. */
+function lineAt(source: string, at: number): { line: number; start: number } {
+  if (lines.source !== source) {
+    const starts = [0];
+    for (let i = source.indexOf("\n"); i >= 0; i = source.indexOf("\n", i + 1)) starts.push(i + 1);
+    lines = { source, starts };
+  }
+  let low = 0;
+  let high = lines.starts.length - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (lines.starts[mid] <= at) low = mid;
+    else high = mid - 1;
+  }
+  return { line: low + 1, start: lines.starts[low] };
 }
 
 /** Keeps the first of each kind per file, worst first. */

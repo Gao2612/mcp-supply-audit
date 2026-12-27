@@ -4,6 +4,8 @@ const UNREAD_REASON: Record<UnreadFile["reason"], string> = {
   compiled: "compiled, cannot be read as source",
   "native-source": "C, C++, Rust or Go source, compiled while installing",
   "too-large": "too large",
+  unreadable: "could not be opened",
+  "outside-link": "a link that leads out of the package",
   unparsable: "could not be parsed",
   timeout: "took too long",
   "no-python": "needs Python 3.8 or newer on this machine"
