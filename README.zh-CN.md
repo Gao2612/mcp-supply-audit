@@ -49,6 +49,8 @@ mcp-supply-audit . --exclude test/fixtures       # 跳过某个路径，报告�
 
 不写前缀时按 npm 查，可以用 `--ecosystem pypi` 改。需要 Node.js 20 或更新版本；读 Python 代码还需要 Python 3.8 或更新版本。在代理后面使用时，Node.js 22.21 或更新版本设置 `NODE_USE_ENV_PROXY=1` 后会走代理。
 
+多数包几秒就能扫完。只要机器的核心和内存够用，会同时分析最多四个文件。如果包里有好几个几 MB 大的打包文件，仍可能要一分钟左右。
+
 ### GitHub Action
 
 ```yaml
