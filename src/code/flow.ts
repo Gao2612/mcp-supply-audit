@@ -1085,7 +1085,7 @@ class Flow {
         return 0;
       }
       case "ret": {
-        const mask = this.visit(e.v) | (this.stored.size > 0 && (e.v.k === "call" || e.v.k === "cat" || e.v.k === "name") ? this.fileLabels(e.v, 0) & (L.DROPPED | L.PLANTED) : 0);
+        const mask = this.visit(e.v) | (this.stored.size > 0 && this.buildsPath(e.v) ? this.fileLabels(e.v, 0) & (L.DROPPED | L.PLANTED) : 0);
         const fn = this.returns[this.returns.length - 1];
         if (((fn.ret as number) | mask) !== fn.ret) {
           fn.ret = (fn.ret as number) | mask;
@@ -2031,6 +2031,10 @@ class Flow {
       this.stored.set(key, before | mask);
       this.changed = true;
     }
+  }
+
+  private buildsPath(e: Expr): boolean {
+    return e.k === "cat" || (e.k === "call" && /(^|\.)path\.(join|resolve|abspath|normalize)$|^pathlib\.Path$|^str$/.test(this.canon(e.f) ?? ""));
   }
 
   private fileLabels(path: Expr, mask: number): number {
