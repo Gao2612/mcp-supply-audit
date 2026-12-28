@@ -102,7 +102,7 @@ There is no release yet, so the example follows `main`. Pin a commit if you use 
 
 ## Tried on real packages
 
-On 28 December 2026 the rules were run over 636 popular packages (404 from npm, 232 from PyPI), some 240,000 code files. 618 lost no points. The other 18:
+On 29 December 2026 the rules were run over 635 popular packages (403 from npm, 232 from PyPI), some 240,000 code files. 614 lost no points. The other 21:
 
 | Package | Score | Why |
 | --- | --- | --- |
@@ -111,7 +111,11 @@ On 28 December 2026 the rules were run over 636 popular packages (404 from npm, 
 | `gradio` | 85 | downloads a tunnel program and runs it when you share an app |
 | `locust` | 85 | loads a test script from a web address, if you give it one |
 | `serena-agent` | 85 | downloads language servers and starts them |
-| `browser-use`, `open-interpreter` | 55 | run code they receive: a local REPL worker, and profiles loaded from a web address |
+| `pm2` | 85 | can install a module from a web address, and starts it |
+| `psutil` | 85 | a developer script in the source archive downloads `get-pip.py` and runs it |
+| `nuitka` | 55 | downloads a toolchain and runs it; `setup.py` imports that code, so it counts as install time |
+| `browser-use` | 55 | runs code it receives from a local REPL worker |
+| `open-interpreter` | 40 | runs profiles loaded from a web address; it also opens an answer in your editor, which **wrongly** counts as running it |
 | `babylonjs`, `maplibre-gl`, `monaco-editor`, `p5`, `streamlit` | 55 | their code for the browser can fetch a script and evaluate it |
 | `pkg` | 55 | unpacks and runs the program it was built to bundle |
 | `kivy` | 20 | a bug-report tool posts your environment variables to a public GitHub gist, after asking |
@@ -119,9 +123,9 @@ On 28 December 2026 the rules were run over 636 popular packages (404 from npm, 
 | `sphinx` | 55 | **a false alarm**: a test in the source archive loads its own fixtures over HTTP and evaluates them |
 | `pdm`, `poetry` | 55 | an old setuptools wheel among their test files, whose `easy_install` downloads packages and runs their `setup.py` |
 
-The others do what the report says, and mean no harm by it. `sphinx` stays on the list on purpose: a relative address looks harmless, but a `<base>` element or another file of the package can point it anywhere. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 225 packages that had not been used before, the first run gave six false alarms, three of them critical. Five are fixed. 92 of the 636 hold compiled or otherwise unreadable files, some of them in test archives, so without `--accept-unread` they get no grade.
+The others do what the report says, and mean no harm by it. `sphinx` stays on the list on purpose: a relative address looks harmless, but a `<base>` element or another file of the package can point it anywhere. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 225 packages that had not been used before, the first run gave six false alarms, three of them critical. Five are fixed. 92 of the 635 hold compiled or otherwise unreadable files, some of them in test archives, so without `--accept-unread` they get no grade.
 
-The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 331 ways, with 93 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
+The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 358 ways, with 102 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
 
 ## Development
 

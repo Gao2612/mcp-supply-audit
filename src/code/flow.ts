@@ -97,6 +97,12 @@ export interface FlowResult {
   loadsByName: boolean;
   /** Files that this one fills with code from elsewhere, and what they hold. */
   drops: Record<string, number>;
+  /** What exported functions put into the files whose paths they are given, by the place and the name of the parameter. */
+  fills: Record<string, Record<string, number>>;
+  /** What exported functions call the callbacks with that they are given. */
+  gives: Record<string, Record<string, number>>;
+  /** Functions of other modules that are called with an argument. */
+  callsOut: string[];
   /** Exported functions that are constructors. */
   constructors: string[];
 }
@@ -111,6 +117,9 @@ export interface Links {
   seeds: Record<string, number[]>;
   /** Files that other files of the package fill with code from elsewhere, by path. */
   drops?: Record<string, number>;
+  /** `fills` and `gives` of functions from other files, by the name used here. */
+  fills?: Record<string, Record<string, number>>;
+  gives?: Record<string, Record<string, number>>;
 }
 
 const EVAL: Record<Lang, RegExp> = {
@@ -141,6 +150,8 @@ const LOOKS_UP = /^(socket\.get(hostbyname|addrinfo)|dns\.(promises\.)?lookup)$/
 const COPY = /^(fs\.(copyFile|copyFileSync|cp|cpSync)|shutil\.(copy|copy2|copyfile))$/;
 /** Programs that look at a file, or sign it, and do not run it. */
 const INSPECTS = /^(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum)\s[^;&|<>`$\n]*$/;
+/** The command that saves a file does not run it. */
+const FETCHES = /^(\S*\/)?(curl|wget)\s[^;&|<>`$\n]*$/;
 /** The same file under another name afterwards. */
 const MOVES = /^(fs\.(copyFile|cp|rename)(Sync)?|shutil\.(copy|copy2|copyfile|copytree|move)|os\.(rename|replace))$/;
 const REQUIRES = /(^|\.)(require|_load)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/;
@@ -239,6 +250,9 @@ class Flow {
   private runsText = false;
   private takesCommands = false;
   private loadsByName = false;
+  private readonly callsOut = new Set<string>();
+  /** Variables that name a file this code writes, and what goes into it. */
+  private readonly written = new Map<Binding, number>();
   /** Has a packed text long enough for a program. A few bytes that ask the processor what it can do are not one. */
   private holdsProgram = false;
   private top?: Scope;
@@ -309,6 +323,9 @@ class Flow {
       takesCommands: this.takesCommands,
       loadsByName: this.loadsByName,
       drops: this.dropped(),
+      fills: this.byParameter(exported.functions, this.written, L.DROPPED | L.PLANTED),
+      gives: this.byParameter(exported.functions, this.passed, TRAVELS),
+      callsOut: [...this.callsOut],
       constructors: [...this.constructors]
     };
   }
@@ -364,6 +381,18 @@ class Flow {
     }
     for (const [name, list] of functions) for (const fn of list) note(`${name}()`, fn.ret ?? 0);
     return { exports, aliases };
+  }
+
+  private byParameter(functions: Map<string, FuncExpr[]>, labels: Map<Binding, number>, wanted: number): Record<string, Record<string, number>> {
+    const out = byName<Record<string, number>>();
+    if (labels.size === 0) return out;
+    for (const [name, list] of functions) for (const fn of list) fn.paramBindings?.forEach((b, i) => {
+      const mask = (labels.get(b) ?? 0) & wanted;
+      if (mask === 0) return;
+      const at = (out[name] ??= byName());
+      for (const key of [String(i), b.id]) at[key] = (at[key] ?? 0) | mask;
+    });
+    return out;
   }
 
   private dropped(): Record<string, number> {
@@ -974,7 +1003,7 @@ class Flow {
   private visitNode(e: Expr): number {
     switch (e.k) {
       case "str":
-        return this.literal(e.v, e.at) | (e.esc ? L.DECODED | L.PAYLOAD : 0);
+        return this.literal(e.v, e.at) | (e.esc ? L.DECODED | L.PAYLOAD : 0) | (this.stored.size > 0 && /[/.]/.test(e.v) ? this.fileLabels(e, 0) & (L.DROPPED | L.PLANTED) : 0);
       case "mod":
         if (this.lang === "py") this.importsDropped(e.v, e.at);
         return this.fromElsewhere(e.v);
@@ -1056,7 +1085,7 @@ class Flow {
         return 0;
       }
       case "ret": {
-        const mask = this.visit(e.v);
+        const mask = this.visit(e.v) | (this.stored.size > 0 && this.buildsPath(e.v) ? this.fileLabels(e.v, 0) & (L.DROPPED | L.PLANTED) : 0);
         const fn = this.returns[this.returns.length - 1];
         if (((fn.ret as number) | mask) !== fn.ret) {
           fn.ret = (fn.ret as number) | mask;
@@ -1244,6 +1273,7 @@ class Flow {
       if (this.constant(e.a[i]) === undefined) this.loadsByName = true;
       if (file & (L.DROPPED | L.PLANTED | L.REMOTE)) this.emit({ kind: "load", at: e.at, mask: file });
     }
+    if (e.a.length + named.length > 0 && c !== "" && this.isElsewhere(e.f)) this.toOthers(e, c);
     const also = this.later(e, c, method);
     const handedBack = also ? this.call(also) & ~HANDLES : 0;
 
@@ -1261,6 +1291,9 @@ class Flow {
           this.add(b, mask);
           // A callback handed to a local function receives whatever that function calls it with.
           if (e.a[i]) for (const cb of this.localFunctions(e.a[i])) for (const p of cb.paramBindings ?? []) this.add(p, this.passed.get(b) ?? 0);
+          const saved = this.written.get(b);
+          const path = e.a[i] ?? e.kw?.find(([key]) => key === b.id)?.[1];
+          if (saved && path) this.label(path, saved);
         });
         result |= fn.ret ?? 0;
       }
@@ -1292,6 +1325,16 @@ class Flow {
   }
   private readonly passed = new Map<Binding, number>();
 
+  /** A function of another file may save to the path it gets here, or call back with what it fetched. */
+  private toOthers(e: CallExpr, c: string): void {
+    if (this.reporting && this.callsOut.size < 3000) this.callsOut.add(c);
+    const fills = this.links?.fills;
+    const gives = this.links?.gives;
+    const here = [...e.a.map((x, i): [string, Expr] => [String(i), x]), ...(e.kw ?? []).flatMap(([key, x]): [string, Expr][] => (key === null ? [] : [[key, x]]))];
+    if (fills && Object.hasOwn(fills, c)) for (const [key, x] of here) if (Object.hasOwn(fills[c], key)) this.label(x, fills[c][key]);
+    if (gives && Object.hasOwn(gives, c)) for (const [key, x] of here) if (Object.hasOwn(gives[c], key)) for (const cb of this.localFunctions(x)) for (const p of cb.paramBindings ?? []) this.add(p, gives[c][key]);
+  }
+
   /** Labels of the value that a call to something outside this file returns. */
   private outcome(e: CallExpr, c: string, method: string, on: number, masks: number[], every: number): number {
     if (KEEPS_OBJECT.test(c)) return every;
@@ -1309,7 +1352,7 @@ class Flow {
       this.countNet(e.at);
       return L.CONN | L.SOCKET | L.REMOTE;
     }
-    if (this.isNet(c, e.at)) return L.CONN | L.REMOTE | (LOOKS_UP.test(c) ? 0 : L.BODY) | (this.large ? 0 : this.asksForLogin(this.destinations(e)));
+    if (this.isNet(c, e.at)) return L.CONN | L.REMOTE | (LOOKS_UP.test(c) ? 0 : L.BODY) | (/urlretrieve$/.test(c) ? L.DROPPED : 0) | (this.large ? 0 : this.asksForLogin(this.destinations(e)));
     // A connection pool holds certificates to connect with. It does not send them.
     if (/(^|\.)[\w-]*Agent$/.test(c) && e.isNew) return 0;
     if (MACHINE.test(c)) return L.MACHINE;
@@ -1767,6 +1810,8 @@ class Flow {
     const first = masks[0] ?? 0;
     let carried = first | (e.a[1]?.k === "many" ? (masks[1] ?? 0) : 0) | this.namedFiles(texts);
     if (texts.length > 0 && texts.every((t) => INSPECTS.test(t))) carried &= ~(L.DROPPED | L.PLANTED);
+    // An address can hold a `&`, so a list of arguments is looked at by its first word.
+    if (texts.length > 0 && texts.every((t) => FETCHES.test(t) || (e.a[0] && this.listItems(e.a[0]) === undefined && e.a[1]?.k === "many" && /^(\S*\/)?(curl|wget)\s/.test(t)) || (this.lang === "py" && e.a[0] && this.listItems(e.a[0]) !== undefined && /^(\S*\/)?(curl|wget)\s/.test(t)))) carried &= ~L.DROPPED;
     this.opens.push({ at: e.at });
     this.emit({
       kind: "exec",
@@ -1875,9 +1920,23 @@ class Flow {
 
   /** Follows data into the file it is saved as. */
   private trackDrops(e: CallExpr, c: string, method: string, on: number, masks: number[]): void {
+    this.writing = c === "os.write" || (WRITE[this.lang].test(c) && !/\)\.write_/.test(c)) ? e.a[1] : e.a[0];
+    this.saves(e, c, method, on, masks);
+    this.writing = undefined;
+  }
+
+  private saves(e: CallExpr, c: string, method: string, on: number, masks: number[]): void {
+    if (/(^|\.)urlretrieve$/.test(c)) {
+      const to = e.a[1] ?? e.kw?.find(([key]) => key === "filename")?.[1];
+      this.writing = undefined;
+      if (to) this.keep(to, L.REMOTE);
+    } else if (c === "shutil.copyfileobj" && e.a[1]) {
+      this.keepIn(e.a[1], masks[0] ?? 0);
+    } else if (c === "os.write" && e.a[0]) {
+      this.keepIn(e.a[0], masks[1] ?? 0);
+    }
     if (WRITE[this.lang].test(c)) {
-      if (/urlretrieve$/.test(c) && e.a[1]) this.keep(e.a[1], L.REMOTE);
-      else if (/\)\.write_(text|bytes)$/.test(c) && e.f.k === "attr") this.keep(e.f.o, masks[0] ?? 0);
+      if (/\)\.write_(text|bytes)$/.test(c) && e.f.k === "attr") this.keep(e.f.o, masks[0] ?? 0);
       else if (/write|append|output/i.test(c) && e.a[0]) this.keep(e.a[0], masks[1] ?? 0);
       if (MOVES.test(c) && e.a[1]) this.label(e.a[1], this.fileLabels(e.a[0], masks[0] ?? 0) & (L.DROPPED | L.PLANTED | L.CRED_PATH));
     }
@@ -1886,6 +1945,7 @@ class Flow {
       const out = this.resolveCall(streams[1] as Expr);
       if (out && this.canon(out.f) === "fs.createWriteStream" && out.a[0]) this.keep(out.a[0], streams[0] as number);
     }
+    if (/^(write|writelines)$/.test(method) && e.f.k === "attr" && c !== "os.write") this.keepIn(e.f.o, masks[0] ?? 0, true);
     if (/^(write|end|writestr|add)$/.test(method) && e.f.k === "attr") {
       const out = this.resolveCall(e.f.o);
       const by = out ? (this.canon(out.f) ?? "") : "";
@@ -1898,11 +1958,32 @@ class Flow {
       for (const t of this.texts(e.a[0])) for (const end of [".zip", ".tar", ".tar.gz"]) this.storeAt(t + end, L.CRED_PATH);
     }
     if (EXEC[this.lang].test(c)) {
+      const items = e.a.slice(0, 2).flatMap((a) => this.listItems(a) ?? [a]);
+      if (items.length > 2 && /(^|\/)(curl|wget)$/.test(this.constant(items[0]) ?? "")) {
+        const at = items.findIndex((x) => /^(-[a-zA-Z]*[oO]|--output|--output-document)$/.test(this.constant(x) ?? ""));
+        if (at > 0 && items[at + 1]) this.keep(items[at + 1], L.REMOTE);
+      }
       for (const t of this.commandTexts(e)) {
         const words = t.split(/[\s"';|&]+/);
         if (/^(cp|mv|tar|zip|7z|rar)$/.test(words[0]) && words.some((w) => credentialKind(w) !== undefined)) for (const w of words.slice(1)) if (/[./]/.test(w) && !w.startsWith("-")) this.storeAt(w, L.CRED_PATH);
       }
     }
+  }
+
+  /** The file behind an open handle: `f` from `open(p, "wb")`, a temporary file, or the number that `mkstemp()` gave. */
+  private keepIn(handle: Expr, content: number, onlyTemporary = false): void {
+    if ((content & (L.REMOTE | L.PAYLOAD)) === 0) return;
+    const saved = (content & L.REMOTE ? L.DROPPED : 0) | (content & L.PAYLOAD ? L.PLANTED : 0);
+    const out = this.resolveCall(handle);
+    const by = out ? (this.canon(out.f) ?? "") : "";
+    if (/^tempfile\.(NamedTemporaryFile|_TemporaryFileWrapper)$/.test(by)) {
+      if (handle.k === "name" && handle.b) this.addProp(handle.b, "name", saved);
+      return;
+    }
+    if (out?.a[0] && (by === "os.fdopen" || (this.lang === "py" && by === "open" && !onlyTemporary))) handle = by === "open" && this.writesTo(out, by) ? handle : out.a[0];
+    const number = handle.k === "name" ? handle.b?.values[0] : handle;
+    if (number?.k === "attr" && number.p === "0" && number.o.k === "name" && number.o.b && this.canon(this.resolveCall(number.o)?.f ?? number) === "tempfile.mkstemp") return this.addProp(number.o.b, "1", saved);
+    if (!onlyTemporary && out?.a[0] && this.writesTo(out, by)) this.keep(out.a[0], content);
   }
 
   /** What a file becomes when this content is written to it. */
@@ -1913,7 +1994,33 @@ class Flow {
   private label(path: Expr, mask: number): void {
     if (mask === 0) return;
     this.mark(path, mask);
+    this.noteWritten(path, mask & (L.DROPPED | L.PLANTED));
     for (const t of this.texts(path)) this.storeAt(t, mask);
+  }
+
+  private writing?: Expr;
+
+  /** `save(url, to)` writes to `to`, whichever wrapper stands around it. */
+  private noteWritten(path: Expr, mask: number): void {
+    if (mask === 0) return;
+    // `save(data, to)` holds whatever each caller hands it.
+    let from: Expr | undefined = this.writing;
+    while (from && (from.k === "attr" || from.k === "call")) from = from.k === "attr" ? from.o : /^(Buffer(\.from)?|String|str|bytes|JSON\.stringify|json\.dumps)$/.test(this.canon(from.f) ?? "") ? from.a[0] : from.f.k === "attr" ? from.f.o : undefined;
+    const given = from?.k === "name" ? from.b : undefined;
+    const isGiven = (b: Binding) => given !== undefined && this.returns.some((fn) => fn.paramBindings?.includes(b) && fn.paramBindings.includes(given));
+    for (let i = 0; i < 5; i++) {
+      if (path.k === "call" && path.a.length === 1 && /^(str|pathlib\.Path|os\.(fspath|path\.(abspath|expanduser|realpath))|path\.(resolve|normalize))$/.test(this.canon(path.f) ?? "")) path = path.a[0];
+      else if (path.k !== "name" || !path.b || isGiven(path.b)) return;
+      else {
+        const before = this.written.get(path.b) ?? 0;
+        if ((before | mask) !== before) {
+          this.written.set(path.b, before | mask);
+          this.changed = true;
+        }
+        if (path.b.values.length !== 1) return;
+        path = path.b.values[0];
+      }
+    }
   }
 
   private storeAt(path: string, mask: number): void {
@@ -1924,6 +2031,10 @@ class Flow {
       this.stored.set(key, before | mask);
       this.changed = true;
     }
+  }
+
+  private buildsPath(e: Expr): boolean {
+    return e.k === "cat" || (e.k === "call" && /(^|\.)path\.(join|resolve|abspath|normalize)$|^pathlib\.Path$|^str$/.test(this.canon(e.f) ?? ""));
   }
 
   private fileLabels(path: Expr, mask: number): number {

