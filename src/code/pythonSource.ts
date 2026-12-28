@@ -165,6 +165,10 @@ class Lower:
         # Letters that would print as they are, written as codes.
         if len(v) < 4 or n.lineno != n.end_lineno or n.end_col_offset - n.col_offset < 2 * len(v):
             return False
+        # The few bytes that a kind of file starts with are no text.
+        odd = sum(not (32 <= c < 127 or c in (9, 10, 13)) for c in (v if isinstance(v, bytes) else map(ord, v)))
+        if len(v) <= 8 and odd >= len(v) / 4:
+            return False
         raw = self.lines[n.lineno - 1].encode("utf-8", "surrogatepass")[n.col_offset:n.end_col_offset]
         return len(ESCAPE.findall(raw)) >= len(v) / 2
 
