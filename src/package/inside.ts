@@ -193,7 +193,7 @@ function openAsar(name: string, path: string, data: Buffer, limit: number, plain
         // Electron keeps such a file beside the archive, in a folder of the
         // same name. When the package ships that copy, the outer scan reads
         // it; when it does not, the file is simply not here to read.
-        if (!plain.has(`${path.replace(/\.asar$/i, "")}.unpacked/${here}`)) unread.push({ file: here, reason: "unreadable" });
+        if (!plain.has(`${path}.unpacked/${here}`)) unread.push({ file: here, reason: "unreadable" });
         continue;
       }
       const offset = typeof entry.offset === "string" && /^\d+$/.test(entry.offset) ? Number(entry.offset) : Number.NaN;
