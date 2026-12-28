@@ -106,7 +106,7 @@ export const LEAKS = L.ENV | L.DUMP | L.CRED | L.LOGIN;
  * something. `codeOnly` follows hidden programs and leaves secrets out.
  */
 export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, codeOnly: boolean): Map<string, Links> {
-  const counts = codeOnly ? L.PAYLOAD : LEAKS | L.PAYLOAD;
+  const counts = codeOnly ? L.PAYLOAD : LEAKS | L.PAYLOAD | L.REMOTE;
   const links = new Map<string, Links>();
   const of = (file: string): Links => {
     let l = links.get(file);
@@ -143,7 +143,7 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
   for (const [name, file] of files) {
     const { flow } = file;
     const bad = flow.networkCalls > 0 && badDestination(flow.urls.map((u) => u.url)) !== undefined;
-    const wanted = leaks | (runs(name) ? L.PAYLOAD | (flow.decodes || flow.runsText ? L.BLOB | L.NUMBERS : 0) : 0) | (bad ? L.SECRET : 0);
+    const wanted = leaks | (runs(name) ? L.PAYLOAD | (flow.decodes || flow.runsText ? L.BLOB | L.NUMBERS : 0) : 0) | (bad ? L.SECRET : 0) | (!codeOnly && (flow.runsText || flow.opensProcess.length > 0) ? L.REMOTE : 0);
     if (wanted === 0 && Object.keys(flow.handsOver).length === 0) continue;
     for (const m of flow.modules) {
       const target = all.target(name, m);

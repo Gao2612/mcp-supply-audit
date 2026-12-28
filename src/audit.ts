@@ -310,7 +310,7 @@ class TreeAudit {
     if (Object.keys(links.seeds).length === 0) return flow.exports;
     const alone = Object.keys(links.imports).length === 0 ? { flow: file.flow } : await this.analyze(file.lang, path, file.source, { imports: links.imports, seeds: {} });
     const own = "failure" in alone ? file.flow.exports : alone.flow.exports;
-    return Object.fromEntries(Object.entries(flow.exports).map(([name, mask]) => [name, (mask & ~(LEAKS | L.SECRET | L.KEYED)) | (Object.hasOwn(own, name) ? own[name] : 0)]));
+    return Object.fromEntries(Object.entries(flow.exports).map(([name, mask]) => [name, (mask & ~(LEAKS | L.SECRET | L.KEYED | L.REMOTE)) | (Object.hasOwn(own, name) ? own[name] : 0)]));
   }
 
   /** Entry points and files that other files load, when their names do not say that they are code. */
