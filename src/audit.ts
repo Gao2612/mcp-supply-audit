@@ -5,7 +5,7 @@ import { FlowResult, L, Links } from "./code/flow.js";
 import { readShell } from "./code/shell.js";
 import { hidingCodec, readText } from "./code/text.js";
 import { entryFiles, installSurface, loadedFiles, packageJson, Reached } from "./install.js";
-import { LEAKS, LinkedFile, linksBetween } from "./links.js";
+import { goBetweens, LEAKS, LinkedFile, linksBetween } from "./links.js";
 import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
 import { inside, newBudget } from "./package/inside.js";
 import { Loaded, loadTarget } from "./package/load.js";
@@ -125,6 +125,7 @@ const PY_WORTH_PARSING =
   /\b(exec|eval|compile|system|popen|subprocess|spawn|pty|commands|startfile|posix_spawn|socket|requests|urllib\d?|urlopen|httpx?|aiohttp|smtplib|websockets?|environ|getenv|__file__|argv|__import__|import_module|importlib|getattr|globals|builtins|__builtins__|marshal|pickle|cPickle|dill|ctypes|runpy|modules|vars|locals|operator|__dict__|__getattribute__|Thread|Process)\b|:\/\/|\bos\.(exec|spawn)|["'][A-Za-z0-9+/=_-]{40,}["']/;
 /** Files are read twice when they work together. This bounds the extra time on a package built to need more. */
 const MAX_SECOND_READS = 400;
+const MAX_GO_BETWEENS = 2000;
 /** Above this the text is only searched, not parsed. */
 const PARSE_LIMIT = 16 * 1024 * 1024;
 /** An archive in an archive in an archive is still read. */
@@ -132,7 +133,6 @@ const MAX_DEPTH = 3;
 
 interface ReadFile extends LinkedFile {
   context: CodeContext;
-  source: string;
   /** Keys of the findings that are already in the report. */
   reported: Set<string>;
 }
@@ -157,6 +157,8 @@ class TreeAudit {
   private readonly unread: (UnreadFile & { path?: string })[] = [];
   private filesRead = 0;
   private readonly files = new Map<string, ReadFile>();
+  /** Python files that were not analyzed because nothing in them can do harm by itself. */
+  private readonly idle = new Map<string, { source: string; context: CodeContext }>();
 
   constructor(
     private readonly tree: PackageTree,
@@ -269,8 +271,16 @@ class TreeAudit {
 
   /** Reads files again that turn out to pass each other something telling, such as a payload or the environment. */
   private async link(): Promise<void> {
+    const between = goBetweens(this.tree, this.files, new Map([...this.idle].map(([path, { source }]) => [path, source]))).slice(0, MAX_GO_BETWEENS);
+    const results = between.map((path) => this.analyze("py", path, this.idle.get(path)?.source ?? ""));
+    for (const [i, path] of between.entries()) {
+      const { source, context } = this.idle.get(path) as { source: string; context: CodeContext };
+      const result = await results[i];
+      if ("flow" in result) this.files.set(path, { lang: "py", flow: result.flow, context, source, reported: new Set() });
+    }
     const known = new Map<string, string>();
-    let left = MAX_SECOND_READS;
+    // Downloads are common in some packages, and must not use up what following secrets and payloads needs.
+    const left = { downloads: MAX_SECOND_READS, rest: MAX_SECOND_READS };
     // Payload, decoder and call in three files take three rounds. Secrets get two, because following
     // them further mixes up more than it finds.
     for (let round = 0; round < 3; round++) {
@@ -279,7 +289,9 @@ class TreeAudit {
       for (const [path, links] of linksBetween(this.tree, this.files, round > 1)) {
         const file = this.files.get(path);
         const key = JSON.stringify(links);
-        if (!file || known.get(path) === key || left-- <= 0) continue;
+        const masks = [...Object.values(links.imports), ...Object.values(links.seeds).flat()];
+        const kind = masks.some((m) => m & ~(L.REMOTE | L.BODY | L.DROPPED | L.PLANTED | L.DECODED)) ? "rest" : "downloads";
+        if (!file || known.get(path) === key || left[kind]-- <= 0) continue;
         known.set(path, key);
         again.push({ path, file, result: this.readAgain(path, file, links) });
       }
@@ -310,7 +322,7 @@ class TreeAudit {
     if (Object.keys(links.seeds).length === 0) return flow.exports;
     const alone = Object.keys(links.imports).length === 0 ? { flow: file.flow } : await this.analyze(file.lang, path, file.source, { imports: links.imports, seeds: {} });
     const own = "failure" in alone ? file.flow.exports : alone.flow.exports;
-    return Object.fromEntries(Object.entries(flow.exports).map(([name, mask]) => [name, (mask & ~(LEAKS | L.SECRET | L.KEYED | L.REMOTE)) | (Object.hasOwn(own, name) ? own[name] : 0)]));
+    return Object.fromEntries(Object.entries(flow.exports).map(([name, mask]) => [name, (mask & ~(LEAKS | L.SECRET | L.KEYED | L.REMOTE | L.BODY | L.DROPPED | L.PLANTED)) | (Object.hasOwn(own, name) ? own[name] : 0)]));
   }
 
   /** Entry points and files that other files load, when their names do not say that they are code. */
@@ -365,7 +377,10 @@ class TreeAudit {
 
   /** `outer` is set for code that sits inside another file, so that lines point at the place it is written. */
   private async code(lang: "js" | "py", path: string, source: string, context: CodeContext, outer: { source: string; at: number } | undefined, depth: number, guess = false): Promise<void> {
-    if (!worthParsing(lang, source)) return;
+    if (!worthParsing(lang, source)) {
+      if (!outer && /^[ \t]*(from|import)[ \t]/m.test(source)) this.idle.set(path, { source, context });
+      return;
+    }
     const result = await this.analyze(lang, path, source);
     if ("failure" in result) {
       if (guess && result.failure === "unparsable") return;

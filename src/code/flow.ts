@@ -39,7 +39,9 @@ export const L = {
   /** With DUMP or CRED: an object that holds each value under its own name, so reading one property gives one value. */
   KEYED: 1 << 22,
   /** A shell or interpreter that was started without a script, and runs what it is handed on standard input. */
-  LISTENS: 1 << 23
+  LISTENS: 1 << 23,
+  /** With REMOTE: something that was sent, and not just an address that was looked up or whether a port answered. */
+  BODY: 1 << 24
 } as const;
 
 /** Labels that describe a live object and do not survive being passed through a function. */
@@ -91,6 +93,10 @@ export interface FlowResult {
   runsText: boolean;
   /** Starts a program that is named by what it was handed. */
   takesCommands: boolean;
+  /** Loads a module or a script by a name that is not written out in the call. */
+  loadsByName: boolean;
+  /** Files that this one fills with code from elsewhere, and what they hold. */
+  drops: Record<string, number>;
   /** Exported functions that are constructors. */
   constructors: string[];
 }
@@ -103,6 +109,8 @@ export interface Links {
   imports: Record<string, number>;
   /** Labels of the arguments that other files pass to the functions exported here. */
   seeds: Record<string, number[]>;
+  /** Files that other files of the package fill with code from elsewhere, by path. */
+  drops?: Record<string, number>;
 }
 
 const EVAL: Record<Lang, RegExp> = {
@@ -129,6 +137,7 @@ const WRITE: Record<Lang, RegExp> = {
   js: /^fs\.(writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|chmod|chmodSync|copyFile|copyFileSync|cp|cpSync|rename|renameSync|outputFile|outputFileSync)$|^Bun\.write$/,
   py: /^(shutil\.(copy|copy2|copyfile|move|copyfileobj|copytree)|os\.(chmod|rename|replace)|(pathlib\.(Path|\w+)|os\.path\.join)[\w.()]*\.(write_text|write_bytes|chmod)|urllib\.request\.urlretrieve)$/
 };
+const LOOKS_UP = /^(socket\.get(hostbyname|addrinfo)|dns\.(promises\.)?lookup)$/;
 const COPY = /^(fs\.(copyFile|copyFileSync|cp|cpSync)|shutil\.(copy|copy2|copyfile))$/;
 /** Programs that look at a file, or sign it, and do not run it. */
 const INSPECTS = /^(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum)\s[^;&|<>`$\n]*$/;
@@ -137,7 +146,7 @@ const MOVES = /^(fs\.(copyFile|cp|rename)(Sync)?|shutil\.(copy|copy2|copyfile|co
 const REQUIRES = /(^|\.)(require|_load)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/;
 /** Python's ways to run a file by path, and which argument is the path. */
 const RUNS_FILE: [RegExp, number][] = [
-  [/^(runpy\.run_path|execfile)$/, 0],
+  [/^(runpy\.run_(path|module)|execfile)$/, 0],
   [/^(importlib\.util\.spec_from_file_location|importlib\.machinery\.SourceFileLoader|imp\.load_source)$/, 1]
 ];
 /** Helpers that compilers put around `require`. */
@@ -202,7 +211,7 @@ interface Scope {
 type Marked = { m?: number; c?: string | null; pm?: Map<string, number>; /** Does not change from pass to pass. */ fixed?: { constant?: string | null; path?: number; imported?: boolean; elsewhere?: boolean; functions?: FuncExpr[] } };
 
 /** Labels worth following from one file into another. */
-export const TRAVELS = L.ENV | L.DUMP | L.CRED | L.LOGIN | L.SECRET | L.PAYLOAD | L.DECODED | L.BLOB | L.NUMBERS | L.REMOTE | L.KEYED;
+export const TRAVELS = L.ENV | L.DUMP | L.CRED | L.LOGIN | L.SECRET | L.PAYLOAD | L.DECODED | L.BLOB | L.NUMBERS | L.REMOTE | L.KEYED | L.DROPPED | L.PLANTED | L.BODY;
 
 /** For names out of the package, where `constructor` and `toString` are names like any other. */
 export function byName<T>(): Record<string, T> {
@@ -229,6 +238,7 @@ class Flow {
   private decodes = false;
   private runsText = false;
   private takesCommands = false;
+  private loadsByName = false;
   /** Has a packed text long enough for a program. A few bytes that ask the processor what it can do are not one. */
   private holdsProgram = false;
   private top?: Scope;
@@ -267,6 +277,7 @@ class Flow {
         fn.paramBindings?.forEach((b, i, all) => this.add(b, i === all.length - 1 ? given.slice(i).reduce((a, m) => a | m, 0) : (given[i] ?? 0)));
       }
     }
+    for (const [path, mask] of Object.entries(this.links?.drops ?? {})) this.stored.set(path, mask);
     // Labels travel one call further per pass, so code can be written to need many of them.
     const deadline = Date.now() + SETTLE_MS;
     let settled = false;
@@ -296,6 +307,8 @@ class Flow {
       decodes: this.decodes,
       runsText: this.runsText,
       takesCommands: this.takesCommands,
+      loadsByName: this.loadsByName,
+      drops: this.dropped(),
       constructors: [...this.constructors]
     };
   }
@@ -351,6 +364,16 @@ class Flow {
     }
     for (const [name, list] of functions) for (const fn of list) note(`${name}()`, fn.ret ?? 0);
     return { exports, aliases };
+  }
+
+  private dropped(): Record<string, number> {
+    const out = byName<number>();
+    for (const [path, m] of this.stored) {
+      const mask = m & (L.DROPPED | L.PLANTED) & ~(this.links?.drops?.[path] ?? 0);
+      // `index.js` is another place in every file. A script with a fixed name in a directory that is worked out can well be the same.
+      if (mask && path.includes("/") && (/\.(py|[cm]?js|sh|ps1)$/.test(path) ? isFixedName(path) : !/[\x01\x02]/.test(path))) out[path] = mask;
+    }
+    return out;
   }
 
   private fromElsewhere(c: string | undefined): number {
@@ -953,6 +976,7 @@ class Flow {
       case "str":
         return this.literal(e.v, e.at) | (e.esc ? L.DECODED | L.PAYLOAD : 0);
       case "mod":
+        if (this.lang === "py") this.importsDropped(e.v, e.at);
         return this.fromElsewhere(e.v);
       case "name":
         return this.name(e);
@@ -984,7 +1008,7 @@ class Flow {
         for (const p of e.p) mask |= this.visit(p);
         if (mask & L.ENV) mask = (mask & ~L.ENV) | L.DUMP;
         // Code generators work a name or a number from outside into code they write themselves.
-        if (!(mask & L.PAYLOAD) && this.weaves(e.p)) mask &= ~(L.DECODED | L.REMOTE);
+        if (!(mask & L.PAYLOAD) && this.weaves(e.p)) mask &= ~(L.DECODED | L.REMOTE | L.BODY);
         return (mask & ~(HANDLES | L.KEYED)) | this.pathLabels(e);
       }
       case "obj": {
@@ -1043,7 +1067,7 @@ class Flow {
       case "try": {
         const before = this.net;
         this.visit(e.body);
-        this.caught.push(this.net > before ? L.REMOTE : 0);
+        this.caught.push(this.net > before ? L.REMOTE | L.BODY : 0);
         this.visit(e.handler);
         this.caught.pop();
         return 0;
@@ -1177,7 +1201,7 @@ class Flow {
     if (f === undefined || a.length === 0) return undefined;
     const target = this.canon(f) ?? "";
     const matters = [EXEC, EVAL, NET].some((r) => r[this.lang].test(target)) || (this.lang === "js" && (DECODE.js.test(target) || SERIALIZES.test(target)));
-    if (!matters && this.localFunctions(f).length === 0) return undefined;
+    if (!matters && this.localFunctions(f).length === 0 && !this.isElsewhere(f)) return undefined;
     const call: CallExpr = { k: "call", f, a, at: e.at };
     this.alsoCalls.set(e, call);
     return call;
@@ -1217,6 +1241,7 @@ class Flow {
     for (const [how, i] of RUNS_FILE) {
       if (!how.test(c) || !e.a[i]) continue;
       const file = this.fileLabels(e.a[i], masks[i]);
+      if (this.constant(e.a[i]) === undefined) this.loadsByName = true;
       if (file & (L.DROPPED | L.PLANTED | L.REMOTE)) this.emit({ kind: "load", at: e.at, mask: file });
     }
     const also = this.later(e, c, method);
@@ -1241,7 +1266,7 @@ class Flow {
       }
       if (e.f.k !== "func" && e.isNew) result |= every & ~HANDLES;
     } else {
-      result = this.outcome(e, c, method, on, masks, every) | this.fromElsewhere(`${c}()`) | (REQUIRES.test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
+      result = this.outcome(e, c, method, on, masks, every) | this.fromElsewhere(`${c}()`) | (on & L.SOCKET && /^(recv\w*|read\w*|makefile|on|once|pipe)$/.test(method) ? L.BODY : 0) | (REQUIRES.test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
       // `.then(atob)` and `.map(JSON.stringify)` hand back what that function returns.
       if (/^(then|map|flatMap)$/.test(method)) result |= handedBack;
       const forCallback = ((result | on) & ~HANDLES) | (method === "then" ? on & L.ENV : 0);
@@ -1284,7 +1309,7 @@ class Flow {
       this.countNet(e.at);
       return L.CONN | L.SOCKET | L.REMOTE;
     }
-    if (this.isNet(c, e.at)) return L.CONN | L.REMOTE | (this.large ? 0 : this.asksForLogin(this.destinations(e)));
+    if (this.isNet(c, e.at)) return L.CONN | L.REMOTE | (LOOKS_UP.test(c) ? 0 : L.BODY) | (this.large ? 0 : this.asksForLogin(this.destinations(e)));
     // A connection pool holds certificates to connect with. It does not send them.
     if (/(^|\.)[\w-]*Agent$/.test(c) && e.isNew) return 0;
     if (MACHINE.test(c)) return L.MACHINE;
@@ -1296,7 +1321,10 @@ class Flow {
       const path = from ? this.fileLabels(from, from === e.a[0] ? masks[0] : on) : 0;
       // `open(p, "w")` hands back something to write to, not contents.
       if (this.writesTo(e, c)) return path & (L.SELF_PATH | L.DROPPED);
-      let mask = every & (L.REMOTE | L.RANDOM);
+      let mask = every & (L.REMOTE | L.BODY | L.RANDOM);
+      // What was saved a moment ago is still what it was.
+      if (path & L.DROPPED) mask |= L.REMOTE | L.BODY;
+      if (path & L.PLANTED) mask |= L.DECODED | L.PAYLOAD;
       if (path & L.CRED_PATH) mask |= L.CRED;
       else if (path & L.SELF_PATH) mask |= L.SELF;
       else mask |= L.LOCAL_FILE;
@@ -1312,7 +1340,7 @@ class Flow {
     // `new URL("x", import.meta.url)` and `dirname(__filename)` name something next to the file, not the file.
     if ((c === "URL" || c === "url.URL") && masks.length > 1) return masks[0] & ~HANDLES;
     // Reading "6c" as a hexadecimal number is a step of decoding. Reading "42" is not.
-    if (/(^|\.)parseInt$|^int$/.test(c) && e.a[1]) return every & (L.BLOB | L.NUMBERS | L.PAYLOAD | L.REMOTE);
+    if (/(^|\.)parseInt$|^int$/.test(c) && e.a[1]) return every & (L.BLOB | L.NUMBERS | L.PAYLOAD | L.REMOTE | L.BODY);
     if (FORGETS.test(method)) return 0;
     // An object that was packed a moment ago is not a payload from the package.
     if (/^(pickle|cPickle|dill|cloudpickle|marshal)\.dumps$/.test(c)) return every & ~(HANDLES | L.DECODED | L.PAYLOAD | L.BLOB);
@@ -1650,7 +1678,10 @@ class Flow {
     const name = this.constant(e.a[0]);
     this.checkDisguise(e.a[0], name, "module");
     const file = this.fileLabels(e.a[0], mask);
+    // `import_module(f"acme.plugins.{name}")` stays inside its own package.
+    if (name === undefined && !this.texts(e.a[0]).every((t) => /^[\w.@][\w.@/-]*[./]/.test(t))) this.loadsByName = true;
     if (file & (L.DROPPED | L.PLANTED | L.REMOTE)) this.emit({ kind: "load", at: e.at, mask: file });
+    else if (name !== undefined && this.lang === "py") this.importsDropped(name, e.at);
     if (!dynamic || !this.reporting) return;
     const start = name ?? this.texts(e.a[0])[0] ?? "";
     if (/^https?:\/\//i.test(start)) {
@@ -1662,6 +1693,19 @@ class Flow {
     const packed = /;base64,$/i.test(data[0]);
     if (packed && (name !== undefined || mask & (L.BLOB | L.PAYLOAD))) this.emit({ kind: "eval", at: e.at, sink: "import()", mask: L.DECODED });
     if (name !== undefined) this.emit({ kind: "nested", at: e.at, lang: "js", source: packed ? Buffer.from(name.slice(data[0].length), "base64").toString("utf8") : name.slice(data[0].length), guess: true });
+  }
+
+  /** `import stage2` after something was saved as `/tmp/x/stage2.py`. */
+  private importsDropped(name: string, at: number): void {
+    if (!this.reporting || this.stored.size === 0) return;
+    const full = name.replace(/^\.+/, "").replaceAll(".", "/");
+    let mask = 0;
+    // `from stage2 import go` names `stage2.go`.
+    for (const file of [full, full.replace(/\/?[^/]*$/, "")]) {
+      if (file === "") continue;
+      for (const [path, m] of this.stored) if (isFixedName(path) && (path === `${file}.py` || path.endsWith(`/${file}.py`) || path.endsWith(`/${file}/__init__.py`))) mask |= m & (L.DROPPED | L.PLANTED);
+    }
+    if (mask) this.emit({ kind: "load", at, mask });
   }
 
   /** `[].filter.constructor("...")` is `Function("...")`. `new x.constructor(y)` is only a copy. */
@@ -1993,6 +2037,11 @@ function simplePattern(re: string | undefined): string | undefined {
 function fileKey(path: string): string | undefined {
   const key = path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
   return key.length >= 3 && key.length < 1000 && /[\w.-]{2,}$/.test(key) && !/^[\u0001\u0002]+$/.test(key) ? key : undefined;
+}
+
+/** At most the directories in front are not known. */
+function isFixedName(path: string): boolean {
+  return !/[\x01\x02]/.test(path.replace(/^([\x01\x02]\/)+/, ""));
 }
 
 /** Bytes that make no text. */
