@@ -48,6 +48,8 @@ A package with code that could not be read, such as a compiled binary, gets **no
 
 An archive is read the way npm and pip unpack it. When it holds two different files under one name, or names that are one file on macOS and Windows, every version is read. Entries that only some tools would unpack are read too, or listed as not read.
 
+Archives inside the package are opened too, up to three deep, whatever they are called: zip (also `.whl`, `.jar` and `.pyz`), tar, gzip, Brotli, bzip2 and xz, and Zstandard with Node 22.15 or newer. The code in them is read like the rest. 7z and RAR files, encrypted or damaged archives, and ones that unpack to too much are listed as not read.
+
 A clean result means none of these signs were found. It does not prove that a package is safe.
 
 ## Usage
@@ -93,13 +95,13 @@ There is no release yet, so the example follows `main`. Pin a commit if you use 
 - **It does not read dependencies.** The report says how many there are. Audit the ones you do not know.
 - **It follows data from file to file only a few steps.** A secret or payload that passes through a long chain of files can slip through, and so can a fixed command that one file hands to another to run.
 - **It reads very large files less strictly.** In a bundle of many libraries, two suspicious halves may have nothing to do with each other, so they count only when they stand close together.
-- **It does not open archives inside the package.** A `.zip` or `.tgz` that is shipped as a file is not read, and the report does not say so yet.
+- **It does not know every kind of container.** Electron `.asar` files, Linux packages and disk images inside a package are neither opened nor listed.
 - **It does not read compiled code**, and it says so instead of giving a grade.
 - **A careful attacker can write around any static check.** This raises the effort and catches the common shapes.
 
 ## Tried on real packages
 
-On 27 December 2026 the rules were run over 636 popular packages (404 from npm, 232 from PyPI), some 229,000 code files. 622 lost no points. The other 14:
+On 28 December 2026 the rules were run over 636 popular packages (404 from npm, 232 from PyPI), some 240,000 code files. 622 lost no points. The other 14:
 
 | Package | Score | Why |
 | --- | --- | --- |
@@ -113,9 +115,9 @@ On 27 December 2026 the rules were run over 636 popular packages (404 from npm, 
 | `pyodide` | 55 | runs Python in the browser, and evaluates text that comes out of the WebAssembly modules it downloads |
 | `sphinx` | 55 | **a false alarm**: a test in the source archive loads its own fixtures over HTTP and evaluates them |
 
-The others do what the report says, and mean no harm by it. `sphinx` stays on the list on purpose: a relative address looks harmless, but a `<base>` element or another file of the package can point it anywhere. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 225 packages that had not been used before, the first run gave six false alarms, three of them critical. Five are fixed. 82 of the 636 hold compiled or otherwise unreadable files, so without `--accept-unread` they get no grade.
+The others do what the report says, and mean no harm by it. `sphinx` stays on the list on purpose: a relative address looks harmless, but a `<base>` element or another file of the package can point it anywhere. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 225 packages that had not been used before, the first run gave six false alarms, three of them critical. Five are fixed. 92 of the 636 hold compiled or otherwise unreadable files, some of them in test archives, so without `--accept-unread` they get no grade.
 
-The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 255 ways, with 74 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
+The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 257 ways, with 75 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
 
 ## Development
 
