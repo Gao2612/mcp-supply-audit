@@ -285,11 +285,11 @@ class TreeAudit {
     // them further mixes up more than it finds.
     for (let round = 0; round < 3; round++) {
       let changed = false;
-      const again: { path: string; file: ReadFile; result: Promise<{ flow: FlowResult; exports: FlowResult["exports"] } | undefined> }[] = [];
+      const again: { path: string; file: ReadFile; result: Promise<{ flow: FlowResult; own: Partial<FlowResult> } | undefined> }[] = [];
       for (const [path, links] of linksBetween(this.tree, this.files, round > 1)) {
         const file = this.files.get(path);
         const key = JSON.stringify(links);
-        const masks = [...Object.values(links.imports), ...Object.values(links.seeds).flat()];
+        const masks = [...Object.values(links.imports), ...Object.values(links.seeds).flat(), ...Object.values(links.gives ?? {}).flatMap((g) => Object.values(g))];
         const kind = masks.some((m) => m & ~(L.REMOTE | L.BODY | L.DROPPED | L.PLANTED | L.DECODED)) ? "rest" : "downloads";
         if (!file || known.get(path) === key || left[kind]-- <= 0) continue;
         known.set(path, key);
@@ -299,7 +299,7 @@ class TreeAudit {
         const linked = await result;
         if (!linked) continue;
         changed = true;
-        file.flow = { ...linked.flow, exports: linked.exports };
+        file.flow = { ...linked.flow, ...linked.own };
         const hits = flowHits(linked.flow, file.context);
         this.report(hits.filter((h) => !file.reported.has(hitKey(h))), path, file.source);
         for (const h of hits) file.reported.add(hitKey(h));
@@ -308,9 +308,9 @@ class TreeAudit {
     }
   }
 
-  private async readAgain(path: string, file: ReadFile, links: Links): Promise<{ flow: FlowResult; exports: FlowResult["exports"] } | undefined> {
+  private async readAgain(path: string, file: ReadFile, links: Links): Promise<{ flow: FlowResult; own: Partial<FlowResult> } | undefined> {
     const result = await this.analyze(file.lang, path, file.source, links);
-    return "failure" in result ? undefined : { flow: result.flow, exports: await this.ownExports(path, file, links, result.flow) };
+    return "failure" in result ? undefined : { flow: result.flow, own: await this.own(path, file, links, result.flow) };
   }
 
   /**
@@ -318,11 +318,12 @@ class TreeAudit {
    * about what other callers get back: `unquote(x)` is as secret as its `x`.
    * Whether it decodes a payload does say something.
    */
-  private async ownExports(path: string, file: ReadFile, links: Links, flow: FlowResult): Promise<FlowResult["exports"]> {
-    if (Object.keys(links.seeds).length === 0) return flow.exports;
-    const alone = Object.keys(links.imports).length === 0 ? { flow: file.flow } : await this.analyze(file.lang, path, file.source, { imports: links.imports, seeds: {} });
-    const own = "failure" in alone ? file.flow.exports : alone.flow.exports;
-    return Object.fromEntries(Object.entries(flow.exports).map(([name, mask]) => [name, (mask & ~(LEAKS | L.SECRET | L.KEYED | L.REMOTE | L.BODY | L.DROPPED | L.PLANTED)) | (Object.hasOwn(own, name) ? own[name] : 0)]));
+  private async own(path: string, file: ReadFile, links: Links, flow: FlowResult): Promise<Partial<FlowResult>> {
+    if (Object.keys(links.seeds).length === 0) return {};
+    const alone = Object.keys(links.imports).length === 0 && !links.fills && !links.gives ? { flow: file.flow } : await this.analyze(file.lang, path, file.source, { ...links, seeds: {} });
+    const { exports: own, fills, gives } = "failure" in alone ? file.flow : alone.flow;
+    const exports = Object.fromEntries(Object.entries(flow.exports).map(([name, mask]) => [name, (mask & ~(LEAKS | L.SECRET | L.KEYED | L.REMOTE | L.BODY | L.DROPPED | L.PLANTED)) | (Object.hasOwn(own, name) ? own[name] : 0)]));
+    return { exports, fills, gives };
   }
 
   /** Entry points and files that other files load, when their names do not say that they are code. */

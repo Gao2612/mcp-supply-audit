@@ -97,6 +97,12 @@ export interface FlowResult {
   loadsByName: boolean;
   /** Files that this one fills with code from elsewhere, and what they hold. */
   drops: Record<string, number>;
+  /** What exported functions put into the files whose paths they are given, by the place and the name of the parameter. */
+  fills: Record<string, Record<string, number>>;
+  /** What exported functions call the callbacks with that they are given. */
+  gives: Record<string, Record<string, number>>;
+  /** Functions of other modules that are called with an argument. */
+  callsOut: string[];
   /** Exported functions that are constructors. */
   constructors: string[];
 }
@@ -111,6 +117,9 @@ export interface Links {
   seeds: Record<string, number[]>;
   /** Files that other files of the package fill with code from elsewhere, by path. */
   drops?: Record<string, number>;
+  /** `fills` and `gives` of functions from other files, by the name used here. */
+  fills?: Record<string, Record<string, number>>;
+  gives?: Record<string, Record<string, number>>;
 }
 
 const EVAL: Record<Lang, RegExp> = {
@@ -239,6 +248,7 @@ class Flow {
   private runsText = false;
   private takesCommands = false;
   private loadsByName = false;
+  private readonly callsOut = new Set<string>();
   /** Variables that name a file this code writes, and what goes into it. */
   private readonly written = new Map<Binding, number>();
   /** Has a packed text long enough for a program. A few bytes that ask the processor what it can do are not one. */
@@ -311,6 +321,9 @@ class Flow {
       takesCommands: this.takesCommands,
       loadsByName: this.loadsByName,
       drops: this.dropped(),
+      fills: this.byParameter(exported.functions, this.written, L.DROPPED | L.PLANTED),
+      gives: this.byParameter(exported.functions, this.passed, TRAVELS),
+      callsOut: [...this.callsOut],
       constructors: [...this.constructors]
     };
   }
@@ -366,6 +379,18 @@ class Flow {
     }
     for (const [name, list] of functions) for (const fn of list) note(`${name}()`, fn.ret ?? 0);
     return { exports, aliases };
+  }
+
+  private byParameter(functions: Map<string, FuncExpr[]>, labels: Map<Binding, number>, wanted: number): Record<string, Record<string, number>> {
+    const out = byName<Record<string, number>>();
+    if (labels.size === 0) return out;
+    for (const [name, list] of functions) for (const fn of list) fn.paramBindings?.forEach((b, i) => {
+      const mask = (labels.get(b) ?? 0) & wanted;
+      if (mask === 0) return;
+      const at = (out[name] ??= byName());
+      for (const key of [String(i), b.id]) at[key] = (at[key] ?? 0) | mask;
+    });
+    return out;
   }
 
   private dropped(): Record<string, number> {
@@ -1246,6 +1271,7 @@ class Flow {
       if (this.constant(e.a[i]) === undefined) this.loadsByName = true;
       if (file & (L.DROPPED | L.PLANTED | L.REMOTE)) this.emit({ kind: "load", at: e.at, mask: file });
     }
+    if (e.a.length + named.length > 0 && c !== "" && this.isElsewhere(e.f)) this.toOthers(e, c);
     const also = this.later(e, c, method);
     const handedBack = also ? this.call(also) & ~HANDLES : 0;
 
@@ -1296,6 +1322,16 @@ class Flow {
     return result;
   }
   private readonly passed = new Map<Binding, number>();
+
+  /** A function of another file may save to the path it gets here, or call back with what it fetched. */
+  private toOthers(e: CallExpr, c: string): void {
+    if (this.reporting && this.callsOut.size < 3000) this.callsOut.add(c);
+    const fills = this.links?.fills;
+    const gives = this.links?.gives;
+    const here = [...e.a.map((x, i): [string, Expr] => [String(i), x]), ...(e.kw ?? []).flatMap(([key, x]): [string, Expr][] => (key === null ? [] : [[key, x]]))];
+    if (fills && Object.hasOwn(fills, c)) for (const [key, x] of here) if (Object.hasOwn(fills[c], key)) this.label(x, fills[c][key]);
+    if (gives && Object.hasOwn(gives, c)) for (const [key, x] of here) if (Object.hasOwn(gives[c], key)) for (const cb of this.localFunctions(x)) for (const p of cb.paramBindings ?? []) this.add(p, gives[c][key]);
+  }
 
   /** Labels of the value that a call to something outside this file returns. */
   private outcome(e: CallExpr, c: string, method: string, on: number, masks: number[], every: number): number {
