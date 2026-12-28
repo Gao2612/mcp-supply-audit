@@ -37,6 +37,7 @@ Every finding comes with the file, line and column, what was found, why it is su
 | **SA-004** Spreads itself | code that copies itself, writes into other installed packages, or publishes packages | notice |
 | **SA-005** Suspicious network use | bare IP addresses, generated host names, data-drop services, other registries, dependencies from plain web addresses, remote shells | critical for remote shells, high for insecure dependency addresses, otherwise mostly notice |
 | **SA-006** Odd package metadata | names one typo away from a well-known package, dependency aliases that install a different package than the name suggests, a publisher who is new to the package, version jumps, install hooks or missing provenance that earlier releases did not have, and two different files under one name in the archive | high |
+| **SA-007** Fake agent skill | a package presenting itself as an agent skill (`SKILL.md`, `skill.json` or skill metadata) whose name imitates a well-known skill, whose claimed install count does not fit its age, or that runs code by itself at install time | high, critical when the install step fetches from the network |
 
 The code rules follow data and not words. `process.env` handed to a child process is fine, and the same object in a request body is not. One API key sent to one service is how every client works, so it is not reported. JavaScript and TypeScript are parsed with the TypeScript compiler, Python with Python's own `ast` module.
 

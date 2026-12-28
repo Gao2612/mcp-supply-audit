@@ -16,7 +16,8 @@ export const RULES: RuleInfo[] = [
   { id: "SA-003", title: "Sends secrets out", looksFor: "environment variables, SSH and cloud keys, browser data or wallets that end up in a network request" },
   { id: "SA-004", title: "Spreads itself", looksFor: "code that copies itself, edits other installed packages or publishes packages (always a notice)" },
   { id: "SA-005", title: "Suspicious network use", looksFor: "bare IP addresses, generated host names, data-drop services, other registries, remote shells" },
-  { id: "SA-006", title: "Odd package metadata", looksFor: "lookalike names, a new publisher, version jumps, install hooks or lost provenance that earlier releases did not have" }
+  { id: "SA-006", title: "Odd package metadata", looksFor: "lookalike names, a new publisher, version jumps, install hooks or lost provenance that earlier releases did not have" },
+  { id: "SA-007", title: "Fake agent skill", looksFor: "a skill name imitating a well-known skill, install counts that do not fit the skill's age, or code a skill runs by itself at install time" }
 ];
 
 /** A finding before it is tied to a file and a line. */

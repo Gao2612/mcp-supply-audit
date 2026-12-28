@@ -11,6 +11,7 @@ import { inside, newBudget } from "./package/inside.js";
 import { Loaded, loadTarget } from "./package/load.js";
 import { CodeContext, flowHits, Hit, shellFileHits, shellHits, textHits } from "./rules.js";
 import { printable } from "./printable.js";
+import { skillHits } from "./skill.js";
 import { summarize } from "./score.js";
 import { AuditResult, Ecosystem, Finding, LEVEL_RANK, PackageTree, UnreadFile } from "./types.js";
 
@@ -91,6 +92,7 @@ export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise
   const identity = loaded.facts ?? identify(main);
   const ecosystem = loaded.facts?.ecosystem ?? main.ecosystem;
   for (const hit of metadataHits(identity.name, ecosystem, loaded.facts, options.now ?? Date.now())) findings.push(locate(hit, "", ""));
+  for (const { hit, file, source } of skillHits(main, loaded.facts, options.now ?? Date.now())) findings.push(locate(hit, file, source));
   if (!loaded.facts) notes.push("Read from disk, so nothing was compared with the registry: publisher, age and earlier releases were not checked.");
   const dependencies = countDependencies(main);
   if (dependencies === 1) notes.push("Its one direct dependency was not read. It can be audited the same way.");
