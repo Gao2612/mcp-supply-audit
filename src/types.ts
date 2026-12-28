@@ -31,7 +31,7 @@ export interface Finding {
 
 export interface UnreadFile {
   file: string;
-  reason: "compiled" | "too-large" | "unparsable" | "timeout" | "no-python" | "native-source" | "unreadable" | "outside-link" | "repeated";
+  reason: "compiled" | "too-large" | "unparsable" | "timeout" | "no-python" | "native-source" | "unreadable" | "outside-link" | "repeated" | "nested";
 }
 
 export interface AuditSummary {

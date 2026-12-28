@@ -7,6 +7,7 @@ import { hidingCodec, readText } from "./code/text.js";
 import { entryFiles, installSurface, loadedFiles, packageJson, Reached } from "./install.js";
 import { LEAKS, LinkedFile, linksBetween } from "./links.js";
 import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
+import { inside, newBudget } from "./package/inside.js";
 import { Loaded, loadTarget } from "./package/load.js";
 import { CodeContext, flowHits, Hit, shellFileHits, shellHits, textHits } from "./rules.js";
 import { printable } from "./printable.js";
@@ -53,22 +54,36 @@ export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise
     tree.unread = tree.unread?.filter((u) => !isExcluded(u.file));
   }
   let filesRead = 0;
-  try {
-    for (const tree of loaded.trees) {
-      const told = new Told();
-      const part = await new TreeAudit(tree, analyzer, seen, loaded.trees.length > 1, told).run();
-      findings.push(...part.findings);
-      unread.push(...part.unread);
-      filesRead += part.filesRead;
-      for (const { files, when } of tree.others ?? []) {
-        for (const [path, { data }] of when === "folders" ? [] : files) {
-          if (matters(path) && tree.files.get(path)?.data !== data) findings.push(locate(differentCopies(when === "case"), loaded.trees.length > 1 ? `${tree.source}!/${path}` : path, ""));
-        }
-        const other = await new TreeAudit({ ...tree, files, tooLarge: [], unread: [] }, analyzer, seen, loaded.trees.length > 1, told, tree.files).run();
-        findings.push(...other.findings);
-        unread.push(...other.unread);
+  const budget = newBudget();
+  /** One archive, everything it can unpack to, and the archives inside. */
+  const read = async (tree: PackageTree, prefixed: boolean, depth: number): Promise<void> => {
+    const label = (path: string) => (prefixed ? `${tree.source}!/${path}` : path);
+    const told = new Told();
+    const part = await new TreeAudit(tree, analyzer, seen, prefixed, told, depth > 0).run();
+    findings.push(...part.findings);
+    unread.push(...part.unread);
+    filesRead += part.filesRead;
+    const files = [...tree.files.values()];
+    const known = new Set(files.map((f) => f.data));
+    for (const other of tree.others ?? []) {
+      for (const file of other.files.values()) {
+        const usual = tree.files.get(file.path)?.data;
+        if (!known.has(file.data)) files.push(file);
+        known.add(file.data);
+        if (other.when !== "folders" && matters(file.path) && usual !== file.data) findings.push(locate(differentCopies(other.when === "case"), label(file.path), ""));
       }
+      const more = await new TreeAudit({ ...tree, files: other.files, tooLarge: [], unread: [] }, analyzer, seen, prefixed, told, depth > 0, tree.files).run();
+      findings.push(...more.findings);
+      unread.push(...more.unread);
     }
+    for (const found of inside(files, budget)) {
+      if (!found.tree) unread.push({ file: label(found.path), reason: found.unread ?? "unreadable" });
+      else if (depth >= MAX_DEPTH) unread.push({ file: label(found.path), reason: "nested" });
+      else await read({ ...found.tree, source: label(found.path) }, true, depth + 1);
+    }
+  };
+  try {
+    for (const tree of loaded.trees) await read(tree, loaded.trees.length > 1, 0);
   } finally {
     await analyzer.close();
   }
@@ -112,6 +127,8 @@ const PY_WORTH_PARSING =
 const MAX_SECOND_READS = 400;
 /** Above this the text is only searched, not parsed. */
 const PARSE_LIMIT = 16 * 1024 * 1024;
+/** An archive in an archive in an archive is still read. */
+const MAX_DEPTH = 3;
 
 interface ReadFile extends LinkedFile {
   context: CodeContext;
@@ -149,6 +166,8 @@ class TreeAudit {
     /** Name the archive in front of each path when there is more than one. */
     private readonly prefixed: boolean,
     private readonly told: Told,
+    /** Sits inside another archive. */
+    private readonly inner: boolean,
     /** The usual files of this archive, when `tree` is what another tool makes of it. */
     private readonly usual?: PackageTree["files"]
   ) {}
@@ -212,12 +231,18 @@ class TreeAudit {
     }
     await this.link();
     // C or Rust that is only shipped is dead text. It matters when installing compiles it.
-    if (native.length > 0 && (this.tree.files.has("binding.gyp") || (this.tree.ecosystem === "pypi" && !/\.whl$/.test(this.tree.source)))) {
+    if (native.length > 0 && !this.inner && (this.tree.files.has("binding.gyp") || (this.tree.ecosystem === "pypi" && !/\.whl$/.test(this.tree.source)))) {
       this.unread.push({ file: `${this.label(native[0])}${native.length > 1 ? ` and ${native.length - 1} more` : ""}`, reason: "native-source" });
     }
     this.unread.push(...(this.tree.unread ?? []).map((u) => ({ ...u, file: this.label(u.file) })));
     for (const path of this.tree.tooLarge) if (JS.test(path) || PY.test(path) || SHELL.test(path)) this.unread.push({ path, file: this.label(path), reason: "too-large" });
     const unread = this.unread.filter((u) => this.told.isNew(u.path === undefined ? undefined : this.tree.files.get(u.path)?.data, u.reason) || !this.usual);
+    // A .jar can hold thousands of compiled files, and one line says as much.
+    const compiled = this.inner ? unread.filter((u) => u.reason === "compiled") : [];
+    if (compiled.length > 1) {
+      compiled[0].file += ` and ${compiled.length - 1} more`;
+      for (const u of compiled.slice(1)) unread.splice(unread.indexOf(u), 1);
+    }
     return { findings: this.findings, unread: unread.map(({ file, reason }) => ({ file, reason })), filesRead: this.filesRead };
   }
 

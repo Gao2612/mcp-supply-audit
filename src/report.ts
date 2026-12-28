@@ -6,6 +6,7 @@ const UNREAD_REASON: Record<UnreadFile["reason"], string> = {
   "too-large": "too large",
   unreadable: "could not be opened",
   "outside-link": "a link that leads out of the package",
+  nested: "an archive inside several others",
   repeated: "one of many different files with this name",
   unparsable: "could not be parsed",
   timeout: "took too long",

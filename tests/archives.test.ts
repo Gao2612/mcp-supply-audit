@@ -203,7 +203,7 @@ test("whatever a tool would unpack from a wheel is read, or is not called clean"
   });
   assert.ok(renamed.findings.some((f) => f.file === "x.pth"));
   // A stored archive inside the archive is one file, and bytes in front are allowed.
-  const inner = zip({ "a.py": evil }).toString("latin1");
-  const fine = await open("x-1-py3-none-any.whl", Buffer.concat([Buffer.from("#!/bin/sh\n"), zip([["x/__init__.py", "a = 1"], ["x/a.zip", inner], ["x/", ""]])]));
+  const inner = zip({ "a.py": "a = 1" });
+  const fine = await open("x-1-py3-none-any.whl", Buffer.concat([Buffer.from("#!/bin/sh\n"), zip({ "x/__init__.py": "a = 1", "x/a.zip": inner, "x/": "" })]));
   assert.deepEqual([scored(fine), fine.unread, fine.summary.grade], [[], [], "A"]);
 });

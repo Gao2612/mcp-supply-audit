@@ -10,7 +10,7 @@ export type PythonResult = { ir: FuncExpr } | { error: "syntax" | "timeout" | "n
 let detected: string | null | undefined;
 
 /** `-I` ignores the environment and the working directory, so nothing in a package can be imported by accident. */
-function findPython(): string | null {
+export function findPython(): string | null {
   if (detected !== undefined) return detected;
   detected = null;
   for (const bin of ["python3", "python"]) {
