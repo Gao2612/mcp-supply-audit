@@ -175,6 +175,17 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
   for (const [name, { flow }] of files) if (flow.modules.some((m) => all.target(name, m)?.file !== name && takesCode(all.target(name, m)?.file ?? "", 0))) near.add(name);
   const dropped = byName<number>();
   for (const [name, { flow }] of files) if (!TESTS.test(name)) for (const [to, mask] of Object.entries(flow.drops)) dropped[to] = (dropped[to] ?? 0) | mask;
+  const serves = [...files.values()].some(({ flow }) => Object.keys(flow.fills).length > 0 || Object.keys(flow.gives).length > 0);
+  /** The file that holds a function, past those that only pass it on. */
+  const settle = (from: string, name: string): Place | undefined => {
+    let target = all.target(from, name);
+    for (let hop = 0; target && hop < MAX_HOPS; hop++) {
+      const next = files.has(target.file) ? all.passedOn(target)[0] : undefined;
+      if (!next) break;
+      target = next;
+    }
+    return target;
+  };
   const leaks = [...files.values()].some((f) => f.flow.networkCalls > 0 || f.flow.opensProcess.length > 0) ? counts & LEAKS : 0;
   for (const [name, file] of files) {
     const { flow } = file;
@@ -184,7 +195,7 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
       const known = mask & ~(flow.drops[to] ?? 0);
       if (known && file.source.includes(stemOf(to))) (of(name).drops ??= byName())[to] = known;
     }
-    if (wanted === 0 && Object.keys(flow.handsOver).length === 0) continue;
+    if (wanted === 0 && Object.keys(flow.handsOver).length === 0 && !serves) continue;
     for (const m of flow.modules) {
       const target = all.target(name, m);
       if (!target || target.file === name) continue;
@@ -198,6 +209,23 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
       }
     }
     if (TESTS.test(name)) continue;
+    if (serves) for (const callee of flow.callsOut) {
+      const at = settle(name, callee);
+      const by = at && files.get(at.file)?.flow;
+      if (!by || at.file === name) continue;
+      const pick = (from: Record<string, Record<string, number>>, keep: (m: number) => number) => {
+        const list = Object.hasOwn(from, at.member) ? Object.entries(from[at.member]).map(([key, m]): [string, number] => [key, keep(m)]) : [];
+        const kept = list.filter(([, m]) => m !== 0);
+        return kept.length > 0 ? Object.fromEntries(kept) : undefined;
+      };
+      const fills = pick(by.fills, (m) => m);
+      if (fills) (of(name).fills ??= byName())[callee] = fills;
+      const gives = pick(by.gives, (m) => {
+        const mask = told(m, flow.runsText || flow.opensProcess.length > 0);
+        return mask & wanted ? mask & (wanted | L.DECODED | L.KEYED) : 0;
+      });
+      if (gives) (of(name).gives ??= byName())[callee] = gives;
+    }
     for (const [callee, masks] of Object.entries(flow.handsOver)) {
       let target = all.target(name, callee);
       for (let hop = 0; target && hop < MAX_HOPS; hop++) {
