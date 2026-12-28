@@ -150,6 +150,8 @@ const LOOKS_UP = /^(socket\.get(hostbyname|addrinfo)|dns\.(promises\.)?lookup)$/
 const COPY = /^(fs\.(copyFile|copyFileSync|cp|cpSync)|shutil\.(copy|copy2|copyfile))$/;
 /** Programs that look at a file, or sign it, and do not run it. */
 const INSPECTS = /^(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum)\s[^;&|<>`$\n]*$/;
+/** The command that saves a file does not run it. */
+const FETCHES = /^(\S*\/)?(curl|wget)\s[^;&|<>`$\n]*$/;
 /** The same file under another name afterwards. */
 const MOVES = /^(fs\.(copyFile|cp|rename)(Sync)?|shutil\.(copy|copy2|copyfile|copytree|move)|os\.(rename|replace))$/;
 const REQUIRES = /(^|\.)(require|_load)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/;
@@ -1808,6 +1810,8 @@ class Flow {
     const first = masks[0] ?? 0;
     let carried = first | (e.a[1]?.k === "many" ? (masks[1] ?? 0) : 0) | this.namedFiles(texts);
     if (texts.length > 0 && texts.every((t) => INSPECTS.test(t))) carried &= ~(L.DROPPED | L.PLANTED);
+    // An address can hold a `&`, so a list of arguments is looked at by its first word.
+    if (texts.length > 0 && texts.every((t) => FETCHES.test(t) || (e.a[0] && this.listItems(e.a[0]) === undefined && e.a[1]?.k === "many" && /^(\S*\/)?(curl|wget)\s/.test(t)) || (this.lang === "py" && e.a[0] && this.listItems(e.a[0]) !== undefined && /^(\S*\/)?(curl|wget)\s/.test(t)))) carried &= ~L.DROPPED;
     this.opens.push({ at: e.at });
     this.emit({
       kind: "exec",
