@@ -28,6 +28,8 @@ test("code in an archive inside the package is read", async () => {
     ["y.tar.xz", python("lzma", zlib.gunzipSync(tar)), "y.tar.xz!/i.js"],
     // The name does not matter, the content does.
     ["logo.png", zip({ "i.js": BAD_JS }), "logo.png!/i.js"],
+    ["resources/app.asar", asar({ "lib/i.js": BAD_JS }), "resources/app.asar!/lib/i.js"],
+    ["data.bin", asar({ "i.js": BAD_JS }), "data.bin!/i.js"],
     ["y.zip", zip({ "in/y.tgz": tar }), "y.zip!/y.tgz!/i.js"]
   ];
   for (const [path, data, file] of files) {
@@ -92,4 +94,53 @@ test("archives with nothing to run cost nothing", async () => {
   };
   const r = await scan({ ...FINE, ...files });
   assert.deepEqual([scored(r), r.unread, r.summary.grade], [[], [], "A"]);
+});
+
+/** An Electron `.asar`: two pickles, a JSON directory tree, then the files end to end. */
+function asar(entries: Record<string, string | { link: string } | { unpacked: true; size: number } | { offset: string; size: number }>): Buffer {
+  const files: Record<string, unknown> = {};
+  const parts: Buffer[] = [];
+  let offset = 0;
+  for (const [path, entry] of Object.entries(entries)) {
+    const names = path.split("/");
+    let node = files;
+    for (const dir of names.slice(0, -1)) node = ((node[dir] ??= { files: {} }) as { files: Record<string, unknown> }).files;
+    if (typeof entry === "string") {
+      const data = Buffer.from(entry);
+      node[names[names.length - 1]] = { offset: String(offset), size: data.length };
+      parts.push(data);
+      offset += data.length;
+    } else {
+      node[names[names.length - 1]] = entry;
+    }
+  }
+  const json = Buffer.from(JSON.stringify({ files }));
+  const header = Buffer.alloc(16 + Math.ceil(json.length / 4) * 4);
+  header.writeUInt32LE(4, 0);
+  header.writeUInt32LE(header.length - 8, 4);
+  header.writeUInt32LE(header.length - 12, 8);
+  header.writeUInt32LE(json.length, 12);
+  json.copy(header, 16);
+  return Buffer.concat([header, ...parts]);
+}
+
+test("an Electron .asar is opened, and what is not in it is not called clean", async () => {
+  const hook = await withFile("resources/app.asar", asar({ "package.json": HOOK, "i.js": "1" }));
+  assert.equal(level(hook, "SA-001"), "critical");
+  assert.equal(hook.findings[0].file, "resources/app.asar!/package.json");
+  // A link is read as the file it points at.
+  const linked = await withFile("app.asar", asar({ "lib/i.js": BAD_JS, "main.js": { link: "lib/i.js" } }));
+  assert.deepEqual(linked.findings.filter((f) => f.level === "high" || f.level === "critical").map((f) => f.file).sort(), ["app.asar!/lib/i.js", "app.asar!/main.js"]);
+  // A file kept beside the archive is read from there, and only from there.
+  const beside = await scan({ ...FINE, "app.asar": asar({ "i.js": { unpacked: true, size: 22 } }), "app.asar.unpacked/i.js": "module.exports = 2;" });
+  assert.deepEqual([scored(beside), beside.unread, beside.summary.grade], [[], [], "A"]);
+  const missing = await withFile("app.asar", asar({ "i.js": { unpacked: true, size: 22 } }));
+  assert.deepEqual(missing.unread, [{ file: "app.asar!/i.js", reason: "unreadable" }]);
+  assert.equal(missing.summary.grade, "N/A");
+  // An entry that points past the end of the archive, and a link that climbs out of it.
+  const past = await withFile("app.asar", asar({ "i.js": { offset: "9999", size: 4 } }));
+  assert.deepEqual(past.unread, [{ file: "app.asar!/i.js", reason: "unreadable" }]);
+  const out = await withFile("app.asar", asar({ "i.js": { link: "../outside.js" } }));
+  assert.deepEqual(out.unread, [{ file: "app.asar!/i.js", reason: "outside-link" }]);
+  assert.equal(out.summary.grade, "N/A");
 });
