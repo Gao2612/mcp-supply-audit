@@ -58,14 +58,15 @@ export function tarball(files: Record<string, string | Buffer> | [string, string
   return zlib.gzipSync(Buffer.concat([...parts, Buffer.alloc(1024)]));
 }
 
-export function zip(files: Record<string, string> | [string, string][]): Buffer {
+export function zip(files: Record<string, string | Buffer> | [string, string][]): Buffer {
   const locals: Buffer[] = [];
   const central: Buffer[] = [];
   let offset = 0;
   const list = Array.isArray(files) ? files : Object.entries(files);
   for (const [path, content] of list) {
     const name = Buffer.from(path);
-    const packed = zlib.deflateRawSync(Buffer.from(content));
+    const data = Buffer.from(content as string);
+    const packed = zlib.deflateRawSync(data);
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(8, 8);
@@ -75,7 +76,7 @@ export function zip(files: Record<string, string> | [string, string][]): Buffer 
     entry.writeUInt32LE(0x02014b50, 0);
     entry.writeUInt16LE(8, 10);
     entry.writeUInt32LE(packed.length, 20);
-    entry.writeUInt32LE(content.length, 24);
+    entry.writeUInt32LE(data.length, 24);
     entry.writeUInt16LE(name.length, 28);
     entry.writeUInt32LE(offset, 42);
     central.push(entry, name);

@@ -443,6 +443,8 @@ class Lowering {
   /** Letters that would print as they are, written as codes: `"\\x65\\x76\\x61\\x6c"`. */
   private isEscaped(node: ts.StringLiteralLike): boolean {
     if (node.text.length < 4 || node.end - node.pos < node.text.length * 2) return false;
+    // The few bytes that a kind of file starts with, such as "\x28\xb5\x2f\xfd", are no text.
+    if (node.text.length <= 8 && (node.text.match(/[^\t\n\r\x20-\x7e]/g)?.length ?? 0) >= node.text.length / 4) return false;
     const raw = this.file.text.slice(node.pos, Math.min(node.end, node.pos + 20_000));
     return (raw.match(/\\(?:x[2-7][0-9a-f]|u00[2-7][0-9a-f]|u\{0*[2-7][0-9a-f]\})/gi)?.length ?? 0) >= Math.min(node.text.length, 5000) / 2;
   }

@@ -19,8 +19,9 @@ export interface Unpacked {
   names: string[];
   /** What pip gets, when it stops at a place in a tar where npm reads on, such as a single empty block. */
   short?: Unpacked;
-  /** Bytes unpacked so far. */
+  /** Bytes unpacked so far, and how many there may be. */
   size: number;
+  limit: number;
 }
 
 export const LIMITS = {
@@ -36,14 +37,14 @@ export function isZip(name: string, data: Buffer): boolean {
 }
 
 /** Unpacks in memory. Nothing is written to disk, so hostile paths and links have nothing to act on. */
-export function unpack(name: string, data: Buffer): Unpacked {
-  if (isZip(name, data)) return unzip(data);
-  if (data[0] === 0x1f && data[1] === 0x8b) return untar(inflate(() => zlib.gunzipSync(data, { maxOutputLength: LIMITS.total })));
-  if (data.length > 262 && data.toString("latin1", 257, 262) === "ustar") return untar(data);
+export function unpack(name: string, data: Buffer, limit = LIMITS.total): Unpacked {
+  if (isZip(name, data)) return unzip(data, limit);
+  if (data[0] === 0x1f && data[1] === 0x8b) return untar(inflate(() => zlib.gunzipSync(data, { maxOutputLength: limit })), limit);
+  if (isHeader(data.subarray(0, 512))) return untar(data, limit);
   throw new Error(`${name} is not a .tgz, .tar.gz, .whl or .zip archive`);
 }
 
-function inflate(run: () => Buffer): Buffer {
+export function inflate(run: () => Buffer): Buffer {
   try {
     return run();
   } catch (err) {
@@ -52,8 +53,8 @@ function inflate(run: () => Buffer): Buffer {
   }
 }
 
-function untar(tar: Buffer, forPip = false): Unpacked {
-  const out: Unpacked = { entries: [], tooLarge: [], unread: [], names: [], size: 0 };
+function untar(tar: Buffer, limit: number, forPip = false): Unpacked {
+  const out: Unpacked = { entries: [], tooLarge: [], unread: [], names: [], size: 0, limit };
   const links = new Map<string, Set<string>>();
   const link = (path: string, target: string) => void links.set(clean(path), (links.get(clean(path)) ?? new Set()).add(clean(target)));
   let offset = 0;
@@ -141,7 +142,7 @@ function untar(tar: Buffer, forPip = false): Unpacked {
     if (isFile) add(out, path, () => body, size);
   }
   followLinks(out, links);
-  if (more && !forPip) out.short = untar(tar, true);
+  if (more && !forPip) out.short = untar(tar, limit, true);
   return out;
 }
 
@@ -152,7 +153,7 @@ function nameOf(header: Buffer): string {
 }
 
 /** The sum over a header has to match the one that is written in it. */
-function isHeader(header: Buffer): boolean {
+export function isHeader(header: Buffer): boolean {
   if (header.length < 512) return false;
   let sum = 8 * 32;
   let signed = 8 * 32;
@@ -223,8 +224,8 @@ function paxFields(body: Buffer): Map<string, string> {
   return fields;
 }
 
-function unzip(zip: Buffer): Unpacked {
-  const out: Unpacked = { entries: [], tooLarge: [], unread: [], names: [], size: 0 };
+function unzip(zip: Buffer, limit: number): Unpacked {
+  const out: Unpacked = { entries: [], tooLarge: [], unread: [], names: [], size: 0, limit };
   if (zip.length < 22) throw new Error("the archive is damaged");
   let end = zip.length - 22;
   while (end >= 0 && end > zip.length - 66_000 && zip.readUInt32LE(end) !== 0x06054b50) end--;
@@ -300,7 +301,7 @@ function add(out: Unpacked, path: string, read: () => Buffer, size: number, link
   }
   const data = read();
   out.size += data.length;
-  if (out.size > LIMITS.total) throw new Error("the archive unpacks to more than the size limit");
+  if (out.size > out.limit) throw new Error("the archive unpacks to more than the size limit");
   out.entries.push(link ? { path: name, data, link } : { path: name, data });
 }
 

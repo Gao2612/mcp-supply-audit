@@ -44,8 +44,8 @@ function loadLocal(target: string): Loaded {
 }
 
 /** `ecosystem` says which installer the archive is for, when that is known. */
-export function treeFromArchive(name: string, data: Buffer, ecosystem?: Ecosystem): PackageTree {
-  const all = unpack(name, data);
+export function treeFromArchive(name: string, data: Buffer, ecosystem?: Ecosystem, limit?: number): PackageTree {
+  const all = unpack(name, data, limit);
   const wheel = /\.whl$/i.test(name);
   const zipped = isZip(name, data);
   const npm = !zipped && (ecosystem === "npm" || (ecosystem === undefined && all.entries.some((e) => /^[^/]+\/package\.json$/.test(e.path))));

