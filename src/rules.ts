@@ -1,3 +1,4 @@
+import { Look } from "./code/commands.js";
 import { BUNDLE_SIZE, FlowEvent, FlowResult, L } from "./code/flow.js";
 import { hostOf, isBinaryHost, isCollector, isHomeOf, isKnownInstaller, isLoginHome, isModuleCdn, isPublicIp } from "./code/places.js";
 import { badDestination, readShell, ShellSign } from "./code/shell.js";
@@ -28,6 +29,20 @@ export interface Hit {
   message: string;
   why: string;
   mayBeFine: string;
+  /** All that this command does with the download. Whether that is harmless depends on the rest of the package. */
+  look?: Look;
+}
+
+/** The same hit for a file that is only shown in an editor. */
+export function onlyShown({ look: _, ...hit }: Hit): Hit {
+  return {
+    ...hit,
+    level: "notice",
+    title: "Opens a downloaded file in an editor",
+    message: "Saves a file from the network and opens it in your editor.",
+    why: "An editor shows the text and does not run it, but what it holds is not in the package.",
+    mayBeFine: "Tools that let you edit an answer or a template before they use it work like this."
+  };
 }
 
 export interface CodeContext {
@@ -450,7 +465,8 @@ function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, con
       at: e.at,
       message: `Saves a file from the network${bad ? ` (${bad})` : ""} and runs it${when ? `, ${when}` : ""}.`,
       why: "What runs is not in the package, so reviewing the package does not cover it.",
-      mayBeFine: "Wrappers around native tools fetch their binary this way. Check the address and whether a checksum is verified."
+      mayBeFine: "Wrappers around native tools fetch their binary this way. Check the address and whether a checksum is verified.",
+      ...(e.look ? { look: e.look } : {})
     });
   } else if (e.mask & L.REMOTE && e.steered && e.shell) {
     hits.push({

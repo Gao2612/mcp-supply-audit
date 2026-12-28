@@ -1,6 +1,6 @@
 import { Binding, CallExpr, Expr, FuncExpr, NameExpr, Target } from "./ir.js";
 import { credentialKind, HOSTED_CLIENT, isPublicIp, loginKind, SECRET_ENV, urlsIn } from "./places.js";
-import { FileUse, filesIn, FIRST_MARK, MARKS } from "./commands.js";
+import { FileUse, filesIn, FIRST_MARK, Look, lookOf, lookOfLine, MARKS } from "./commands.js";
 import { readShell, ShellSign } from "./shell.js";
 
 /** What is known about a value. Labels only ever get added, so the analysis settles. */
@@ -53,7 +53,7 @@ const HANDLES = L.ENV | L.CONN | L.SOCKET | L.SHELL | L.LISTENS;
 export type FlowEvent =
   | { kind: "eval"; at: number; sink: string; mask: number }
   /** `steered`: the first word is not fixed. `shell`: a shell reads the text. `encoded`: the text is known, but only after decoding it. */
-  | { kind: "exec"; at: number; sink: string; mask: number; signs: ShellSign[]; steered: boolean; shell: boolean; encoded: boolean }
+  | { kind: "exec"; at: number; sink: string; mask: number; signs: ShellSign[]; steered: boolean; shell: boolean; encoded: boolean; /** All it does with a downloaded file. */ look?: Look }
   /** `url` when the code is loaded from an address directly. */
   | { kind: "load"; at: number; mask: number; url?: string }
   /** Code handed to another interpreter, as in `python -c "..."`. */
@@ -153,8 +153,6 @@ const LOOKS_UP = /^(socket\.get(hostbyname|addrinfo)|dns\.(promises\.)?lookup)$/
 const COPY = /^(fs\.(copyFile|copyFileSync|cp|cpSync)|shutil\.(copy|copy2|copyfile))$/;
 /** Programs that look at a file, or sign it, and do not run it. */
 const INSPECTS = /^(?!.*--plugin)(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum)\s[^;&|<>`$\n]*$/;
-/** The command that saves a file does not run it. A program that was itself downloaded can have any name. */
-const FETCHES = /^(\/usr(\/local)?\/bin\/)?(curl|wget)\s[^;&|<>`$\n]*$/;
 /** The same file under another name afterwards. */
 const MOVES = /^(fs\.(copyFile|cp|rename)(Sync)?|shutil\.(copy|copy2|copyfile|copytree|move)|os\.(rename|replace))$/;
 const REQUIRES = /(^|\.)(require|_load)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/;
@@ -1819,8 +1817,9 @@ class Flow {
     const first = masks[0] ?? 0;
     let carried = first | (e.a[1]?.k === "many" ? (masks[1] ?? 0) : 0) | this.namedFiles(texts);
     if (texts.length > 0 && texts.every((t) => INSPECTS.test(t))) carried &= ~(L.DROPPED | L.PLANTED);
-    // An address can hold a `&`, so a list of arguments is looked at by its first word.
-    if (texts.length > 0 && texts.every((t) => FETCHES.test(t) || (e.a[0] && this.listItems(e.a[0]) === undefined && e.a[1]?.k === "many" && /^(\/usr(\/local)?\/bin\/)?(curl|wget)\s/.test(t)) || (this.lang === "py" && e.a[0] && this.listItems(e.a[0]) !== undefined && /^(\/usr(\/local)?\/bin\/)?(curl|wget)\s/.test(t)))) carried &= ~L.DROPPED;
+    // Only what main reported before can be explained away. A command that runs a fetched file does not only look at it.
+    const look = carried & L.DROPPED ? this.looksAt(e, c, texts) : undefined;
+    if (look) this.passOn(e);
     const runs = this.runsFetched(e);
     if (runs) carried |= L.DROPPED;
     this.opens.push({ at: e.at });
@@ -1832,7 +1831,8 @@ class Flow {
       signs: [...signs.values()],
       steered,
       encoded: e.a[0] !== undefined && this.spelledBy(e.a[0], 0) === "encoded" && this.constant(e.a[0]) !== undefined,
-      shell: this.usesShell(e, c, texts)
+      shell: this.usesShell(e, c, texts),
+      ...(look && !runs ? { look } : {})
     });
     if (every & L.SOCKET) this.emit({ kind: "remote-shell", at: e.at });
     this.nestedCode(e, texts);
@@ -2073,6 +2073,65 @@ class Flow {
 
   private runsFetched(e: CallExpr): boolean {
     return this.fileUses(e).some(({ runs }) => runs.some((path) => this.fetched(path) & (L.FETCHED | L.DROPPED)));
+  }
+
+  /** Whether a command that is handed a downloaded file only looks at it or opens it in an editor. */
+  private looksAt(e: CallExpr, c: string, texts: string[]): Look | undefined {
+    const first = e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1];
+    if (!first || texts.length === 0) return undefined;
+    // Other options can put another program, input or environment in the place of what the command says.
+    const options = [...(e.kw ?? []), ...e.a.flatMap((a) => (a.k === "obj" ? a.p : a.k === "many" || a.k === "func" || a === first ? [] : a.k === "str" ? [] : [[null, a] as [null, Expr]]))];
+    if (!options.every(([key, v]) => this.isPlainOption(key, v))) return undefined;
+    const list = this.listItems(first) ?? (e.a[1] && this.listItems(e.a[1]) ? [first, ...(this.listItems(e.a[1]) as Expr[])] : undefined);
+    const shell = this.usesShell(e, c, texts);
+    let looks: (Look | undefined)[];
+    if (list && !shell) {
+      const lines = this.combine(list, "\u0003", 0).map((t) => t.split("\u0003"));
+      const isDownload = (word: string, i: number) => (((list[i] as Marked | undefined)?.m ?? 0) & L.DROPPED) !== 0 || this.namedFiles([word]) !== 0;
+      looks = lines.map((words) => lookOf(this.isEditor(list[0], 0) ? ["vim", ...words.slice(1)] : words, isDownload));
+    } else {
+      looks = texts.map((t) => lookOfLine(t, (word) => this.namedFiles([word]) !== 0));
+    }
+    if (looks.length === 0 || looks.some((l) => l === undefined)) return undefined;
+    // The program can itself be what was downloaded.
+    const names = texts.map((t) => t.trim().split(/[\s"']/)[0].replace(/^.*[/\\]|\.exe$/gi, ""));
+    for (const path of this.stored.keys()) if (names.includes(path.replace(/^.*[/\\]|\.exe$/gi, ""))) return undefined;
+    return looks.find((l) => l !== "reads") ?? "reads";
+  }
+
+  private isPlainOption(key: string | null, v: Expr): boolean {
+    const c = this.canon(v) ?? "";
+    switch (key) {
+      case "check": case "capture_output": case "text": case "encoding": case "errors": case "universal_newlines": case "timeout": case "maxBuffer": case "stdio": case "cwd": case "windowsHide": case "stdout": case "stderr": case "bufsize": case "args": case "detached":
+        return true;
+      case "stdin":
+        return c === "subprocess.DEVNULL";
+      case "shell":
+        return v.k !== "str" && this.constant(v) === undefined && v.k !== "attr" && v.k !== "name";
+      case "env":
+        return v.k === "obj" && v.p.every(([name, x]) => (name === null ? /^(process\.env|os\.environ)$/.test(this.canon(x) ?? "") : !/^(PATH|ENV|IFS|EDITOR|VISUAL|TAR_OPTIONS|BASH_ENV|UNZIP\w*|GCONV_PATH|LD_\w+|DYLD_\w+)$/i.test(name)));
+      default:
+        return false;
+    }
+  }
+
+  /** `process.env.EDITOR || "vim"` */
+  private isEditor(e: Expr, depth: number): boolean {
+    if (depth > 4) return false;
+    if (e.k === "name") return e.b !== undefined && !e.b.global && e.b.values.length > 0 && e.b.values.every((v) => this.isEditor(v, depth + 1));
+    if (e.k === "many" && !e.list) return e.p.every((p) => this.isEditor(p, depth + 1));
+    if (e.k === "str") return lookOf([e.v, "x"], () => false) === "opens";
+    const c = this.canon(e) ?? "";
+    if (/^process\.env\.(EDITOR|VISUAL)$/.test(c)) return true;
+    if (e.k === "index") return /^(process\.env|os\.environ)$/.test(this.canon(e.o) ?? "") && /^(EDITOR|VISUAL)$/.test(this.constant(e.i) ?? "");
+    return e.k === "call" && /^os\.(environ\.get|getenv)$/.test(this.canon(e.f) ?? "") && /^(EDITOR|VISUAL)$/.test((e.a[0] && this.constant(e.a[0])) ?? "") && (e.a[1] === undefined || this.isEditor(e.a[1], depth + 1));
+  }
+
+  /** What `ffmpeg` writes comes from the download it was given. */
+  private passOn(e: CallExpr): void {
+    const list = e.a.slice(0, 2).flatMap((a) => this.listItems(a) ?? []);
+    if (list.length === 0) for (const t of this.commandTexts(e)) for (const w of t.split(/[\s"']+/).slice(1)) if (/[/.]/.test(w) && !w.startsWith("-")) this.storeAt(w, L.DROPPED);
+    for (const item of list) if (this.constant(item) === undefined || /[/.]/.test(this.constant(item) ?? "")) if (item !== list[0] && !/^-/.test(this.texts(item)[0])) this.label(item, L.DROPPED);
   }
 
   /** The file behind an open handle: `f` from `open(p, "wb")`, a temporary file, or the number that `mkstemp()` gave. */

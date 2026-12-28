@@ -241,3 +241,92 @@ export function filesIn(command: string, dir?: string, depth = 0): FileUse {
   }
   return use;
 }
+
+// ---- Commands that only look ----------------------------------------------
+
+/**
+ * Programs that run none of the files they are given and print nothing of what
+ * is in them. `cat` and the like stay out: what they print can go anywhere.
+ */
+const READS = /^(ls|stat|du|rm|wc|file|sha\d+sum|shasum|md5sum|cksum|pdfinfo|mkdir|touch|echo|true|sleep|cd|uname|which)$/;
+const EDITORS = /^(vi|vim|nvim|nano|pico|emacs|micro|code|subl|gedit|notepad)$/;
+/** Inputs and filters with which `ffmpeg` loads a library or a script. */
+const LOADS = /frei0r|ladspa|lv2|script|plugin|\.(avs|vpy|so|dll|dylib)\b|^-$|pipe:|\bfd:|\/dev\//i;
+/** `reads`: runs none of its files. `opens`: shows them in an editor. */
+export type Look = "reads" | "opens";
+
+/** What a program does with the files it is given, when that is known for certain. `isDownload` tells which arguments name a downloaded file. */
+export function lookOf(words: string[], isDownload: (word: string, i: number) => boolean): Look | undefined {
+  if (!/^((\/usr)?(\/local)?\/bin\/)?[\w.+-]+$/.test(words[0] ?? "")) return undefined;
+  const program = programOf(words[0]);
+  const rest = words.slice(1);
+  if (READS.test(program)) return "reads";
+  if (/^(curl|wget)$/.test(program)) return rest.some((w) => /^(-K|--config|-e|--execute|--use-askpass.*)$/.test(w)) ? undefined : "reads";
+  if (/^(ffmpeg|ffprobe)$/.test(program)) {
+    const known = rest.every((w, i) => !LOADS.test(w) && (!isDownload(w, i + 1) || rest[i - 1] === "-i" || i === rest.length - 1));
+    return known ? "reads" : undefined;
+  }
+  if (EDITORS.test(program)) return rest.filter((w) => !/^(-w|-n|--wait|--new-window|--)$/.test(w)).every((w, _, all) => all.length === 1 && !/^[-+]/.test(w)) ? "opens" : undefined;
+  // Unpacking is another matter: what comes out can be run in more ways than can be ruled out.
+  if (/^(tar|bsdtar)$/.test(program)) return /^-?[zjJv]*t[zjJvf]*$/.test(rest[0] ?? "") && rest.length === 2 ? "reads" : undefined;
+  if (program === "unzip") return /^-[lt]$/.test(rest[0] ?? "") && rest.length === 2 ? "reads" : undefined;
+  return undefined;
+}
+
+/** The same for a whole command line. */
+export function lookOfLine(command: string, isDownload: (word: string) => boolean): Look | undefined {
+  // A part that is not known can hold a second command.
+  if (/[`]|\$\(|[<>]\(|(^|[\s"'=])\x01(?=$|[\s"';&|])/.test(command) || command.length > MAX_COMMAND) return undefined;
+  const all = steps(command);
+  let worst: Look | undefined = all.length > 0 ? "reads" : undefined;
+  for (const { words, out } of all) {
+    const fetches = /^(curl|wget)$/.test(programOf(words[0] ?? ""));
+    if (out !== undefined && out !== "/dev/null" && !fetches) return undefined;
+    const look = lookOf(words, isDownload);
+    if (look === undefined) return undefined;
+    if (look !== "reads") worst = look;
+  }
+  return worst;
+}
+
+// ---- The environment ------------------------------------------------------
+
+/** Variables that decide which program a plain name starts, or what it loads. */
+const STEERS = "(?:EDITOR|VISUAL|PATH|TAR_OPTIONS|UNZIP\\w*|BASH_ENV|ENV|GCONV_PATH|IFS|LD_\\w+|DYLD_\\w+)";
+const ASSIGNS = String.raw`\s*(?:=(?!=)|\?\?=|\|\|=|\+=)`;
+const FINE_USE = [
+  new RegExp(String.raw`^\s*\??\.\s*get\s*\(\s*["']\w+["']`),
+  new RegExp(String.raw`^\s*\.\s*(?:pop|setdefault)\s*\(\s*["'](?!${STEERS}["'])\w+["']`),
+  new RegExp(String.raw`^\s*\[\s*["'](?!${STEERS}["'])\w+["']\s*\]`),
+  new RegExp(String.raw`^\s*\[\s*["']\w+["']\s*\](?!${ASSIGNS})`),
+  /^\s*\.\s*(?:copy|items|keys|values)\s*\(\s*\)/
+];
+const FINE_PROPERTY = [new RegExp(String.raw`^\s*\??\.\s*(?!${STEERS}\b)[A-Za-z_]\w*`), new RegExp(String.raw`^\s*\??\.\s*\w+\b(?!${ASSIGNS})`)];
+const NAMED = new RegExp(String.raw`(?:^|[^\w])(?:EDITOR|VISUAL|TAR_OPTIONS|BASH_ENV|GCONV_PATH|LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|DYLD_\w+)(?![\w])`, "g");
+const READ_HERE = /(?:process\s*\??\.\s*env\s*\??\.\s*|(?:environ\s*\??\.\s*get|getenv)\s*\(\s*["']|(?:environ|process\s*\??\.\s*env)\s*\[\s*["'])$/;
+
+/**
+ * Whether code may change which program `$EDITOR` or a plain name stands for.
+ * The environment can be reached in many ways, so every use that is not plainly
+ * a harmless one counts.
+ */
+export function steersPrograms(source: string, lang: "js" | "py"): boolean {
+  if (/\b(?:putenv|dotenv|load_dotenv)\b/.test(source)) return true;
+  if (lang === "py" && /\b(?:getattr|setattr|vars)\s*\(\s*(?:os|posix)\b|\bos\s*\.\s*__dict__/.test(source)) return true;
+  // `process["env"]` and `const { env } = process`
+  if (lang === "js" && /(?:=|\bin|\(|,|\[)\s*(?:globalThis\s*\.\s*|global\s*\.\s*)?process\s*(?:[;,)\]\n[]|$)/.test(source)) return true;
+  for (const m of source.matchAll(lang === "js" ? /\bprocess\s*\??\.\s*env\b/g : /\benviron\b/g)) {
+    const before = source.slice(Math.max(0, m.index - 30), m.index);
+    const after = source.slice(m.index + m[0].length, m.index + m[0].length + 80);
+    if (FINE_USE.some((r) => r.test(after)) || (lang === "js" && FINE_PROPERTY.some((r) => r.test(after)))) continue;
+    if (/(?:\bin\s+(?:os\.)?|\*\*\s*(?:os\.)?|\.\.\.\s*|\bdict\(\s*(?:os\.)?|[{,]\s*env:\s*)$/.test(before)) continue;
+    return true;
+  }
+  for (const m of source.matchAll(NAMED)) {
+    const at = m.index + (/^\w/.test(m[0]) ? 0 : 1);
+    // "ALL VISUAL OUTPUTS": a word in a sentence.
+    if (/\w\s+$/.test(source.slice(Math.max(0, at - 10), at)) && /^\s+\w/.test(source.slice(m.index + m[0].length, m.index + m[0].length + 10))) continue;
+    if (!READ_HERE.test(source.slice(Math.max(0, at - 60), at)) || new RegExp(`^["']?\\s*\\]?${ASSIGNS}`).test(source.slice(at + m[0].trim().length, at + m[0].length + 20))) return true;
+  }
+  return false;
+}
