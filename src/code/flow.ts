@@ -1647,10 +1647,6 @@ class Flow {
     const name = this.constant(e.a[0]);
     this.checkDisguise(e.a[0], name, "module");
     const file = this.fileLabels(e.a[0], mask);
-    // Python takes a name here. One that another file read from the network picks a module that is already
-    // installed, as long as this file neither fetches, unpacks nor starts anything itself.
-    const picks = this.lang === "py" && file === L.REMOTE && Object.keys(this.links?.seeds ?? {}).length > 0 && this.net === 0 && ![...this.events.values()].some((x) => x.kind === "exec" || x.kind === "eval");
-    if (picks) return;
     if (file & (L.DROPPED | L.PLANTED | L.REMOTE)) this.emit({ kind: "load", at: e.at, mask: file });
     if (!dynamic || !this.reporting) return;
     const start = name ?? this.texts(e.a[0])[0] ?? "";
