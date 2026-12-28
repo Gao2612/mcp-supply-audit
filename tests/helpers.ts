@@ -34,9 +34,17 @@ export function scored(result: AuditResult): string[] {
   return result.findings.filter((f) => f.level !== "notice").map((f) => `${f.rule} ${f.level} ${f.title} (${f.file}:${f.line})`);
 }
 
-export function tarball(files: Record<string, string | Buffer>): Buffer {
+/** Writes the checksum into a tar header. */
+export function seal(header: Buffer): Buffer {
+  header.fill(32, 148, 156);
+  header.write(`${header.subarray(0, 512).reduce((a, b) => a + b, 0).toString(8).padStart(6, "0")}\0`, 148);
+  return header;
+}
+
+/** A list of pairs instead of an object can name a file twice. */
+export function tarball(files: Record<string, string | Buffer> | [string, string][]): Buffer {
   const parts: Buffer[] = [];
-  for (const [path, content] of Object.entries(files)) {
+  for (const [path, content] of Array.isArray(files) ? files : Object.entries(files)) {
     const data = Buffer.from(content as string);
     const header = Buffer.alloc(512);
     header.write(path, 0, 100);
@@ -44,16 +52,18 @@ export function tarball(files: Record<string, string | Buffer>): Buffer {
     header.write(data.length.toString(8).padStart(11, "0") + "\0", 124);
     header.write("0", 156);
     header.write("ustar\0" + "00", 257);
+    seal(header);
     parts.push(header, data, Buffer.alloc((512 - (data.length % 512)) % 512));
   }
   return zlib.gzipSync(Buffer.concat([...parts, Buffer.alloc(1024)]));
 }
 
-export function zip(files: Record<string, string>): Buffer {
+export function zip(files: Record<string, string> | [string, string][]): Buffer {
   const locals: Buffer[] = [];
   const central: Buffer[] = [];
   let offset = 0;
-  for (const [path, content] of Object.entries(files)) {
+  const list = Array.isArray(files) ? files : Object.entries(files);
+  for (const [path, content] of list) {
     const name = Buffer.from(path);
     const packed = zlib.deflateRawSync(Buffer.from(content));
     const local = Buffer.alloc(30);
@@ -74,7 +84,7 @@ export function zip(files: Record<string, string>): Buffer {
   const directory = Buffer.concat(central);
   const end = Buffer.alloc(22);
   end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(Object.keys(files).length, 10);
+  end.writeUInt16LE(list.length, 10);
   end.writeUInt32LE(directory.length, 12);
   end.writeUInt32LE(offset, 16);
   return Buffer.concat([...locals, directory, end]);

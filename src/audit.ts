@@ -48,17 +48,26 @@ export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise
   if (excluded.length > 0) notes.push(`Left out as asked: ${printable(excluded.join(", "))}.`);
   const isExcluded = (path: string) => excluded.some((e) => path === e || path.startsWith(`${e}/`));
   for (const tree of loaded.trees) {
-    for (const path of tree.files.keys()) if (isExcluded(path)) tree.files.delete(path);
+    for (const files of [tree.files, ...(tree.others ?? []).map((o) => o.files)]) for (const path of files.keys()) if (isExcluded(path)) files.delete(path);
     tree.tooLarge = tree.tooLarge.filter((path) => !isExcluded(path));
     tree.unread = tree.unread?.filter((u) => !isExcluded(u.file));
   }
   let filesRead = 0;
   try {
     for (const tree of loaded.trees) {
-      const part = await new TreeAudit(tree, analyzer, seen, loaded.trees.length > 1).run();
+      const told = new Told();
+      const part = await new TreeAudit(tree, analyzer, seen, loaded.trees.length > 1, told).run();
       findings.push(...part.findings);
       unread.push(...part.unread);
       filesRead += part.filesRead;
+      for (const { files, when } of tree.others ?? []) {
+        for (const [path, { data }] of when === "folders" ? [] : files) {
+          if (matters(path) && tree.files.get(path)?.data !== data) findings.push(locate(differentCopies(when === "case"), loaded.trees.length > 1 ? `${tree.source}!/${path}` : path, ""));
+        }
+        const other = await new TreeAudit({ ...tree, files, tooLarge: [], unread: [] }, analyzer, seen, loaded.trees.length > 1, told, tree.files).run();
+        findings.push(...other.findings);
+        unread.push(...other.unread);
+      }
     }
   } finally {
     await analyzer.close();
@@ -111,9 +120,24 @@ interface ReadFile extends LinkedFile {
   reported: Set<string>;
 }
 
+/** What the report has already said about a file, so that a second look at the same archive only adds what is new. */
+class Told {
+  private readonly ids = new WeakMap<Buffer, number>();
+  private readonly said = new Set<string>();
+  private last = 0;
+
+  isNew(data: Buffer | undefined, what: string): boolean {
+    if (data && !this.ids.has(data)) this.ids.set(data, ++this.last);
+    const key = `${data ? this.ids.get(data) : ""}|${what}`;
+    if (this.said.has(key)) return false;
+    this.said.add(key);
+    return true;
+  }
+}
+
 class TreeAudit {
   private readonly findings: Finding[] = [];
-  private readonly unread: UnreadFile[] = [];
+  private readonly unread: (UnreadFile & { path?: string })[] = [];
   private filesRead = 0;
   private readonly files = new Map<string, ReadFile>();
 
@@ -123,7 +147,10 @@ class TreeAudit {
     /** Results by content. A wheel and its source archive hold mostly the same files. */
     private readonly seen: Map<string, Promise<Analysis>>,
     /** Name the archive in front of each path when there is more than one. */
-    private readonly prefixed: boolean
+    private readonly prefixed: boolean,
+    private readonly told: Told,
+    /** The usual files of this archive, when `tree` is what another tool makes of it. */
+    private readonly usual?: PackageTree["files"]
   ) {}
 
   async run(): Promise<{ findings: Finding[]; unread: UnreadFile[]; filesRead: number }> {
@@ -175,7 +202,7 @@ class TreeAudit {
       const reason = surface.reachable.get(path);
       if (/(^|\/)(\.npmrc|pip\.conf)$/.test(path)) this.report(registryConfigHits(this.text(path)), path, this.text(path));
       if (isCompiled(path, file.data)) {
-        this.unread.push({ file: this.label(path), reason: "compiled" });
+        this.unread.push({ path, file: this.label(path), reason: "compiled" });
       } else if (NATIVE_SOURCE.test(path)) {
         native.push(path);
       } else {
@@ -189,8 +216,9 @@ class TreeAudit {
       this.unread.push({ file: `${this.label(native[0])}${native.length > 1 ? ` and ${native.length - 1} more` : ""}`, reason: "native-source" });
     }
     this.unread.push(...(this.tree.unread ?? []).map((u) => ({ ...u, file: this.label(u.file) })));
-    for (const path of this.tree.tooLarge) if (JS.test(path) || PY.test(path) || SHELL.test(path)) this.unread.push({ file: this.label(path), reason: "too-large" });
-    return { findings: this.findings, unread: this.unread, filesRead: this.filesRead };
+    for (const path of this.tree.tooLarge) if (JS.test(path) || PY.test(path) || SHELL.test(path)) this.unread.push({ path, file: this.label(path), reason: "too-large" });
+    const unread = this.unread.filter((u) => this.told.isNew(u.path === undefined ? undefined : this.tree.files.get(u.path)?.data, u.reason) || !this.usual);
+    return { findings: this.findings, unread: unread.map(({ file, reason }) => ({ file, reason })), filesRead: this.filesRead };
   }
 
   /**
@@ -285,7 +313,9 @@ class TreeAudit {
   }
 
   private label(path: string): string {
-    return this.prefixed ? `${this.tree.source}!/${path}` : path;
+    const shown = this.prefixed ? `${this.tree.source}!/${path}` : path;
+    const usual = this.usual?.get(path)?.data;
+    return usual && usual !== this.tree.files.get(path)?.data ? `${shown} (another copy)` : shown;
   }
 
   private async file(path: string, lang: "js" | "py" | "sh", reason: Reached | undefined): Promise<void> {
@@ -295,7 +325,7 @@ class TreeAudit {
     if (lang === "sh") return this.report(shellFileHits(source, context), path, source);
     this.report(textHits(readText(source, lang === "py"), context), path, source);
     if (source.length > PARSE_LIMIT) {
-      this.unread.push({ file: this.label(path), reason: "too-large" });
+      this.unread.push({ path, file: this.label(path), reason: "too-large" });
       return;
     }
     await this.code(lang, path, source, context, undefined, 0);
@@ -316,11 +346,11 @@ class TreeAudit {
       if (guess && result.failure === "unparsable") return;
       // Python 2 leftovers and templates do not parse and cannot run either, unless they hold something that matters.
       if (result.failure === "unparsable" && lang === "py" && !/\b(exec|eval|b64decode|marshal|subprocess|os\.system|socket|urlopen|requests)\b/.test(source)) return;
-      this.unread.push({ file: this.label(path), reason: result.failure });
+      this.unread.push({ path, file: this.label(path), reason: result.failure });
       return;
     }
     const flow: FlowResult = result.flow;
-    if (!flow.settled) this.unread.push({ file: this.label(path), reason: "timeout" });
+    if (!flow.settled) this.unread.push({ path, file: this.label(path), reason: "timeout" });
     const hits = flowHits(flow, context);
     this.report(hits.map((h) => (outer ? { ...h, at: outer.at } : h)), path, outer?.source ?? source);
     if (!outer && source.length < 2_000_000) this.files.set(path, { lang, flow, context, source, reported: new Set(hits.map(hitKey)) });
@@ -331,8 +361,40 @@ class TreeAudit {
   }
 
   private report(hits: Hit[], path: string, source: string): void {
-    for (const h of hits) this.findings.push(locate(h, this.label(path), source));
+    const data = this.tree.files.get(path)?.data;
+    for (const h of hits) {
+      const isNew = this.told.isNew(data, `${h.rule}|${h.title}|${h.level}|${h.at}`);
+      if (isNew || !this.usual) this.findings.push(locate(h, this.label(path), source));
+    }
   }
+}
+
+/** Code, and the files that decide what runs. */
+function matters(path: string): boolean {
+  return JS.test(path) || PY.test(path) || SHELL.test(path) || /(^|\/)(package\.json|binding\.gyp|setup\.cfg|pyproject\.toml|\.npmrc|[^/]+\.pth)$/i.test(path);
+}
+
+function differentCopies(onSomeDisks: boolean): Hit {
+  if (onSomeDisks) {
+    return {
+      rule: "SA-006",
+      level: "notice",
+      title: "Names that are one file on some systems",
+      at: -1,
+      message: "Another file has the same name but for upper and lower case, and holds something else.",
+      why: "macOS and Windows keep only one of the two, so what runs there can differ from what runs on Linux.",
+      mayBeFine: "Usually a slip. Both files were read, and what each would do in the place of the other."
+    };
+  }
+  return {
+    rule: "SA-006",
+    level: "medium",
+    title: "Two different files under one name",
+    at: -1,
+    message: "The archive holds this file more than once, and the copies differ.",
+    why: "Which one you get depends on the tool that unpacks it, so a check can see one and you install the other.",
+    mayBeFine: "A broken build script can pack a file twice. All copies were read, or are listed as not read."
+  };
 }
 
 function worthParsing(lang: "js" | "py", source: string): boolean {
