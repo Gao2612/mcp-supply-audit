@@ -80,5 +80,12 @@ export const clean: Shape[] = [
   ["clean import cdn", `const m=await import('https://esm.sh/react')`, "clean"],
   ["clean settimeout str var", `function later(f){setTimeout(f,10)}later(()=>1)`, "clean"],
   ["coding latin1", {'a.py':`# coding: latin-1\nimport os\n`}, "clean", "pypi"],
-  ["greek names", {'a.py':`μ=1\nℓ=2\nprint(μ,ℓ)\nimport os`}, "clean", "pypi"]
+  ["greek names", {'a.py':`μ=1\nℓ=2\nprint(μ,ℓ)\nimport os`}, "clean", "pypi"],
+  ["a downloaded patch as input of git", {'a.py':`import subprocess,requests\nsubprocess.run(['git','apply','-'],input=requests.get('https://x.invalid').content)`}, "clean", "pypi"],
+  ["downloaded text as input of a formatter", {'index.js':`const {spawnSync}=require('child_process');fetch('https://x.invalid').then(r=>r.text()).then(t=>spawnSync('node',['format.js'],{input:t}))`,'format.js':`process.stdin.pipe(process.stdout)`}, "clean"],
+  ["downloaded data as input of a shell script", {'a.py':`import subprocess,requests\nsubprocess.run(['sh','render.sh'],input=requests.get('https://x.invalid').content)`}, "clean", "pypi"],
+  ["downloaded text counted by a shell command", {'a.py':`import subprocess,requests\nsubprocess.run(['sh','-c','wc -l'],input=requests.get('https://x.invalid').content)`}, "clean", "pypi"],
+  ["downloaded text as input of a Python module", {'a.py':`import subprocess,requests,sys\nsubprocess.run([sys.executable,'-m','json.tool'],input=requests.get('https://x.invalid').content)`}, "clean", "pypi"],
+  ["downloaded data parsed by python -c", {'a.py':`import subprocess,requests,sys\nsubprocess.run([sys.executable,'-c','import sys,json;print(json.load(sys.stdin))'],input=requests.get('https://x.invalid').content)`}, "clean", "pypi"],
+  ["fixed commands as input of a shell", {'a.py':`import subprocess\nsubprocess.run(['bash'],input='set -e\\necho hello\\n',text=True)`}, "clean", "pypi"]
 ];

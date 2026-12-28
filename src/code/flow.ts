@@ -37,11 +37,13 @@ export const L = {
   /** A file that was written from a payload hidden in the package. */
   PLANTED: 1 << 21,
   /** With DUMP or CRED: an object that holds each value under its own name, so reading one property gives one value. */
-  KEYED: 1 << 22
+  KEYED: 1 << 22,
+  /** A shell or interpreter that was started without a script, and runs what it is handed on standard input. */
+  LISTENS: 1 << 23
 } as const;
 
 /** Labels that describe a live object and do not survive being passed through a function. */
-const HANDLES = L.ENV | L.CONN | L.SOCKET | L.SHELL;
+const HANDLES = L.ENV | L.CONN | L.SOCKET | L.SHELL | L.LISTENS;
 
 export type FlowEvent =
   | { kind: "eval"; at: number; sink: string; mask: number }
@@ -1429,7 +1431,7 @@ class Flow {
     const texts = this.commandTexts(e);
     // The options are left out: a child process usually gets the environment, and does not print it.
     const command = [e.a[0], e.a[1]?.k === "obj" ? undefined : e.a[1]].reduce((m, a) => m | ((a as Marked | undefined)?.m ?? 0), 0);
-    let mask = (every & command & (L.CRED | L.DUMP)) | this.asksForLogin(texts);
+    let mask = (every & command & (L.CRED | L.DUMP)) | this.asksForLogin(texts) | (this.listener(e, texts) ? L.LISTENS : 0);
     for (const t of texts) {
       if (/(^|[;&|(\s])(cat|type|cp|tar|zip)\s/.test(t) && t.split(/[\s"']+/).some((w) => credentialKind(w) !== undefined)) mask |= L.CRED;
       if (/^\s*(env|printenv|set)\s*$/.test(t)) mask |= L.DUMP;
@@ -1590,6 +1592,7 @@ class Flow {
       this.emit({ kind: "eval", at: e.at, sink: `${method}, which puts it into memory as machine code`, mask: every | L.DECODED | (every & L.REMOTE ? 0 : L.PAYLOAD) });
     }
     if (EXEC[this.lang].test(c)) this.execSink(e, c, every, masks);
+    this.inputSink(e, c, method, on, masks);
 
     const kw = (e.kw ?? []).map(([, v]) => v);
     if (c === "form-data().submit") this.send(e.at, c, on, this.destinations(e), e.f.k === "attr" ? [e.f.o] : []);
@@ -1737,6 +1740,69 @@ class Flow {
     if (uploads) this.send(e.at, c, carried, texts, e.a);
   }
 
+  /** The shell or interpreter that a command starts without a script of its own, so that it runs what comes in on standard input. */
+  private listener(e: CallExpr, texts: string[]): string | undefined {
+    const first = e.a[0] && (this.listItems(e.a[0])?.[0] ?? e.a[0]);
+    const self = first && /^(sys\.executable|process\.(execPath|argv0))$/.test(this.canon(first) ?? "");
+    for (const t of texts) {
+      const found = readsProgram(self && t.startsWith(HOLE) ? (this.lang === "py" ? "python" : "node") + t.slice(HOLE.length) : t);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  /** `spawnSync("sh", { input: code })`, `p.communicate(code)`, `p.stdin.write(code)` and `code.pipe(p.stdin)`. */
+  private inputSink(e: CallExpr, c: string, method: string, on: number, masks: number[]): void {
+    let text: Expr | undefined;
+    let mask = 0;
+    let program: string | undefined;
+    if (EXEC[this.lang].test(c)) {
+      const options = [...(e.kw ?? []), ...e.a.flatMap((a) => (a.k === "obj" ? a.p : a.k === "name" && a.b?.values.length === 1 && a.b.values[0].k === "obj" ? a.b.values[0].p : []))];
+      text = options.find(([key]) => key === "input")?.[1];
+      if (!text) return;
+      mask = (text as Marked).m ?? 0;
+      program = this.listener(e, this.commandTexts(e));
+    } else if (on & L.LISTENS && /^(write|end|communicate|writelines)$/.test(method)) {
+      text = e.a[0] ?? e.kw?.find(([key]) => key === "input")?.[1];
+      mask = (text as Marked | undefined)?.m ?? 0;
+      const started = this.startedBy(e.f);
+      program = (started && this.listener(started, this.commandTexts(started))) ?? "a shell";
+    } else if (method === "pipe" && e.a[0] && (masks[0] ?? 0) & L.LISTENS && e.f.k === "attr") {
+      text = e.f.o;
+      mask = on;
+      const started = this.startedBy(e.a[0]);
+      program = (started && this.listener(started, this.commandTexts(started))) ?? "a shell";
+    }
+    // A shell on a network connection is reported as a remote shell.
+    if (!text || program === undefined || (method === "pipe" && on & L.SOCKET && (masks[0] ?? 0) & L.SHELL)) return;
+    const sink = `${program} on its standard input`;
+    const fixed = this.constant(text);
+    if (fixed === undefined) this.runsText = true;
+    else {
+      const how = this.spelledBy(text, 0);
+      if (how === "encoded" || how === "backwards") mask |= L.DECODED | L.PAYLOAD;
+      const lang = /^python/.test(program) ? "py" : /^(node|bun|deno)/.test(program) ? "js" : undefined;
+      if (lang) this.emit({ kind: "nested", at: e.at, lang, source: fixed, guess: true });
+      else {
+        const signs = readShell(fixed);
+        if (signs.length > 0) this.events.set(`input:${e.at}`, { kind: "exec", at: e.at, sink, mask: 0, signs, steered: false, encoded: false, shell: true });
+      }
+    }
+    if (mask & (L.DECODED | L.REMOTE)) this.emit({ kind: "eval", at: e.at, sink, mask });
+  }
+
+  /** The call that started the process behind `p.stdin.write`. */
+  private startedBy(e: Expr, depth = 0): CallExpr | undefined {
+    if (depth > 6) return undefined;
+    if (e.k === "call" && EXEC[this.lang].test(this.canon(e.f) ?? "")) return e;
+    if (e.k === "attr") return this.startedBy(e.o, depth + 1);
+    if (e.k === "name") for (const v of e.b?.values ?? []) {
+      const found = this.startedBy(v, depth + 1);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
   private usesShell(e: CallExpr, c: string, texts: string[]): boolean {
     if (/(\.exec|\.execSync|os\.system|popen|getoutput|getstatusoutput|_shell)$/.test(c)) return true;
     if (texts.some((t) => SHELL_NAME.test(t.trim().split(/\s+/)[0] ?? ""))) return true;
@@ -1879,6 +1945,28 @@ class Flow {
     if (method === "concat" || method === "replace" || method === "replaceAll") return "pieces";
     return e.f.k === "attr" ? this.spelledBy(e.f.o, depth + 1) : "plain";
   }
+}
+
+/** Interpreters by name, when this command makes them read their program from standard input. */
+function readsProgram(command: string): string | undefined {
+  const words = command.trim().split(/\s+/);
+  while (words.length > 1 && (/^(sudo|env|exec|nohup)$/.test(words[0]) || /^\w+=/.test(words[0]))) words.shift();
+  const program = words[0].replace(/^.*[/\\]/, "").replace(/\.exe$/i, "").toLowerCase();
+  const rest = words.slice(1);
+  const args = rest.join(" ");
+  if (/[|;&<>]/.test(args) && !/^(-c|-e|--eval)\s/.test(args)) return undefined;
+  if (/^(ba|z|da|k|a)?sh$/.test(program)) {
+    if (rest.some((w) => /^-[a-z]*c$/.test(w))) return undefined;
+    return rest.some((w) => /^-[a-z]*s$/.test(w)) || rest.every((w) => w.startsWith("-")) ? program : undefined;
+  }
+  if (program === "cmd") return rest.some((w) => /^\/c$/i.test(w)) ? undefined : program;
+  if (/^(powershell|pwsh)$/.test(program)) return /(^|\s)-(c|command|f|file)\s+-(\s|$)/i.test(args) || !/(^|\s)-(c\w*|f|file|e|ec|enc\w*)(\s|$)/i.test(args) ? program : undefined;
+  if (!/^(python[\d.]*|pypy3?|node|nodejs|bun|deno|perl|ruby|php|osascript)$/.test(program)) return undefined;
+  const inline = /(^|\s)(-c|-e|--eval|-p)\s([\s\S]*)$/.exec(args);
+  // `python -c "exec(sys.stdin.read())"`
+  if (inline) return /\b(exec|eval|Function|runInThisContext|loads)\b[\s\S]*(stdin|\binput\(|readFileSync\(0|open\(0)|(stdin|readFileSync\(0|open\(0)[\s\S]*\b(exec|eval|Function)\s*\(/.test(inline[3]) ? program : undefined;
+  const script = rest.find((w) => w === "-" || !w.startsWith("-"));
+  return rest.includes("-m") || (script !== undefined && script !== "-") ? undefined : program;
 }
 
 function listedMethods(list: Expr): [string, Expr][] {
