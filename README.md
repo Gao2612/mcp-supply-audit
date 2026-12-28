@@ -48,7 +48,7 @@ A package with code that could not be read, such as a compiled binary, gets **no
 
 An archive is read the way npm and pip unpack it. When it holds two different files under one name, or names that are one file on macOS and Windows, every version is read. Entries that only some tools would unpack are read too, or listed as not read.
 
-Archives inside the package are opened too, up to three deep, whatever they are called: zip (also `.whl`, `.jar` and `.pyz`), tar, gzip, Brotli, bzip2 and xz, and Zstandard with Node 22.15 or newer. The code in them is read like the rest. 7z and RAR files, encrypted or damaged archives, and ones that unpack to too much are listed as not read.
+Archives inside the package are opened too, up to three deep, whatever they are called: zip (also `.whl`, `.jar` and `.pyz`), tar, gzip, Brotli, bzip2 and xz, Zstandard with Node 22.15 or newer, and Electron `.asar` files. The code in them is read like the rest; a file an `.asar` keeps beside itself is read from there, and listed as not read when the package does not ship that copy. 7z and RAR files, encrypted or damaged archives, and ones that unpack to too much are listed as not read.
 
 A clean result means none of these signs were found. It does not prove that a package is safe.
 
@@ -95,7 +95,7 @@ There is no release yet, so the example follows `main`. Pin a commit if you use 
 - **It does not read dependencies.** The report says how many there are. Audit the ones you do not know.
 - **It follows data from file to file only a few steps.** A secret or payload that passes through a long chain of files can slip through, and so can a fixed command that one file hands to another to run.
 - **It reads very large files less strictly.** In a bundle of many libraries, two suspicious halves may have nothing to do with each other, so they count only when they stand close together.
-- **It does not know every kind of container.** Electron `.asar` files, Linux packages and disk images inside a package are neither opened nor listed.
+- **It does not know every kind of container.** Linux packages and disk images inside a package are neither opened nor listed.
 - **It does not read compiled code**, and it says so instead of giving a grade.
 - **A careful attacker can write around any static check.** This raises the effort and catches the common shapes.
 
