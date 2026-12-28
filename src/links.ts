@@ -7,6 +7,7 @@ import { PackageTree } from "./types.js";
 export interface LinkedFile {
   lang: "js" | "py";
   flow: FlowResult;
+  source: string;
 }
 
 /** Enough to follow a helper of a helper. */
@@ -84,13 +85,16 @@ class Exports {
     const follow = (name: string, rest: string) => {
       if (!Object.hasOwn(aliases, name)) return;
       for (const to of aliases[name]) {
-        const next = this.target(file, to + rest);
+        // Python writes `from .x import *` as a name in `.x`.
+        const next = this.target(file, to.endsWith(".*") ? `${to.slice(0, -2) || "."}${to === ".*" ? rest.slice(1) : rest}` : to + rest);
         if (next) out.push(next);
       }
     };
     follow(member, "");
     // `a.b()` may be `b()` of something that this file calls `a`.
     for (let i = member.length - 1; i > 0; i--) if (member[i] === "." || member[i] === "(") follow(member.slice(0, i), member.slice(i));
+    // `module.exports = require("./x")` passes everything on.
+    if (member !== "" && this.files.get(file)?.lang === "js") follow("", member.startsWith("(") ? member : `.${member}`);
     // `export * from "./x"` passes everything on under its own name.
     if (member !== "") follow("*", `.${member}`);
     return out;
@@ -106,7 +110,8 @@ export const LEAKS = L.ENV | L.DUMP | L.CRED | L.LOGIN;
  * something. `codeOnly` follows hidden programs and leaves secrets out.
  */
 export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, codeOnly: boolean): Map<string, Links> {
-  const counts = codeOnly ? L.PAYLOAD : LEAKS | L.PAYLOAD | L.REMOTE;
+  const CODE = L.PAYLOAD | L.REMOTE | L.BODY | L.DROPPED | L.PLANTED;
+  const counts = codeOnly ? CODE : LEAKS | CODE;
   const links = new Map<string, Links>();
   const of = (file: string): Links => {
     let l = links.get(file);
@@ -123,7 +128,15 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
     const f = files.get(name);
     if (!f) return [];
     const names = new Set([...Object.keys(f.flow.exports), ...Object.keys(f.flow.aliases).filter((a) => a !== "*").flatMap((a) => [a, `${a}()`])]);
-    for (const to of f.flow.aliases["*"] ?? []) for (const x of telling(all.target(name, to)?.file ?? "")) names.add(x);
+    for (const to of [...(f.flow.aliases["*"] ?? []), ...(f.lang === "js" ? (f.flow.aliases[""] ?? []) : [])]) for (const x of telling(all.target(name, to.replace(/\.\*$/, "") || ".")?.file ?? "")) names.add(x);
+    // `from . import net` makes `net.fetch` available here too.
+    for (const [as, list] of Object.entries(f.flow.aliases)) {
+      if (as === "*" || as === "") continue;
+      for (const to of list) {
+        const module = all.target(name, to);
+        if (module?.member === "" && module.file !== name) for (const x of telling(module.file)) if (names.size < 5000) names.add(/^[.(]/.test(x) ? as + x : `${as}.${x}`);
+      }
+    }
     const list = [...names].filter((member) => all.mask({ file: name, member }) & (counts | L.BLOB | L.NUMBERS | L.SECRET));
     members.set(name, list);
     return list;
@@ -139,11 +152,38 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
     }
     return yes;
   };
+  // What comes from the network matters to a file that runs things, and to the files that it gets its values from.
+  const acts = ({ flow }: LinkedFile) => flow.runsText || flow.loadsByName || flow.opensProcess.length > 0;
+  /** An address that was looked up is no code, and following it everywhere mixes up more than it finds. */
+  const told = (mask: number, runsIt: boolean) => (runsIt || mask & L.BODY ? mask : mask & ~L.REMOTE);
+  const near = new Set([...files].filter(([, f]) => acts(f)).map(([name]) => name));
+  for (let hop = 0, edge = [...near]; hop < 2 && edge.length > 0; hop++) {
+    edge = edge.flatMap((name) => (files.get(name)?.flow.modules ?? []).map((m) => all.target(name, m)?.file).filter((f): f is string => f !== undefined && files.has(f) && !near.has(f) && near.add(f) !== undefined));
+  }
+  /** Runs what it is handed, or hands it on to a file that does. */
+  const takers = [new Map<string, boolean>(), new Map<string, boolean>(), new Map<string, boolean>()];
+  const takesCode = (name: string, hops = 2): boolean => {
+    let yes = takers[hops].get(name);
+    if (yes === undefined) {
+      const f = files.get(name)?.flow;
+      yes = f !== undefined && (f.runsText || f.takesCommands || f.loadsByName || (hops > 0 && f.modules.some((m) => takesCode(all.target(name, m)?.file ?? "", hops - 1))));
+      takers[hops].set(name, yes);
+    }
+    return yes;
+  };
+  // `run(fetch())` in a file of its own, between the one that fetches and the one that runs.
+  for (const [name, { flow }] of files) if (flow.modules.some((m) => all.target(name, m)?.file !== name && takesCode(all.target(name, m)?.file ?? "", 0))) near.add(name);
+  const dropped = byName<number>();
+  for (const [name, { flow }] of files) if (!TESTS.test(name)) for (const [to, mask] of Object.entries(flow.drops)) dropped[to] = (dropped[to] ?? 0) | mask;
   const leaks = [...files.values()].some((f) => f.flow.networkCalls > 0 || f.flow.opensProcess.length > 0) ? counts & LEAKS : 0;
   for (const [name, file] of files) {
     const { flow } = file;
     const bad = flow.networkCalls > 0 && badDestination(flow.urls.map((u) => u.url)) !== undefined;
-    const wanted = leaks | (runs(name) ? L.PAYLOAD | (flow.decodes || flow.runsText ? L.BLOB | L.NUMBERS : 0) : 0) | (bad ? L.SECRET : 0) | (!codeOnly && (flow.runsText || flow.opensProcess.length > 0) ? L.REMOTE : 0);
+    const wanted = leaks | (runs(name) ? L.PAYLOAD | (flow.decodes || flow.runsText ? L.BLOB | L.NUMBERS : 0) : 0) | (bad ? L.SECRET : 0) | (near.has(name) ? L.REMOTE | L.BODY | L.DROPPED | L.PLANTED : 0);
+    for (const [to, mask] of Object.entries(dropped)) {
+      const known = mask & ~(flow.drops[to] ?? 0);
+      if (known && file.source.includes(stemOf(to))) (of(name).drops ??= byName())[to] = known;
+    }
     if (wanted === 0 && Object.keys(flow.handsOver).length === 0) continue;
     for (const m of flow.modules) {
       const target = all.target(name, m);
@@ -152,7 +192,7 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
         // In Python the import may already name the member.
         const rest = target.member === "" ? member : member.startsWith(target.member) && /^([.(]|$)/.test(member.slice(target.member.length)) ? member.slice(target.member.length) : undefined;
         if (rest === undefined) continue;
-        const mask = all.mask({ file: target.file, member }) & (wanted | L.DECODED | L.KEYED);
+        const mask = told(all.mask({ file: target.file, member }), flow.runsText || flow.opensProcess.length > 0) & (wanted | L.DECODED | L.KEYED);
         // A parsed config file from elsewhere is read one entry at a time, and most entries are no secret.
         if (mask & wanted) of(name).imports[m + (/^([.(]|$)/.test(rest) ? rest : `.${rest}`)] = mask & L.CRED ? mask | L.KEYED : mask;
       }
@@ -169,10 +209,10 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
           continue;
         }
         // What a constructor stores is mixed with everything else in the object, which is too vague to follow code into.
-        const hidden = (runs(target.file) || runs(name) ? L.PAYLOAD | (receiver.flow.decodes ? L.BLOB | L.NUMBERS : 0) : 0) | (receiver.flow.runsText || receiver.flow.takesCommands ? L.PAYLOAD | L.REMOTE | L.DECODED : 0);
+        const hidden = (runs(target.file) || runs(name) ? L.PAYLOAD | (receiver.flow.decodes ? L.BLOB | L.NUMBERS : 0) : 0) | (takesCode(target.file) ? L.PAYLOAD | L.REMOTE | L.BODY | L.DECODED | L.DROPPED | L.PLANTED : 0);
         const collected = receiver.flow.networkCalls > 0 && badDestination(receiver.flow.urls.map((u) => u.url)) !== undefined ? L.SECRET : 0;
         const takes = receiver.flow.constructors.includes(target.member) ? leaks : leaks | hidden | collected;
-        const passed = masks.map((m) => (m & takes ? (m & (takes | L.KEYED)) | (m & L.CRED ? L.KEYED : 0) : 0));
+        const passed = masks.map((m) => told(m, receiver.flow.runsText || receiver.flow.takesCommands)).map((m) => (m & takes ? (m & (takes | L.KEYED)) | (m & L.CRED ? L.KEYED : 0) : 0));
         if (passed.some((m) => m !== 0)) {
           const seeds = of(target.file).seeds;
           const before = seeds[target.member] ?? [];
@@ -183,4 +223,46 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
     }
   }
   return links;
+}
+
+/** `stage2` for `/tmp/stage2.py` and `/tmp/stage2/__init__.py`. */
+function stemOf(file: string): string {
+  return file.replace(/(\/__init__)?\.\w+$/, "").replace(/^.*[/\x01\x02]/, "");
+}
+
+const IMPORTS = /^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n#;]+))|import[ \t]+([\w., \t]+))/gm;
+
+/**
+ * Python files that do nothing by themselves are not analyzed. Some of them hand
+ * on what they get from a file that does: `from .net import fetch`.
+ */
+export function goBetweens(tree: PackageTree, files: Map<string, LinkedFile>, idle: Map<string, string>): string[] {
+  const matters = L.PAYLOAD | L.REMOTE | L.DROPPED | L.PLANTED | LEAKS;
+  const telling = new Set<string>();
+  for (const [name, { lang, flow }] of files) if (lang === "py" && (flow.runsText || flow.takesCommands || flow.loadsByName || flow.networkCalls > 0 || Object.values(flow.exports).some((m) => m & matters))) telling.add(name);
+  if (telling.size === 0) return [];
+  const saved = [...files.values()].flatMap(({ flow }) => Object.keys(flow.drops)).filter((f) => f.endsWith(".py")).map(stemOf);
+  const targets = new Map<string, Set<string>>();
+  for (const [name, source] of idle) {
+    const to = new Set<string>();
+    for (const [, from, listed, plain, modules] of source.matchAll(IMPORTS)) {
+      const names = (modules ?? listed ?? plain).split(",").map((n) => n.trim().split(/\s+/)[0]);
+      for (const n of names) {
+        const full = modules !== undefined ? n : /\.$/.test(from) ? from + n : `${from}.${n}`;
+        const found = targetOf(tree, name, { lang: "py", source } as LinkedFile, full)?.file;
+        if (found !== undefined && found !== name) to.add(found);
+      }
+    }
+    if (to.size > 0) targets.set(name, to);
+  }
+  // `import stage2`, after another file saved a stage2.py from the network.
+  const out = saved.length === 0 ? [] : [...idle].filter(([, source]) => saved.some((stem) => source.includes(stem))).map(([name]) => name);
+  for (const name of out) telling.add(name);
+  for (let hop = 0; hop < MAX_HOPS; hop++) {
+    const more = [...targets].filter(([name, to]) => !telling.has(name) && [...to].some((t) => telling.has(t))).map(([name]) => name);
+    if (more.length === 0) break;
+    for (const name of more) telling.add(name);
+    out.push(...more);
+  }
+  return out;
 }

@@ -32,7 +32,7 @@ Every finding comes with the file, line and column, what was found, why it is su
 | Rule | Looks for | Highest level |
 | --- | --- | --- |
 | **SA-001** Runs code at install time | `preinstall`, `install` and `postinstall` scripts (also of packages bundled inside), `setup.py`, `setup.cfg`, build scripts and in-tree build backends, `binding.gyp` commands and `.pth` files that download and run something. Scripts are followed into the other scripts and files they use. | critical |
-| **SA-002** Hidden payload | base64, hex or compressed text that is decoded and then executed; code fetched from the network and executed; a hidden program that is saved as a file and started; code pushed past the edge of the editor; data in invisible characters; look-alike letters and encodings that hide Python code; programs written in punctuation; machine-obfuscated code; function names spelled in encoded form | critical |
+| **SA-002** Hidden payload | base64, hex or compressed text that is decoded and then executed; code fetched from the network and executed, also when it is fed to a shell or interpreter on standard input; a hidden program that is saved as a file and started; code pushed past the edge of the editor; data in invisible characters; look-alike letters and encodings that hide Python code; programs written in punctuation; machine-obfuscated code; function names spelled in encoded form | critical |
 | **SA-003** Sends secrets out | the whole environment, SSH and cloud keys, npm and PyPI tokens, browser data, wallets, or a login asked from `gh`, `gcloud` or the cloud machine, that end up in a request, a socket, a DNS lookup, a chat bot or a `curl` command; code that swaps a copied wallet address | critical |
 | **SA-004** Spreads itself | code that copies itself, writes into other installed packages, or publishes packages | notice |
 | **SA-005** Suspicious network use | bare IP addresses, generated host names, data-drop services, other registries, dependencies from plain web addresses, remote shells | critical for remote shells, high for insecure dependency addresses, otherwise mostly notice |
@@ -101,24 +101,26 @@ There is no release yet, so the example follows `main`. Pin a commit if you use 
 
 ## Tried on real packages
 
-On 28 December 2026 the rules were run over 636 popular packages (404 from npm, 232 from PyPI), some 240,000 code files. 620 lost no points. The other 16:
+On 28 December 2026 the rules were run over 636 popular packages (404 from npm, 232 from PyPI), some 240,000 code files. 618 lost no points. The other 18:
 
 | Package | Score | Why |
 | --- | --- | --- |
 | `dotenv-expand` | 85 | its version number really does jump, from 13.0.0 to 1000.0.0 |
 | `@wonderwhy-er/desktop-commander` | 85 | a `postinstall` script starts programs and sends install statistics |
 | `gradio` | 85 | downloads a tunnel program and runs it when you share an app |
+| `locust` | 85 | loads a test script from a web address, if you give it one |
+| `serena-agent` | 85 | downloads language servers and starts them |
 | `browser-use`, `open-interpreter` | 55 | run code they receive: a local REPL worker, and profiles loaded from a web address |
 | `babylonjs`, `maplibre-gl`, `monaco-editor`, `p5`, `streamlit` | 55 | their code for the browser can fetch a script and evaluate it |
 | `pkg` | 55 | unpacks and runs the program it was built to bundle |
 | `kivy` | 20 | a bug-report tool posts your environment variables to a public GitHub gist, after asking |
 | `pyodide` | 55 | runs Python in the browser, and evaluates text that comes out of the WebAssembly modules it downloads |
 | `sphinx` | 55 | **a false alarm**: a test in the source archive loads its own fixtures over HTTP and evaluates them |
-| `pdm`, `poetry` | 85 | **a false alarm**: an old setuptools wheel among their tests imports a module by a name from a package index |
+| `pdm`, `poetry` | 55 | an old setuptools wheel among their test files, whose `easy_install` downloads packages and runs their `setup.py` |
 
-The others do what the report says, and mean no harm by it. `sphinx` stays on the list on purpose: a relative address looks harmless, but a `<base>` element or another file of the package can point it anywhere. The same goes for the module name in `pdm` and `poetry`: what makes it dangerous can stand in any file. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 225 packages that had not been used before, the first run gave six false alarms, three of them critical. Five are fixed. 92 of the 636 hold compiled or otherwise unreadable files, some of them in test archives, so without `--accept-unread` they get no grade.
+The others do what the report says, and mean no harm by it. `sphinx` stays on the list on purpose: a relative address looks harmless, but a `<base>` element or another file of the package can point it anywhere. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 225 packages that had not been used before, the first run gave six false alarms, three of them critical. Five are fixed. 92 of the 636 hold compiled or otherwise unreadable files, some of them in test archives, so without `--accept-unread` they get no grade.
 
-The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 270 ways, with 79 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
+The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 331 ways, with 93 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
 
 ## Development
 
