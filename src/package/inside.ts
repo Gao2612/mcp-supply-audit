@@ -221,7 +221,12 @@ function openAsar(name: string, path: string, data: Buffer, limit: number, plain
       const candidates = [posix.normalize(target), posix.normalize(dir ? `${dir}/${target}` : target)];
       const found = candidates.find((c) => !c.startsWith("../") && c !== ".." && !posix.isAbsolute(c) && files.has(c));
       if (found) {
-        files.set(here, { path: here, data: files.get(found)!.data });
+        // A copy of its own: findings are told apart by the buffer they came
+        // from, so sharing one would silence the second file.
+        const data = files.get(found)!.data;
+        total += data.length;
+        if (total > limit) throw new Error("the archive unpacks to more than the size limit");
+        files.set(here, { path: here, data: Buffer.from(data) });
         progress = true;
       }
     }
