@@ -218,6 +218,11 @@ const HOLE = "\u0001";
 const RANDOM_HOLE = "\u0002";
 const MAX_TEXT = 100_000;
 const SETTLE_MS = 45_000;
+/** Steps for one question about a text. */
+const TEXT_STEPS = 20_000;
+/** Steps for putting the commands of a file together from their parts, and values in one list made that way. */
+const MAX_BUILT = 2_000_000;
+const MAX_ITEMS = 5_000;
 /** Files over this length are usually many libraries in one. */
 export const BUNDLE_SIZE = 300_000;
 
@@ -777,7 +782,7 @@ class Flow {
   private texts(e: Expr, depth = 0): string[] {
     // Values can be defined in a circle, and a question about one text can lead to another.
     if (this.nested > 40) return [HOLE];
-    if (this.nested === 0) this.stepsLeft = 20_000;
+    if (this.nested === 0) this.stepsLeft = TEXT_STEPS;
     // Every name can stand for several texts, so a few lines can be written to have millions of them.
     if (--this.stepsLeft < 0) return [HOLE];
     if (++this.allSteps > 30_000_000) {
@@ -2069,11 +2074,13 @@ class Flow {
 
   /** Commands that reach a call as a parameter or as the variable of a loop: `run(c)` around `execSync(c)`. */
   private give(b: Binding, commands: Expr[]): void {
-    const known = this.given.get(b) ?? new Set<Expr>();
+    const known = this.given.get(b) ?? new Map<unknown, Expr>();
     this.given.set(b, known);
     for (const c of commands) {
-      if (known.has(c) || known.size >= 1000) continue;
-      known.add(c);
+      // A parameter handed on a hundred times is still one command.
+      const same = c.k === "name" && c.b && !c.after ? c.b : c.k === "str" ? c.v : c;
+      if (known.has(same) || known.size >= 1000) continue;
+      known.set(same, c);
       this.changed = true;
     }
   }
@@ -2085,7 +2092,7 @@ class Flow {
     this.give(b, commands);
     for (const c of commands) this.handed({ k: "call", f: list, a: [c], at: c.at }, false);
   }
-  private readonly given = new Map<Binding, Set<Expr>>();
+  private readonly given = new Map<Binding, Map<unknown, Expr>>();
   /** Names without a value of their own that are run as a command. */
   private readonly asked = new Map<Binding, number>();
 
@@ -2100,7 +2107,9 @@ class Flow {
         this.changed = true;
       }
       const given = this.given.get(b);
-      if (given && given.size > 0 && ((first.k === "name" && first.b === b && !e.a[1]) || (this.joined += given.size) < MAX_JOINED)) return [...given].flatMap((x) => this.commandForms({ ...e, a: [first, ...e.a.slice(1)].map((a) => this.put(a, b, x, 0)) }, depth + 1));
+      const joins = given && given.size > 0 && !(first.k === "name" && first.b === b && !e.a[1]);
+      if (joins && (this.joined += given.size) >= MAX_JOINED) this.gaveUp = true;
+      else if (given && given.size > 0 && !this.tooLong(given.size)) return [...given.values()].flatMap((x) => this.commandForms({ ...e, a: [first, ...e.a.slice(1)].map((a) => this.put(a, b, x, 0)) }, depth + 1));
     }
     const list = this.listItems(first) ?? (e.a[1] && this.listItems(e.a[1]) ? [first, ...(this.listItems(e.a[1]) as Expr[])] : undefined);
     if (depth === 0) this.marks = [];
@@ -2131,8 +2140,18 @@ class Flow {
     }
   }
 
+  /** Steps taken in this file to put commands together from their parts. */
+  private built = 0;
+
+  /** A few lines can put a command together from millions of parts. Where that ends early, the file counts as not read. */
+  private tooLong(steps = 1): boolean {
+    if ((this.built += steps) <= MAX_BUILT) return false;
+    this.gaveUp = true;
+    return true;
+  }
+
   private takesRest(e: Expr, depth: number): boolean {
-    if (depth > 8) return false;
+    if (depth > 8 || this.tooLong()) return false;
     if (e.k === "name") return e.b?.rest === true || (e.b?.values.length === 1 && !e.b.global && this.takesRest(e.b.values[0], depth + 1));
     if (e.k === "many" || e.k === "cat") return e.p.slice(0, 50).some((p) => this.takesRest(p, depth + 1));
     const from = e.k === "call" ? this.reshaped(e)?.of : undefined;
@@ -2161,9 +2180,21 @@ class Flow {
 
   /** The same expression with the argument of a call in the place of the parameter. Lists that are taken apart are put back together. */
   private put(e: Expr, b: Binding, x: Expr, depth: number): Expr {
-    if (depth > 8) return e;
+    if (depth > 8 || this.tooLong()) return e;
     const items = (list: Expr): Expr[] | undefined => this.listItems(list);
     const listOf = (p: Expr[]): Expr => ({ k: "many", list: true, p, at: x.at });
+    const allOf = (parts: Expr[], isList: (i: number) => boolean): Expr[] => {
+      const all: Expr[] = [];
+      for (const [i, q] of parts.entries()) {
+        const more = isList(i) ? (items(q) ?? [q]) : [q];
+        if (all.length + more.length > MAX_ITEMS || this.tooLong(more.length)) {
+          this.gaveUp = true;
+          return all;
+        }
+        all.push(...more);
+      }
+      return all;
+    };
     switch (e.k) {
       case "name": {
         if (!e.b || e.b.global) return e;
@@ -2182,8 +2213,7 @@ class Flow {
       case "cat": {
         const p = e.p.slice(0, 200).map((q) => this.put(q, b, x, depth + 1));
         if (p.every((q, i) => q === e.p[i])) return e;
-        const lists = this.lang === "py" ? p.map(items) : [];
-        return lists.length > 0 && lists.every((l) => l !== undefined) ? listOf(lists.flat() as Expr[]) : { ...e, p };
+        return this.lang === "py" && p.every((q) => items(q)) ? listOf(allOf(p, () => true)) : { ...e, p };
       }
       case "many": {
         if (!e.list && !e.cut) return e;
@@ -2193,7 +2223,8 @@ class Flow {
           const all = items(p[0]);
           return all ? listOf(all.slice(e.cut[0], e.cut[1] ?? undefined)) : e;
         }
-        return listOf(p.flatMap((q, i) => (e.spread?.includes(i) ? (items(q) ?? [q]) : [q])));
+        const spread = new Set(e.spread);
+        return listOf(allOf(p, (i) => spread.has(i)));
       }
       case "call": {
         const shape = this.reshaped(e);
@@ -2212,7 +2243,7 @@ class Flow {
           const [start, end] = e.a.map((a) => Number(this.constant(a)));
           return listOf(all.slice(start || 0, Number.isInteger(end) ? end : undefined));
         }
-        if (shape.how === "concat") return listOf([...all, ...others.flatMap((o) => items(o) ?? [o])]);
+        if (shape.how === "concat") return listOf(allOf([from, ...others], () => true));
         const space: Expr = { k: "str", v: " ", at: from.at };
         return { k: "cat", p: all.slice(0, 200).flatMap((q, i) => (i > 0 ? [space, q] : [q])), at: from.at };
       }
@@ -2221,18 +2252,37 @@ class Flow {
     }
   }
 
+  /** Parts of a command one after the other, up to the length that is read. */
+  private short<T>(parts: Iterable<T>, textOf: (part: T) => string): string {
+    let text = "";
+    for (const p of parts) {
+      text += textOf(p);
+      if (text.length <= MAX_TEXT) continue;
+      this.gaveUp = true;
+      return text.slice(0, MAX_TEXT);
+    }
+    return text;
+  }
+
+  /** Puts values into the gaps of a format, in order. */
+  private fillIn(format: string, gap: RegExp, values: string[]): string {
+    return this.short(format.split(gap).entries(), ([i, text]) => (i > 0 ? (values[i - 1] ?? HOLE) : "") + text);
+  }
+
   /** The text of an expression, with a mark for each value in it that is not known. */
   private spelled(e: Expr, depth: number): string {
-    if (depth < 8) {
+    const over = this.tooLong();
+    if (over && depth > 0) return HOLE;
+    if (depth < 8 && !over) {
       if (e.k === "cat") {
         // `"sh %s" % f`
         const [format, ...values] = e.p;
-        if (this.lang === "py" && format?.k === "str" && /%s/.test(format.v) && values.length > 0) return fillIn(format.v, /%s/g, values.flatMap((v) => this.listItems(v) ?? [v]).map((v) => this.spelled(v, depth + 1)));
-        return e.p.slice(0, 200).map((p) => this.spelled(p, depth + 1)).join("");
+        if (this.lang === "py" && format?.k === "str" && /%s/.test(format.v) && values.length > 0) return this.fillIn(format.v, /%s/g, values.flatMap((v) => this.listItems(v) ?? [v]).map((v) => this.spelled(v, depth + 1)));
+        return this.short(e.p.slice(0, 200), (p) => this.spelled(p, depth + 1));
       }
       if (e.k === "call" && e.f.k === "attr" && e.f.p === "format") {
         const format = this.constant(e.f.o);
-        if (format !== undefined) return fillIn(format, /\{\w*\}/g, [...e.a, ...(e.kw ?? []).map(([, v]) => v)].map((v) => this.spelled(v, depth + 1)));
+        if (format !== undefined) return this.fillIn(format, /\{\w*\}/g, [...e.a, ...(e.kw ?? []).map(([, v]) => v)].map((v) => this.spelled(v, depth + 1)));
       }
       if (e.k === "name" && e.b?.values.length === 1 && (e.b.values[0].k === "cat" || e.b.values[0].k === "call") && !extendsItself(e.b.values[0], e.b)) {
         const inner = this.spelled(e.b.values[0], depth + 1);
@@ -2245,6 +2295,7 @@ class Flow {
     if (self === "process.execPath" || self === "process.argv0") return "node";
     if (self === "sys.executable") return "python";
     const texts = this.texts(e);
+    this.tooLong(TEXT_STEPS - this.stepsLeft);
     if (texts.length === 1 && !/^[\x01\x02]*$/.test(texts[0])) return texts[0];
     if (this.marks.length >= MARKS) return HOLE;
     this.marks.push(e);
@@ -2551,12 +2602,6 @@ function once<T>(read: (text: string, dir?: string) => T): (text: string, dir?: 
 const MARK = /^[\ue000-\ue0c8]/;
 const isMark = (path: string): boolean => path.length === 1 && MARK.test(path);
 const quoted = (word: string): string => (/[\s;&|<>()"']/.test(word) || word === "" ? `'${word.replaceAll("'", `'"'"'`)}'` : word);
-
-/** Puts values into the gaps of a format, in order. */
-function fillIn(format: string, gap: RegExp, values: string[]): string {
-  let i = 0;
-  return format.replace(gap, () => values[i++] ?? HOLE);
-}
 
 /** At most the directories in front are not known. */
 function isFixedName(path: string): boolean {

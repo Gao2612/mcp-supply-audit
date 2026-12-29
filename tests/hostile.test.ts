@@ -219,6 +219,33 @@ test("hundreds of files that each save and run files", async () => {
   assert.ok(Date.now() - start < 40_000);
 });
 
+test("commands put together from millions of parts are given up on, not waited for", async () => {
+  const start = Date.now();
+  const nested = (first: string, next: (name: string) => string, end: string) => `${HEAD}function run(c, ...a) { ${`const a1 = ${first};`}${times(7, (i) => `const a${i + 2} = ${next(`a${i + 1}`)};`)} ${end} }\nrun("ls", "x");`;
+  const often = (part: string, glue: string) => Array(100).fill(part).join(glue);
+  const reads = await Promise.all([
+    js(nested("c", (a) => often(a, "+"), "cp.execSync(a8);")),
+    js(nested("'ls '", (a) => often(a, "+"), "cp.execSync(a8);")),
+    js(nested("c", (a) => `\`${often(`\${${a}}`, " ")}\``, "cp.execSync(a8);")),
+    js(nested("[c, ...a]", (a) => `[c, ${often(`...${a}`, ",")}]`, "cp.spawnSync(a8[0], a8.slice(1));")),
+    js(nested("[c]", (a) => `[${often(a, ",")}]`, "cp.spawnSync(c, a8);")),
+    scan({ "a.py": `import os\ndef run(c):\n    a1 = c\n${times(7, (i) => `    a${i + 2} = "${often("%s", " ")}" % (${often(`a${i + 1}`, ",")})`)}\n    os.system(a8)\nrun("ls")\n` }, { ecosystem: "pypi" })
+  ]);
+  // What was not read to the end gets no grade.
+  for (const [i, r] of reads.entries()) assert.deepEqual([i, r.unread.map((u) => u.reason), r.summary.grade], [i, ["timeout"], "N/A"]);
+  assert.ok(Date.now() - start < 40_000);
+});
+
+test("a command in many layers or from many callers is still read to the end", async () => {
+  const start = Date.now();
+  const layers = (from: string) => `${HEAD}function run(c) { const a1 = c + " ", a2 = a1 + "", a3 = "" + a2, a4 = a3 + a1.slice(0, 0); cp.execSync(a4); }\nrun("${from}");`;
+  const callers = (last: string) => `${HEAD}function a(c) { cp.execSync(c); }\nfunction b(c) { ${times(300, () => "a(c);")} }\nfunction d(c) { ${times(300, () => "b(c);")} }\n${times(300, (i) => `d("ls ${i}");`)}\nd("${last}");`;
+  const [run, look, runs, looks] = await Promise.all([js(layers(RUN)), js(layers("ls -l")), js(callers(RUN)), js(callers("ls -l"))]);
+  assert.deepEqual([run, look, runs, looks].map((r) => r.unread), [[], [], [], []]);
+  assert.deepEqual([run, look, runs, looks].map((r) => r.findings.length > 0), [true, false, true, false]);
+  assert.ok(Date.now() - start < 20_000);
+});
+
 test("many names are found as if they were looked for one by one", () => {
   const pick = random(7);
   const word = (n: number) => Array.from({ length: n }, () => "ab./\u0001"[pick(5)]).join("");
