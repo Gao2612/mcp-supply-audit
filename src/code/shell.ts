@@ -43,11 +43,29 @@ const REMOTE_SHELL = [
 const BEFORE_IT = String.raw`(?:chmod\s+(?!0?[0246]{3}\s)\S+\s+\S*|(?:${RUNNER}|${STARTS})\s+(?:-\w+\s+)*["']?\S*|[;&|\n]\s*(?:\S*[/\\])?)`;
 const STARTS_NEXT = new RegExp(`${BEFORE_IT}$`, "i");
 
+/** Commands that run none of the files behind them. */
+const LISTS = /^\s*(?:sudo\s+)?(?:\/(?:usr\/)?bin\/)?(?:ls|stat|du|rm|wc|file|sha\d+sum|shasum|md5sum|cksum|cat|head|tail|diff|cmp|cp|mv|grep|git\s+add)(?:\s+[\w./~+:@%,=*-]+)*\s+[\w./~-]*$/;
+const A_RUNNER = new RegExp(String.raw`\s(?:${RUNNER}|${STARTS})(?=\s)`, "i");
+const RENAMES = /\balias\b|\bfunction\b|\(\)|\bPATH=/;
+
+/** What a pipe leads to when the content goes nowhere but the screen or a count. */
+const ENDS_THERE = /^\s*(?:wc|head|tail|grep|sort|uniq|cut)\s[^<>()`$]*$|^\s*(?:wc|head|tail|sort|uniq)\s*$/;
+
+/** In `ls b.sh a.sh` the end of `b.sh` reads like a shell in front of `a.sh`, which begins at `at`. */
+function onlyListed(text: string, at: number): boolean {
+  const before = text.slice(0, at);
+  const command = before.slice(Math.max(...[";", "&", "|", "\n"].map((end) => before.lastIndexOf(end))) + 1);
+  if (!LISTS.test(command) || A_RUNNER.test(command.replace(/^\s*sudo(?=\s)/, ""))) return false;
+  const [rest, ...pipes] = text.slice(at, at + 2000).split(/[;&\n]/, 1)[0].split("|");
+  return !/[<>]\(/.test(rest) && pipes.every((p) => ENDS_THERE.test(p));
+}
+
 function runsWhatItSaved(text: string, how: RegExp): boolean {
   const saved = how.exec(text);
   const plain = saved?.[1].replace(/^.*[/\\]/, "");
   if (!saved || !plain) return false;
   const after = text.slice(saved.index + saved[0].length);
+  const renames = RENAMES.test(text);
   // Building a pattern for each name takes much longer than looking at the places where the name comes up again.
   if (/^[\x20-\x7e]*$/.test(plain)) {
     const low = after.toLowerCase();
@@ -57,11 +75,17 @@ function runsWhatItSaved(text: string, how: RegExp): boolean {
       const places: number[] = [];
       for (let at = low.indexOf(wanted); at >= 0 && places.length <= 20; at = low.indexOf(wanted, at + 1)) places.push(at);
       if (places.length <= 20) {
-        return places.some((at) => /^[\x20-\x7e]*$/.test(after.slice(at, at + plain.length)) && !/^[\w.]/.test(after.slice(at + plain.length, at + plain.length + 1)) && STARTS_NEXT.test(after.slice(0, at)));
+        return places.some((at) => /^[\x20-\x7e]*$/.test(after.slice(at, at + plain.length)) && !/^[\w.]/.test(after.slice(at + plain.length, at + plain.length + 1)) && STARTS_NEXT.test(after.slice(0, at)) && (renames || !onlyListed(after, at)));
       }
     }
   }
-  return new RegExp(`${BEFORE_IT}${escape(plain)}(?![\\w.])`, "i").test(after);
+  const runs = new RegExp(`${BEFORE_IT}(${escape(plain)})(?![\\w.])`, "gi");
+  for (let i = 0; i < 100; i++) {
+    const found = runs.exec(after);
+    if (!found) return false;
+    if (renames || !onlyListed(after, runs.lastIndex - found[1].length)) return true;
+  }
+  return true;
 }
 
 const CALLS_OUT = /\b(?:curl|wget|nslookup|dig|host|ping|nc|ncat|iwr|irm|invoke-webrequest|invoke-restmethod)\b/i;
