@@ -38,7 +38,8 @@ class Lowering {
     const lowered = [...defaults, ...body()];
     this.blocks.pop();
     this.frames.pop();
-    return { k: "func", name, params: targets, vars: frame.vars, body: lowered, at };
+    const rest = params.findIndex((p) => p.dotDotDotToken !== undefined);
+    return { k: "func", name, params: targets, vars: frame.vars, body: lowered, at, ...(rest >= 0 ? { rest } : {}) };
   }
 
   private block(at: number, body: () => Expr[]): Expr {
@@ -381,7 +382,8 @@ class Lowering {
       return { k: "obj", p, at };
     }
     if (ts.isArrayLiteralExpression(node)) {
-      return { k: "many", list: true, p: node.elements.map((e) => (ts.isOmittedExpression(e) ? NOTHING : this.expr(e))), at };
+      const spread = node.elements.flatMap((e, i) => (ts.isSpreadElement(e) ? [i] : []));
+      return { k: "many", list: true, p: node.elements.map((e) => (ts.isOmittedExpression(e) ? NOTHING : this.expr(e))), at, ...(spread.length > 0 ? { spread } : {}) };
     }
     if (
       ts.isParenthesizedExpression(node) ||
