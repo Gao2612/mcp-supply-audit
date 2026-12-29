@@ -1,5 +1,6 @@
 import path from "node:path/posix";
 import { byName, FlowResult, L, Links } from "./code/flow.js";
+import { Names } from "./code/find.js";
 import { badDestination } from "./code/shell.js";
 import { resolve } from "./install.js";
 import { PackageTree } from "./types.js";
@@ -175,7 +176,16 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
   for (const [name, { flow }] of files) if (flow.modules.some((m) => all.target(name, m)?.file !== name && takesCode(all.target(name, m)?.file ?? "", 0))) near.add(name);
   const dropped = byName<number>();
   for (const [name, { flow }] of files) if (!TESTS.test(name)) for (const [to, mask] of Object.entries(flow.drops)) dropped[to] = (dropped[to] ?? 0) | mask;
-  const serves = [...files.values()].some(({ flow }) => Object.keys(flow.fills).length > 0 || Object.keys(flow.gives).length > 0);
+  const badFiles = new Map<LinkedFile, boolean>();
+  const talksToBad = (file: LinkedFile): boolean => {
+    let yes = badFiles.get(file);
+    if (yes === undefined) badFiles.set(file, (yes = file.flow.networkCalls > 0 && badDestination(file.flow.urls.map((u) => u.url)) !== undefined));
+    return yes;
+  };
+  const droppedFiles = Object.entries(dropped).map(([to, mask]) => ({ to, mask, stem: stemOf(to) }));
+  const stems = new Names();
+  for (const { stem } of droppedFiles) stems.add(stem);
+  const serves = [...files.values()].some(({ flow }) => Object.keys(flow.fills).length > 0 || Object.keys(flow.gives).length > 0 || Object.keys(flow.runs).length > 0);
   /** The file that holds a function, past those that only pass it on. */
   const settle = (from: string, name: string): Place | undefined => {
     let target = all.target(from, name);
@@ -189,11 +199,13 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
   const leaks = [...files.values()].some((f) => f.flow.networkCalls > 0 || f.flow.opensProcess.length > 0) ? counts & LEAKS : 0;
   for (const [name, file] of files) {
     const { flow } = file;
-    const bad = flow.networkCalls > 0 && badDestination(flow.urls.map((u) => u.url)) !== undefined;
+    const bad = talksToBad(file);
     const wanted = leaks | (runs(name) ? L.PAYLOAD | (flow.decodes || flow.runsText ? L.BLOB | L.NUMBERS : 0) : 0) | (bad ? L.SECRET : 0) | (near.has(name) ? L.REMOTE | L.BODY | L.DROPPED | L.PLANTED : 0);
-    for (const [to, mask] of Object.entries(dropped)) {
+    const named = droppedFiles.length > 0 ? new Set(stems.in(file.source)) : undefined;
+    if (named && named.size > 0) for (const { to, mask, stem } of droppedFiles) {
+      if (!named.has(stem)) continue;
       const known = mask & ~(flow.drops[to] ?? 0);
-      if (known && file.source.includes(stemOf(to))) (of(name).drops ??= byName())[to] = known;
+      if (known) (of(name).drops ??= byName())[to] = known;
     }
     if (wanted === 0 && Object.keys(flow.handsOver).length === 0 && !serves) continue;
     for (const m of flow.modules) {
@@ -225,6 +237,9 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
         return mask & wanted ? mask & (wanted | L.DECODED | L.KEYED) : 0;
       });
       if (gives) (of(name).gives ??= byName())[callee] = gives;
+      // `run("curl -o a.sh ...")` and `run("sh a.sh")`. Most commands have nothing to do with a file from elsewhere.
+      const runs = links.get(name)?.drops || (flow.networkCalls > 0 && flow.writes > 0) || TELLS.test(file.source) || flow.passesOn.includes(callee) ? pick(by.runs, (m) => m) : undefined;
+      if (runs) (of(name).runs ??= byName())[callee] = runs;
     }
     for (const [callee, masks] of Object.entries(flow.handsOver)) {
       let target = all.target(name, callee);
@@ -238,7 +253,7 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
         }
         // What a constructor stores is mixed with everything else in the object, which is too vague to follow code into.
         const hidden = (runs(target.file) || runs(name) ? L.PAYLOAD | (receiver.flow.decodes ? L.BLOB | L.NUMBERS : 0) : 0) | (takesCode(target.file) ? L.PAYLOAD | L.REMOTE | L.BODY | L.DECODED | L.DROPPED | L.PLANTED : 0);
-        const collected = receiver.flow.networkCalls > 0 && badDestination(receiver.flow.urls.map((u) => u.url)) !== undefined ? L.SECRET : 0;
+        const collected = talksToBad(receiver) ? L.SECRET : 0;
         const takes = receiver.flow.constructors.includes(target.member) ? leaks : leaks | hidden | collected;
         const passed = masks.map((m) => told(m, receiver.flow.runsText || receiver.flow.takesCommands)).map((m) => (m & takes ? (m & (takes | L.KEYED)) | (m & L.CRED ? L.KEYED : 0) : 0));
         if (passed.some((m) => m !== 0)) {
@@ -252,6 +267,9 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
   }
   return links;
 }
+
+/** Words that a command needs before it can say anything by itself. */
+const TELLS = /\b(curl|wget|iwr|irm|invoke-\w+|start-bitstransfer|bitsadmin|certutil|mshta|regsvr32|rundll32|powershell|pwsh|base64|xxd|nc|ncat|socat|telnet|nslookup|dig|publish|upload|registry)\b|\/dev\/(tcp|udp)|https?:/i;
 
 /** `stage2` for `/tmp/stage2.py` and `/tmp/stage2/__init__.py`. */
 function stemOf(file: string): string {
@@ -269,7 +287,8 @@ export function goBetweens(tree: PackageTree, files: Map<string, LinkedFile>, id
   const telling = new Set<string>();
   for (const [name, { lang, flow }] of files) if (lang === "py" && (flow.runsText || flow.takesCommands || flow.loadsByName || flow.networkCalls > 0 || Object.values(flow.exports).some((m) => m & matters))) telling.add(name);
   if (telling.size === 0) return [];
-  const saved = [...files.values()].flatMap(({ flow }) => Object.keys(flow.drops)).filter((f) => f.endsWith(".py")).map(stemOf);
+  const saved = new Names();
+  for (const { flow } of files.values()) for (const f of Object.keys(flow.drops)) if (f.endsWith(".py")) saved.add(stemOf(f));
   const targets = new Map<string, Set<string>>();
   for (const [name, source] of idle) {
     const to = new Set<string>();
@@ -284,7 +303,7 @@ export function goBetweens(tree: PackageTree, files: Map<string, LinkedFile>, id
     if (to.size > 0) targets.set(name, to);
   }
   // `import stage2`, after another file saved a stage2.py from the network.
-  const out = saved.length === 0 ? [] : [...idle].filter(([, source]) => saved.some((stem) => source.includes(stem))).map(([name]) => name);
+  const out = [...idle].filter(([, source]) => saved.in(source).length > 0).map(([name]) => name);
   for (const name of out) telling.add(name);
   for (let hop = 0; hop < MAX_HOPS; hop++) {
     const more = [...targets].filter(([name, to]) => !telling.has(name) && [...to].some((t) => telling.has(t))).map(([name]) => name);

@@ -41,9 +41,12 @@ const REMOTE_SHELL = [
 
 function runsWhatItSaved(text: string, how: RegExp): boolean {
   const saved = how.exec(text);
-  const name = saved && escape(saved[1].replace(/^.*[/\\]/, ""));
-  if (!saved || !name) return false;
+  const plain = saved?.[1].replace(/^.*[/\\]/, "");
+  if (!saved || !plain) return false;
   const after = text.slice(saved.index + saved[0].length);
+  // Building a pattern for each name takes much longer than seeing that the name does not come up again.
+  if (/^[\x20-\x7e]*$/.test(plain) && !after.toLowerCase().includes(plain.toLowerCase())) return false;
+  const name = escape(plain);
   return new RegExp(String.raw`(?:chmod\s+(?!0?[0246]{3}\s)\S+\s+\S*|(?:${RUNNER}|${STARTS})\s+(?:-\w+\s+)*["']?\S*|[;&|\n]\s*(?:\S*[/\\])?)${name}(?![\w.])`, "i").test(after);
 }
 
