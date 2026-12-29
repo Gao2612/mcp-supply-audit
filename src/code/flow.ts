@@ -105,8 +105,12 @@ export interface FlowResult {
   fills: Record<string, Record<string, number>>;
   /** What exported functions call the callbacks with that they are given. */
   gives: Record<string, Record<string, number>>;
+  /** Which parameters exported functions run as a command, by place and by name. */
+  runs: Record<string, Record<string, number>>;
   /** Functions of other modules that are called with an argument. */
   callsOut: string[];
+  /** Those among them that get a parameter of a function here as it is. */
+  passesOn: string[];
   /** Exported functions that are constructors. */
   constructors: string[];
 }
@@ -124,6 +128,8 @@ export interface Links {
   /** `fills` and `gives` of functions from other files, by the name used here. */
   fills?: Record<string, Record<string, number>>;
   gives?: Record<string, Record<string, number>>;
+  /** `runs` of functions from other files, by the name used here. */
+  runs?: Record<string, Record<string, number>>;
 }
 
 const EVAL: Record<Lang, RegExp> = {
@@ -253,6 +259,7 @@ class Flow {
   private takesCommands = false;
   private loadsByName = false;
   private readonly callsOut = new Set<string>();
+  private readonly passesOn = new Set<string>();
   /** Variables that name a file this code writes, and what goes into it. */
   private readonly written = new Map<Binding, number>();
   /** Has a packed text long enough for a program. A few bytes that ask the processor what it can do are not one. */
@@ -299,10 +306,12 @@ class Flow {
     let settled = false;
     for (let pass = 0; pass < 200 && !settled && Date.now() < deadline; pass++) {
       this.changed = false;
+      this.joined = 0;
       this.visitFunc(this.program);
       settled = !this.changed;
     }
     this.reporting = true;
+    this.joined = 0;
     this.net = 0;
     this.writes = 0;
     this.visitFunc(this.program);
@@ -327,7 +336,9 @@ class Flow {
       drops: this.dropped(),
       fills: this.byParameter(exported.functions, this.written, L.DROPPED | L.PLANTED),
       gives: this.byParameter(exported.functions, this.passed, TRAVELS),
+      runs: this.byParameter(exported.functions, new Map([...this.asked].map((b) => [b, 1])), 1),
       callsOut: [...this.callsOut],
+      passesOn: [...this.passesOn],
       constructors: [...this.constructors]
     };
   }
@@ -1084,7 +1095,7 @@ class Flow {
         // Walking the environment object means every value gets read.
         if (mask & L.ENV) mask = (mask & ~L.ENV) | L.KEY;
         this.assign(e.t, { k: "drop", p: [], at: e.at }, mask & ~HANDLES);
-        if (e.t.k === "name" && e.t.b && this.asked.has(e.t.b)) this.give(e.t.b, this.listItems(e.v) ?? []);
+        if (e.t.k === "name" && e.t.b && this.asked.has(e.t.b)) this.giveEach(e.t.b, e.v);
         return 0;
       }
       case "ret": {
@@ -1284,7 +1295,7 @@ class Flow {
     this.sinks(e, c, method, on, masks, every);
 
     if (receiver && this.asked.size > 0 && /^(forEach|map)$/.test(method) && e.a[0]) {
-      for (const fn of this.localFunctions(e.a[0])) if (fn.paramBindings?.[0] && this.asked.has(fn.paramBindings[0])) this.give(fn.paramBindings[0], this.listItems(receiver) ?? []);
+      for (const fn of this.localFunctions(e.a[0])) if (fn.paramBindings?.[0] && this.asked.has(fn.paramBindings[0])) this.giveEach(fn.paramBindings[0], receiver);
     }
 
     let result: number;
@@ -1301,7 +1312,12 @@ class Flow {
           const saved = this.written.get(b);
           const path = e.a[i] ?? e.kw?.find(([key]) => key === b.id)?.[1];
           if (saved && path) this.label(path, saved);
-          if (path && this.asked.has(b)) this.give(b, [path]);
+          if (path && this.asked.has(b)) {
+            this.give(b, [path]);
+            // `run("sh", ["a.sh"])` takes its command in two parts. The call inside `run` only shows their names.
+            const rest = e.a.slice(i + 1);
+            this.handed({ ...e, a: [path, ...rest] }, rest[0] !== undefined && this.listItems(rest[0]) !== undefined);
+          }
         });
         result |= fn.ret ?? 0;
       }
@@ -1333,14 +1349,39 @@ class Flow {
   }
   private readonly passed = new Map<Binding, number>();
 
-  /** A function of another file may save to the path it gets here, or call back with what it fetched. */
+  /** A function of another file may save to the path it gets here, call back with what it fetched, or run the command it is handed. */
   private toOthers(e: CallExpr, c: string): void {
-    if (this.reporting && this.callsOut.size < 3000) this.callsOut.add(c);
+    if (this.reporting && this.callsOut.size < 3000) {
+      this.callsOut.add(c);
+      if (e.a.some((a) => a.k === "name" && a.b && !a.b.global && a.b.values.length === 0)) this.passesOn.add(c);
+    }
     const fills = this.links?.fills;
     const gives = this.links?.gives;
     const here = [...e.a.map((x, i): [string, Expr] => [String(i), x]), ...(e.kw ?? []).flatMap(([key, x]): [string, Expr][] => (key === null ? [] : [[key, x]]))];
     if (fills && Object.hasOwn(fills, c)) for (const [key, x] of here) if (Object.hasOwn(fills[c], key)) this.label(x, fills[c][key]);
     if (gives && Object.hasOwn(gives, c)) for (const [key, x] of here) if (Object.hasOwn(gives[c], key)) for (const cb of this.localFunctions(x)) for (const p of cb.paramBindings ?? []) this.add(p, gives[c][key]);
+    const runs = this.links?.runs;
+    if (runs && Object.hasOwn(runs, c)) here.forEach(([key, x], i) => {
+      if (!Object.hasOwn(runs[c], key)) return;
+      this.handed({ ...e, a: [x, ...e.a.slice(i + 1)] }, true);
+    });
+  }
+
+  /** `run("curl ... | sh")`, where `run` starts the command it gets. The command is written here, so this is the place to report. */
+  private handed(e: CallExpr, files: boolean): void {
+    if (files) this.savesByCommand(e);
+    if (!this.reporting) return;
+    const [command] = e.a;
+    const signs = new Map<string, ShellSign>();
+    // A parameter that is handed on was given its command somewhere else.
+    if (!this.startsWithParameter(command)) for (const t of this.commandForms(e)) for (const s of this.shellSigns(t.replace(ANY_HOLE, "X"))) signs.set(s.kind, s);
+    const runs = files && this.runsFetched(e);
+    if (runs || signs.size > 0) this.emit({ kind: "exec", at: command.at, sink: "a command", mask: runs ? L.DROPPED : 0, signs: [...signs.values()], steered: false, encoded: false, shell: true });
+  }
+
+  private startsWithParameter(e: Expr): boolean {
+    const first = e.k === "cat" ? e.p.find((p) => p.k !== "str" || p.v !== "") : e;
+    return first?.k === "name" && first.b !== undefined && !first.b.global && first.b.values.length === 0;
   }
 
   /** Labels of the value that a call to something outside this file returns. */
@@ -1984,14 +2025,18 @@ class Flow {
         const at = items.findIndex((x) => /^(-[a-zA-Z]*[oO]|--output|--output-document)$/.test(this.constant(x) ?? ""));
         if (at > 0 && items[at + 1]) this.keep(items[at + 1], L.REMOTE);
       }
-      for (const { saves, moves } of this.fileUses(e)) {
-        for (const path of saves) this.fetch(path, L.FETCHED);
-        for (const [from, to] of moves) this.fetch(to, this.fetched(from));
-      }
+      this.savesByCommand(e);
       for (const t of this.commandTexts(e)) {
         const words = t.split(/[\s"';|&]+/);
         if (/^(cp|mv|tar|zip|7z|rar)$/.test(words[0]) && words.some((w) => credentialKind(w) !== undefined)) for (const w of words.slice(1)) if (/[./]/.test(w) && !w.startsWith("-")) this.storeAt(w, L.CRED_PATH);
       }
+    }
+  }
+
+  private savesByCommand(e: CallExpr): void {
+    for (const { saves, moves } of this.fileUses(e)) {
+      for (const path of saves) this.fetch(path, L.FETCHED);
+      for (const [from, to] of moves) this.fetch(to, this.fetched(from));
     }
   }
 
@@ -2013,6 +2058,14 @@ class Flow {
       this.changed = true;
     }
   }
+  /** Commands put together in this pass from what a helper gets and what it adds. */
+  private joined = 0;
+
+  private giveEach(b: Binding, list: Expr): void {
+    const commands = this.listItems(list) ?? [];
+    this.give(b, commands);
+    for (const c of commands) this.handed({ k: "call", f: list, a: [c], at: c.at }, false);
+  }
   private readonly given = new Map<Binding, Set<Expr>>();
   /** Names without a value of their own that are run as a command. */
   private readonly asked = new Set<Binding>();
@@ -2020,13 +2073,16 @@ class Flow {
   private commandForms(e: CallExpr, depth = 0): string[] {
     const first = e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1];
     if (!first) return [];
-    if (first.k === "name" && first.b && !first.b.global && first.b.values.length === 0 && depth < 4) {
-      if (!this.asked.has(first.b)) {
-        this.asked.add(first.b);
+    if (depth < 4 && this.startsWithParameter(first)) {
+      // `${command} 2>&1` runs the command it starts with.
+      const at = first.k === "cat" ? first.p.findIndex((p) => p.k === "name") : 0;
+      const { b } = (first.k === "cat" ? first.p[at] : first) as NameExpr & { b: Binding };
+      if (!this.asked.has(b)) {
+        this.asked.add(b);
         this.changed = true;
       }
-      const given = this.given.get(first.b);
-      if (given && given.size > 0) return [...given].flatMap((x) => this.commandForms({ ...e, a: [x, ...e.a.slice(1)] }, depth + 1));
+      const given = this.given.get(b);
+      if (given && given.size > 0 && (first.k === "name" || (this.joined += given.size) < MAX_JOINED)) return [...given].flatMap((x) => this.commandForms({ ...e, a: [first.k === "cat" ? { ...first, p: [x, ...first.p.slice(at + 1)] } : x, ...e.a.slice(1)] }, depth + 1));
     }
     const list = this.listItems(first) ?? (e.a[1] && this.listItems(e.a[1]) ? [first, ...(this.listItems(e.a[1]) as Expr[])] : undefined);
     if (depth === 0) this.marks = [];
@@ -2341,6 +2397,9 @@ function fileKey(path: string, exact = false): string | undefined {
   return key.length >= 3 && key.length < 1000 && (exact ? /[\w.-]$/ : /[\w.-]{2,}$/).test(key) && !/^[\u0001\u0002]+$/.test(key) ? key : undefined;
 }
 
+/** Everything that stands for a value that is not known. */
+const ANY_HOLE = /[\u0001\u0002\ue000-\ue0c8]/g;
+const MAX_JOINED = 100_000;
 const programName = (path: string): string => path.replace(/^.*[/\\]|\.exe$/gi, "");
 
 /** Remembers the answers for texts of the usual length. */

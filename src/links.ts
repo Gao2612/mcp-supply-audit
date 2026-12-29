@@ -185,7 +185,7 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
   const droppedFiles = Object.entries(dropped).map(([to, mask]) => ({ to, mask, stem: stemOf(to) }));
   const stems = new Names();
   for (const { stem } of droppedFiles) stems.add(stem);
-  const serves = [...files.values()].some(({ flow }) => Object.keys(flow.fills).length > 0 || Object.keys(flow.gives).length > 0);
+  const serves = [...files.values()].some(({ flow }) => Object.keys(flow.fills).length > 0 || Object.keys(flow.gives).length > 0 || Object.keys(flow.runs).length > 0);
   /** The file that holds a function, past those that only pass it on. */
   const settle = (from: string, name: string): Place | undefined => {
     let target = all.target(from, name);
@@ -237,6 +237,9 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
         return mask & wanted ? mask & (wanted | L.DECODED | L.KEYED) : 0;
       });
       if (gives) (of(name).gives ??= byName())[callee] = gives;
+      // `run("curl -o a.sh ...")` and `run("sh a.sh")`. Most commands have nothing to do with a file from elsewhere.
+      const runs = links.get(name)?.drops || (flow.networkCalls > 0 && flow.writes > 0) || TELLS.test(file.source) || flow.passesOn.includes(callee) ? pick(by.runs, (m) => m) : undefined;
+      if (runs) (of(name).runs ??= byName())[callee] = runs;
     }
     for (const [callee, masks] of Object.entries(flow.handsOver)) {
       let target = all.target(name, callee);
@@ -264,6 +267,9 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
   }
   return links;
 }
+
+/** Words that a command needs before it can say anything by itself. */
+const TELLS = /\b(curl|wget|iwr|irm|invoke-\w+|start-bitstransfer|bitsadmin|certutil|mshta|regsvr32|rundll32|powershell|pwsh|base64|xxd|nc|ncat|socat|telnet|nslookup|dig|publish|upload|registry)\b|\/dev\/(tcp|udp)|https?:/i;
 
 /** `stage2` for `/tmp/stage2.py` and `/tmp/stage2/__init__.py`. */
 function stemOf(file: string): string {
