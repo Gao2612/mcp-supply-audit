@@ -94,7 +94,7 @@ There is no release yet, so the example follows `main`. Pin a commit if you use 
 
 - **It is not an antivirus.** There is no signature database and no sandbox. Use ClamAV or VirusTotal for known malware.
 - **It does not read dependencies.** The report says how many there are. Audit the ones you do not know.
-- **It follows data from file to file only a few steps.** A secret or payload that passes through a long chain of files can slip through, and so can a fixed command that one file hands to another to run.
+- **It follows data from file to file only a few steps.** A secret or payload that passes through a long chain of files can slip through, and so can a command that is taken apart in an unusual way before another function runs it.
 - **It reads very large files less strictly.** In a bundle of many libraries, two suspicious halves may have nothing to do with each other, so they count only when they stand close together.
 - **It does not know every kind of container.** Linux packages and disk images inside a package are neither opened nor listed.
 - **It does not read compiled code**, and it says so instead of giving a grade.
