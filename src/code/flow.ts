@@ -1,6 +1,7 @@
 import { Binding, CallExpr, Expr, FuncExpr, NameExpr, Target } from "./ir.js";
 import { credentialKind, HOSTED_CLIENT, isPublicIp, loginKind, SECRET_ENV, urlsIn } from "./places.js";
 import { FileUse, filesIn, FIRST_MARK, Look, lookOf, lookOfLine, MARKS } from "./commands.js";
+import { Names } from "./find.js";
 import { readShell, ShellSign } from "./shell.js";
 
 /** What is known about a value. Labels only ever get added, so the analysis settles. */
@@ -292,7 +293,7 @@ class Flow {
         fn.paramBindings?.forEach((b, i, all) => this.add(b, i === all.length - 1 ? given.slice(i).reduce((a, m) => a | m, 0) : (given[i] ?? 0)));
       }
     }
-    for (const [path, mask] of Object.entries(this.links?.drops ?? {})) this.stored.set(path, mask);
+    for (const [path, mask] of Object.entries(this.links?.drops ?? {})) this.remember(path, mask);
     // Labels travel one call further per pass, so code can be written to need many of them.
     const deadline = Date.now() + SETTLE_MS;
     let settled = false;
@@ -1753,7 +1754,12 @@ class Flow {
     // `from stage2 import go` names `stage2.go`.
     for (const file of [full, full.replace(/\/?[^/]*$/, "")]) {
       if (file === "") continue;
-      for (const [path, m] of this.stored) if (isFixedName(path) && (path === `${file}.py` || path.endsWith(`/${file}.py`) || path.endsWith(`/${file}/__init__.py`))) mask |= (m & (L.DROPPED | L.PLANTED)) | (m & L.FETCHED ? L.DROPPED : 0);
+      const last = file.replace(/^.*\//, "");
+      for (const path of [...(this.modulesStored.get(`${last}.py`) ?? []), ...(this.modulesStored.get(`${last}/__init__.py`) ?? [])]) {
+        if (!isFixedName(path) || !(path === `${file}.py` || path.endsWith(`/${file}.py`) || path.endsWith(`/${file}/__init__.py`))) continue;
+        const m = this.stored.get(path) ?? 0;
+        mask |= (m & (L.DROPPED | L.PLANTED)) | (m & L.FETCHED ? L.DROPPED : 0);
+      }
     }
     if (mask) this.emit({ kind: "load", at, mask });
   }
@@ -1807,10 +1813,14 @@ class Flow {
     }
   }
 
+  /** Every pass over the file comes past the same commands. */
+  private readonly shellSigns = once(readShell);
+  private readonly filesIn = once(filesIn);
+
   private execSink(e: CallExpr, c: string, every: number, masks: number[]): void {
     const texts = this.commandTexts(e);
     const signs = new Map<string, ShellSign>();
-    for (const t of texts) for (const s of readShell(t.replaceAll(HOLE, "X").replaceAll(RANDOM_HOLE, "X"))) signs.set(s.kind, s);
+    for (const t of texts) for (const s of this.shellSigns(t.replaceAll(HOLE, "X").replaceAll(RANDOM_HOLE, "X"))) signs.set(s.kind, s);
     // Whoever controls the first word of a command controls the command.
     const steered = texts.some((t) => t.startsWith(HOLE) || /^\s*(\S*\/)?((ba|z|da)?sh|cmd|powershell)(\.exe)?\s+(-c|\/c|-Command)\s+\u0001/i.test(t));
     if (steered) this.takesCommands = true;
@@ -1990,7 +2000,7 @@ class Flow {
     const forms = this.commandForms(e);
     if (forms.length === 0) return [];
     const where = [...(e.kw ?? []), ...e.a.flatMap((a) => (a.k === "obj" ? a.p : []))].find(([key]) => key === "cwd")?.[1];
-    return forms.map((t) => filesIn(t, where && this.texts(where)[0]));
+    return forms.map((t) => this.filesIn(t, where && this.texts(where)[0]));
   }
 
   /** Commands that reach a call as a parameter or as the variable of a loop: `run(c)` around `execSync(c)`. */
@@ -2094,8 +2104,8 @@ class Flow {
     }
     if (looks.length === 0 || looks.some((l) => l === undefined)) return undefined;
     // The program can itself be what was downloaded.
-    const names = texts.map((t) => t.trim().split(/[\s"']/)[0].replace(/^.*[/\\]|\.exe$/gi, ""));
-    for (const path of this.stored.keys()) if (names.includes(path.replace(/^.*[/\\]|\.exe$/gi, ""))) return undefined;
+    const names = texts.map((t) => t.trim().split(/[\s"']/)[0]).map(programName);
+    if (names.some((name) => this.programsStored.has(name))) return undefined;
     return looks.find((l) => l !== "reads") ?? "reads";
   }
 
@@ -2187,12 +2197,28 @@ class Flow {
     }
   }
 
+  private remember(path: string, mask: number): void {
+    if (!this.stored.has(path)) {
+      this.programsStored.add(programName(path));
+      const module = path.endsWith(".py") ? /([^/]+\/__init__|[^/]+)\.py$/.exec(path)?.[0] : undefined;
+      const same = module && this.modulesStored.get(module);
+      if (same) same.push(path);
+      else if (module) this.modulesStored.set(module, [path]);
+    }
+    this.stored.set(path, mask);
+    if (mask & (L.DROPPED | L.PLANTED)) this.pathsStored.add(path);
+  }
+  /** The same files by what they are looked up with. */
+  private readonly programsStored = new Set<string>();
+  private readonly modulesStored = new Map<string, string[]>();
+  private readonly pathsStored = new Names();
+
   private storeAt(path: string, mask: number): void {
     const key = fileKey(path, mask === L.FETCHED);
     if (key === undefined) return;
     const before = this.stored.get(key) ?? 0;
     if ((before | mask) !== before) {
-      this.stored.set(key, before | mask);
+      this.remember(key, before | mask);
       this.changed = true;
     }
   }
@@ -2213,7 +2239,7 @@ class Flow {
   /** Files written by this code that a command line mentions. */
   private namedFiles(texts: string[]): number {
     let mask = 0;
-    for (const [path, m] of this.stored) if (m & (L.DROPPED | L.PLANTED) && texts.some((t) => t.includes(path))) mask |= m & (L.DROPPED | L.PLANTED);
+    for (const t of texts) for (const path of this.pathsStored.in(t)) mask |= (this.stored.get(path) ?? 0) & (L.DROPPED | L.PLANTED);
     return mask;
   }
 
@@ -2313,6 +2339,21 @@ function simplePattern(re: string | undefined): string | undefined {
 function fileKey(path: string, exact = false): string | undefined {
   const key = path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
   return key.length >= 3 && key.length < 1000 && (exact ? /[\w.-]$/ : /[\w.-]{2,}$/).test(key) && !/^[\u0001\u0002]+$/.test(key) ? key : undefined;
+}
+
+const programName = (path: string): string => path.replace(/^.*[/\\]|\.exe$/gi, "");
+
+/** Remembers the answers for texts of the usual length. */
+function once<T>(read: (text: string, dir?: string) => T): (text: string, dir?: string) => T {
+  const known = new Map<string, T>();
+  return (text, dir) => {
+    if (text.length > 1000 || known.size > 20_000) return read(text, dir);
+    // With its length in front, a directory cannot be confused with the start of a text that was put together to look like one.
+    const key = dir === undefined ? `-${text}` : `${dir.length}:${dir}${text}`;
+    let answer = known.get(key);
+    if (answer === undefined) known.set(key, (answer = read(text, dir)));
+    return answer;
+  };
 }
 
 const MARK = /^[\ue000-\ue0c8]/;

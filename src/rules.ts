@@ -59,6 +59,25 @@ export interface CodeContext {
 
 const NEAR = 3000;
 
+interface Addresses {
+  urls: string[];
+  /** The first bad one, if any. */
+  bad: string | undefined;
+  /** One of them is where programs are published. */
+  binaries: boolean;
+}
+const addresses = new WeakMap<FlowResult, Addresses>();
+
+/** What a file's addresses say is the same for each finding in it. */
+function addressesOf(flow: FlowResult): Addresses {
+  let known = addresses.get(flow);
+  if (!known) {
+    const urls = flow.urls.map((u) => u.url);
+    addresses.set(flow, (known = { urls, bad: badDestination(urls), binaries: urls.some(isBinaryHost) }));
+  }
+  return known;
+}
+
 /**
  * In a bundle of many libraries, two things in the same file can be strangers to
  * each other. Code that stands next to a network call is not: padding a file
@@ -249,13 +268,12 @@ export function flowHits(flow: FlowResult, context: CodeContext): Hit[] {
   const hits: Hit[] = [];
   const install = context.install !== undefined;
   const when = context.startup ? "every time Python starts" : install ? "at install time" : undefined;
-  const written = flow.urls.map((u) => u.url);
   const add = (h: Hit) => hits.push(h);
 
   for (const e of flow.events) {
     switch (e.kind) {
       case "eval":
-        add(evalHit(e, when, written, inBundle(context)));
+        add(evalHit(e, when, flow, inBundle(context)));
         break;
       case "exec":
         execHits(e, flow, context, when).forEach(add);
@@ -401,7 +419,7 @@ function ipHit(host: string, at: number): Hit {
   };
 }
 
-function evalHit(e: Extract<FlowEvent, { kind: "eval" }>, when: string | undefined, urls: string[], bundle: boolean): Hit {
+function evalHit(e: Extract<FlowEvent, { kind: "eval" }>, when: string | undefined, flow: FlowResult, bundle: boolean): Hit {
   const remote = (e.mask & L.REMOTE) !== 0;
   const decoded = (e.mask & L.DECODED) !== 0;
   const packed = (e.mask & L.PAYLOAD) !== 0;
@@ -409,7 +427,7 @@ function evalHit(e: Extract<FlowEvent, { kind: "eval" }>, when: string | undefin
     return {
       rule: "SA-002",
       // In a large bundle, decoding is likely to belong to some other library in it.
-      level: when || (decoded && !bundle) || badDestination(urls) ? "critical" : "high",
+      level: when || (decoded && !bundle) || addressesOf(flow).bad ? "critical" : "high",
       title: "Runs code it gets from the network",
       at: e.at,
       message: `Passes ${decoded ? "decoded " : ""}data from a network response to ${e.sink}${when ? `, ${when}` : ""}.`,
@@ -443,7 +461,6 @@ function plantedHit(at: number, when: string | undefined): Hit {
 
 function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, context: CodeContext, when: string | undefined): Hit[] {
   const hits = shellHits(e.signs, e.at, context.install ? "install" : "code");
-  const urls = flow.urls.map((u) => u.url);
   if (e.mask & L.PAYLOAD && (e.steered || e.encoded)) {
     hits.push({
       rule: "SA-002",
@@ -457,8 +474,8 @@ function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, con
   } else if (e.mask & L.PLANTED) {
     hits.push(plantedHit(e.at, when));
   } else if (e.mask & L.DROPPED) {
-    const bad = badDestination(urls);
-    const expected = urls.some(isBinaryHost) && !bad;
+    const { bad, binaries } = addressesOf(flow);
+    const expected = binaries && !bad;
     hits.push({
       rule: "SA-001",
       level: bad ? "critical" : expected ? "notice" : when ? "high" : "medium",
@@ -516,7 +533,7 @@ function installDownload(flow: FlowResult, context: CodeContext, when: string): 
 function sendHit(e: Extract<FlowEvent, { kind: "send" }>, flow: FlowResult, context: CodeContext, when: string | undefined): Hit | undefined {
   const local = e.to.length > 0 && e.to.every((t) => /^([a-z]+:\/\/)?(localhost|127\.|\[?::1|0\.0\.0\.0)/i.test(t));
   if (local) return undefined;
-  const bad = badDestination(e.to) ?? (e.to.every((t) => !/[a-z0-9]\.[a-z]/i.test(t)) ? badDestination(flow.urls.map((u) => u.url)) : undefined);
+  const bad = badDestination(e.to) ?? (e.to.every((t) => !/[a-z0-9]\.[a-z]/i.test(t)) ? addressesOf(flow).bad : undefined);
   const dns = /^(dns|socket\.get)|^(nslookup|dig)/.test(e.sink);
   const host = e.to.map((t) => hostOf(t)).find((h) => h !== undefined && /^[\w.-]+$/.test(h));
   const place = e.through ? `whoever holds the account it uses with ${e.through}` : (bad ?? host ?? "an address the scan could not work out");
