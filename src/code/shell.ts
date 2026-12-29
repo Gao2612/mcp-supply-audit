@@ -44,7 +44,7 @@ function runsWhatItSaved(text: string, how: RegExp): boolean {
   const name = saved && escape(saved[1].replace(/^.*[/\\]/, ""));
   if (!saved || !name) return false;
   const after = text.slice(saved.index + saved[0].length);
-  return new RegExp(String.raw`(?:chmod\s+\S+\s+\S*|(?:${RUNNER}|${STARTS})\s+(?:-\w+\s+)*["']?\S*|[;&|\n]\s*(?:\S*[/\\])?)${name}(?![\w.])`, "i").test(after);
+  return new RegExp(String.raw`(?:chmod\s+(?!0?[0246]{3}\s)\S+\s+\S*|(?:${RUNNER}|${STARTS})\s+(?:-\w+\s+)*["']?\S*|[;&|\n]\s*(?:\S*[/\\])?)${name}(?![\w.])`, "i").test(after);
 }
 
 const CALLS_OUT = /\b(?:curl|wget|nslookup|dig|host|ping|nc|ncat|iwr|irm|invoke-webrequest|invoke-restmethod)\b/i;

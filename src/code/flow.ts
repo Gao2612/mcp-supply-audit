@@ -1,5 +1,6 @@
 import { Binding, CallExpr, Expr, FuncExpr, NameExpr, Target } from "./ir.js";
 import { credentialKind, HOSTED_CLIENT, isPublicIp, loginKind, SECRET_ENV, urlsIn } from "./places.js";
+import { FileUse, filesIn, FIRST_MARK, Look, lookOf, lookOfLine, MARKS } from "./commands.js";
 import { readShell, ShellSign } from "./shell.js";
 
 /** What is known about a value. Labels only ever get added, so the analysis settles. */
@@ -41,7 +42,9 @@ export const L = {
   /** A shell or interpreter that was started without a script, and runs what it is handed on standard input. */
   LISTENS: 1 << 23,
   /** With REMOTE: something that was sent, and not just an address that was looked up or whether a port answered. */
-  BODY: 1 << 24
+  BODY: 1 << 24,
+  /** A file that a command line saved from the network. Only commands that run it count, since most of what `curl -o` saves is data. */
+  FETCHED: 1 << 25
 } as const;
 
 /** Labels that describe a live object and do not survive being passed through a function. */
@@ -50,7 +53,7 @@ const HANDLES = L.ENV | L.CONN | L.SOCKET | L.SHELL | L.LISTENS;
 export type FlowEvent =
   | { kind: "eval"; at: number; sink: string; mask: number }
   /** `steered`: the first word is not fixed. `shell`: a shell reads the text. `encoded`: the text is known, but only after decoding it. */
-  | { kind: "exec"; at: number; sink: string; mask: number; signs: ShellSign[]; steered: boolean; shell: boolean; encoded: boolean }
+  | { kind: "exec"; at: number; sink: string; mask: number; signs: ShellSign[]; steered: boolean; shell: boolean; encoded: boolean; /** All it does with a downloaded file. */ look?: Look }
   /** `url` when the code is loaded from an address directly. */
   | { kind: "load"; at: number; mask: number; url?: string }
   /** Code handed to another interpreter, as in `python -c "..."`. */
@@ -149,9 +152,7 @@ const WRITE: Record<Lang, RegExp> = {
 const LOOKS_UP = /^(socket\.get(hostbyname|addrinfo)|dns\.(promises\.)?lookup)$/;
 const COPY = /^(fs\.(copyFile|copyFileSync|cp|cpSync)|shutil\.(copy|copy2|copyfile))$/;
 /** Programs that look at a file, or sign it, and do not run it. */
-const INSPECTS = /^(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum)\s[^;&|<>`$\n]*$/;
-/** The command that saves a file does not run it. */
-const FETCHES = /^(\S*\/)?(curl|wget)\s[^;&|<>`$\n]*$/;
+const INSPECTS = /^(?!.*--plugin)(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum)\s[^;&|<>`$\n]*$/;
 /** The same file under another name afterwards. */
 const MOVES = /^(fs\.(copyFile|cp|rename)(Sync)?|shutil\.(copy|copy2|copyfile|copytree|move)|os\.(rename|replace))$/;
 const REQUIRES = /(^|\.)(require|_load)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/;
@@ -398,7 +399,7 @@ class Flow {
   private dropped(): Record<string, number> {
     const out = byName<number>();
     for (const [path, m] of this.stored) {
-      const mask = m & (L.DROPPED | L.PLANTED) & ~(this.links?.drops?.[path] ?? 0);
+      const mask = m & (L.DROPPED | L.PLANTED | L.FETCHED) & ~(this.links?.drops?.[path] ?? 0);
       // `index.js` is another place in every file. A script with a fixed name in a directory that is worked out can well be the same.
       if (mask && path.includes("/") && (/\.(py|[cm]?js|sh|ps1)$/.test(path) ? isFixedName(path) : !/[\x01\x02]/.test(path))) out[path] = mask;
     }
@@ -1082,6 +1083,7 @@ class Flow {
         // Walking the environment object means every value gets read.
         if (mask & L.ENV) mask = (mask & ~L.ENV) | L.KEY;
         this.assign(e.t, { k: "drop", p: [], at: e.at }, mask & ~HANDLES);
+        if (e.t.k === "name" && e.t.b && this.asked.has(e.t.b)) this.give(e.t.b, this.listItems(e.v) ?? []);
         return 0;
       }
       case "ret": {
@@ -1271,7 +1273,7 @@ class Flow {
       if (!how.test(c) || !e.a[i]) continue;
       const file = this.fileLabels(e.a[i], masks[i]);
       if (this.constant(e.a[i]) === undefined) this.loadsByName = true;
-      if (file & (L.DROPPED | L.PLANTED | L.REMOTE)) this.emit({ kind: "load", at: e.at, mask: file });
+      if (file & (L.DROPPED | L.PLANTED | L.REMOTE | L.FETCHED)) this.emit({ kind: "load", at: e.at, mask: file | (file & L.FETCHED ? L.DROPPED : 0) });
     }
     if (e.a.length + named.length > 0 && c !== "" && this.isElsewhere(e.f)) this.toOthers(e, c);
     const also = this.later(e, c, method);
@@ -1279,6 +1281,10 @@ class Flow {
 
     const local = this.localFunctions(e.f);
     this.sinks(e, c, method, on, masks, every);
+
+    if (receiver && this.asked.size > 0 && /^(forEach|map)$/.test(method) && e.a[0]) {
+      for (const fn of this.localFunctions(e.a[0])) if (fn.paramBindings?.[0] && this.asked.has(fn.paramBindings[0])) this.give(fn.paramBindings[0], this.listItems(receiver) ?? []);
+    }
 
     let result: number;
     if (method === "sent" && receiver && e.a.length === 0 && this.resumed(receiver, method)) return this.resumed(receiver, method);
@@ -1294,6 +1300,7 @@ class Flow {
           const saved = this.written.get(b);
           const path = e.a[i] ?? e.kw?.find(([key]) => key === b.id)?.[1];
           if (saved && path) this.label(path, saved);
+          if (path && this.asked.has(b)) this.give(b, [path]);
         });
         result |= fn.ret ?? 0;
       }
@@ -1366,7 +1373,7 @@ class Flow {
       if (this.writesTo(e, c)) return path & (L.SELF_PATH | L.DROPPED);
       let mask = every & (L.REMOTE | L.BODY | L.RANDOM);
       // What was saved a moment ago is still what it was.
-      if (path & L.DROPPED) mask |= L.REMOTE | L.BODY;
+      if (path & (L.DROPPED | L.FETCHED)) mask |= L.REMOTE | L.BODY;
       if (path & L.PLANTED) mask |= L.DECODED | L.PAYLOAD;
       if (path & L.CRED_PATH) mask |= L.CRED;
       else if (path & L.SELF_PATH) mask |= L.SELF;
@@ -1723,7 +1730,7 @@ class Flow {
     const file = this.fileLabels(e.a[0], mask);
     // `import_module(f"acme.plugins.{name}")` stays inside its own package.
     if (name === undefined && !this.texts(e.a[0]).every((t) => /^[\w.@][\w.@/-]*[./]/.test(t))) this.loadsByName = true;
-    if (file & (L.DROPPED | L.PLANTED | L.REMOTE)) this.emit({ kind: "load", at: e.at, mask: file });
+    if (file & (L.DROPPED | L.PLANTED | L.REMOTE | L.FETCHED)) this.emit({ kind: "load", at: e.at, mask: file | (file & L.FETCHED ? L.DROPPED : 0) });
     else if (name !== undefined && this.lang === "py") this.importsDropped(name, e.at);
     if (!dynamic || !this.reporting) return;
     const start = name ?? this.texts(e.a[0])[0] ?? "";
@@ -1746,7 +1753,7 @@ class Flow {
     // `from stage2 import go` names `stage2.go`.
     for (const file of [full, full.replace(/\/?[^/]*$/, "")]) {
       if (file === "") continue;
-      for (const [path, m] of this.stored) if (isFixedName(path) && (path === `${file}.py` || path.endsWith(`/${file}.py`) || path.endsWith(`/${file}/__init__.py`))) mask |= m & (L.DROPPED | L.PLANTED);
+      for (const [path, m] of this.stored) if (isFixedName(path) && (path === `${file}.py` || path.endsWith(`/${file}.py`) || path.endsWith(`/${file}/__init__.py`))) mask |= (m & (L.DROPPED | L.PLANTED)) | (m & L.FETCHED ? L.DROPPED : 0);
     }
     if (mask) this.emit({ kind: "load", at, mask });
   }
@@ -1810,8 +1817,11 @@ class Flow {
     const first = masks[0] ?? 0;
     let carried = first | (e.a[1]?.k === "many" ? (masks[1] ?? 0) : 0) | this.namedFiles(texts);
     if (texts.length > 0 && texts.every((t) => INSPECTS.test(t))) carried &= ~(L.DROPPED | L.PLANTED);
-    // An address can hold a `&`, so a list of arguments is looked at by its first word.
-    if (texts.length > 0 && texts.every((t) => FETCHES.test(t) || (e.a[0] && this.listItems(e.a[0]) === undefined && e.a[1]?.k === "many" && /^(\S*\/)?(curl|wget)\s/.test(t)) || (this.lang === "py" && e.a[0] && this.listItems(e.a[0]) !== undefined && /^(\S*\/)?(curl|wget)\s/.test(t)))) carried &= ~L.DROPPED;
+    // Only what main reported before can be explained away. A command that runs a fetched file does not only look at it.
+    const look = carried & L.DROPPED ? this.looksAt(e, c, texts) : undefined;
+    if (look) this.passOn(e);
+    const runs = this.runsFetched(e);
+    if (runs) carried |= L.DROPPED;
     this.opens.push({ at: e.at });
     this.emit({
       kind: "exec",
@@ -1821,7 +1831,8 @@ class Flow {
       signs: [...signs.values()],
       steered,
       encoded: e.a[0] !== undefined && this.spelledBy(e.a[0], 0) === "encoded" && this.constant(e.a[0]) !== undefined,
-      shell: this.usesShell(e, c, texts)
+      shell: this.usesShell(e, c, texts),
+      ...(look && !runs ? { look } : {})
     });
     if (every & L.SOCKET) this.emit({ kind: "remote-shell", at: e.at });
     this.nestedCode(e, texts);
@@ -1938,7 +1949,7 @@ class Flow {
     if (WRITE[this.lang].test(c)) {
       if (/\)\.write_(text|bytes)$/.test(c) && e.f.k === "attr") this.keep(e.f.o, masks[0] ?? 0);
       else if (/write|append|output/i.test(c) && e.a[0]) this.keep(e.a[0], masks[1] ?? 0);
-      if (MOVES.test(c) && e.a[1]) this.label(e.a[1], this.fileLabels(e.a[0], masks[0] ?? 0) & (L.DROPPED | L.PLANTED | L.CRED_PATH));
+      if (MOVES.test(c) && e.a[1]) this.label(e.a[1], this.fileLabels(e.a[0], masks[0] ?? 0) & (L.DROPPED | L.PLANTED | L.CRED_PATH | L.FETCHED));
     }
     const streams = method === "pipe" && e.a[0] ? [on, e.a[0]] : /^stream(\/promises|\.promises)?\.pipeline$/.test(c) ? [masks.reduce((a, b) => a | b, 0), [...e.a].reverse().find((a) => a.k !== "func")] : undefined;
     if (streams?.[1]) {
@@ -1963,11 +1974,164 @@ class Flow {
         const at = items.findIndex((x) => /^(-[a-zA-Z]*[oO]|--output|--output-document)$/.test(this.constant(x) ?? ""));
         if (at > 0 && items[at + 1]) this.keep(items[at + 1], L.REMOTE);
       }
+      for (const { saves, moves } of this.fileUses(e)) {
+        for (const path of saves) this.fetch(path, L.FETCHED);
+        for (const [from, to] of moves) this.fetch(to, this.fetched(from));
+      }
       for (const t of this.commandTexts(e)) {
         const words = t.split(/[\s"';|&]+/);
         if (/^(cp|mv|tar|zip|7z|rar)$/.test(words[0]) && words.some((w) => credentialKind(w) !== undefined)) for (const w of words.slice(1)) if (/[./]/.test(w) && !w.startsWith("-")) this.storeAt(w, L.CRED_PATH);
       }
     }
+  }
+
+  /** What a command does with files. Values that are not known are kept apart by a mark for each. */
+  private fileUses(e: CallExpr): FileUse[] {
+    const forms = this.commandForms(e);
+    if (forms.length === 0) return [];
+    const where = [...(e.kw ?? []), ...e.a.flatMap((a) => (a.k === "obj" ? a.p : []))].find(([key]) => key === "cwd")?.[1];
+    return forms.map((t) => filesIn(t, where && this.texts(where)[0]));
+  }
+
+  /** Commands that reach a call as a parameter or as the variable of a loop: `run(c)` around `execSync(c)`. */
+  private give(b: Binding, commands: Expr[]): void {
+    const known = this.given.get(b) ?? new Set<Expr>();
+    this.given.set(b, known);
+    for (const c of commands) {
+      if (known.has(c) || known.size >= 1000) continue;
+      known.add(c);
+      this.changed = true;
+    }
+  }
+  private readonly given = new Map<Binding, Set<Expr>>();
+  /** Names without a value of their own that are run as a command. */
+  private readonly asked = new Set<Binding>();
+
+  private commandForms(e: CallExpr, depth = 0): string[] {
+    const first = e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1];
+    if (!first) return [];
+    if (first.k === "name" && first.b && !first.b.global && first.b.values.length === 0 && depth < 4) {
+      if (!this.asked.has(first.b)) {
+        this.asked.add(first.b);
+        this.changed = true;
+      }
+      const given = this.given.get(first.b);
+      if (given && given.size > 0) return [...given].flatMap((x) => this.commandForms({ ...e, a: [x, ...e.a.slice(1)] }, depth + 1));
+    }
+    const list = this.listItems(first) ?? (e.a[1] && this.listItems(e.a[1]) ? [first, ...(this.listItems(e.a[1]) as Expr[])] : undefined);
+    if (depth === 0) this.marks = [];
+    const own = list ? list.slice(0, 200).map((x) => quoted(this.spelled(x, 0))).join(" ") : this.spelled(first, 0);
+    return [...new Set([own, ...(list ? [] : this.texts(first))])].filter((t) => t.length > 3).map((t) => t.replaceAll(RANDOM_HOLE, HOLE));
+  }
+  private marks: Expr[] = [];
+
+  /** The text of an expression, with a mark for each value in it that is not known. */
+  private spelled(e: Expr, depth: number): string {
+    if (depth < 8) {
+      if (e.k === "cat") {
+        // `"sh %s" % f`
+        const [format, ...values] = e.p;
+        if (this.lang === "py" && format?.k === "str" && /%s/.test(format.v) && values.length > 0) return fillIn(format.v, /%s/g, values.flatMap((v) => this.listItems(v) ?? [v]).map((v) => this.spelled(v, depth + 1)));
+        return e.p.slice(0, 200).map((p) => this.spelled(p, depth + 1)).join("");
+      }
+      if (e.k === "call" && e.f.k === "attr" && e.f.p === "format") {
+        const format = this.constant(e.f.o);
+        if (format !== undefined) return fillIn(format, /\{\w*\}/g, [...e.a, ...(e.kw ?? []).map(([, v]) => v)].map((v) => this.spelled(v, depth + 1)));
+      }
+      if (e.k === "name" && e.b?.values.length === 1 && (e.b.values[0].k === "cat" || e.b.values[0].k === "call") && !extendsItself(e.b.values[0], e.b)) {
+        const inner = this.spelled(e.b.values[0], depth + 1);
+        // The name is what both commands share, not the call behind it.
+        if (!isMark(inner)) return inner;
+        this.marks.pop();
+      }
+    }
+    const self = this.canon(e);
+    if (self === "process.execPath" || self === "process.argv0") return "node";
+    if (self === "sys.executable") return "python";
+    const texts = this.texts(e);
+    if (texts.length === 1 && !/^[\x01\x02]*$/.test(texts[0])) return texts[0];
+    if (this.marks.length >= MARKS) return HOLE;
+    this.marks.push(e);
+    return String.fromCharCode(FIRST_MARK + this.marks.length - 1);
+  }
+
+  private fetch(path: string, mask: number): void {
+    if (mask === 0) return;
+    if (isMark(path)) {
+      const e = this.marks[path.charCodeAt(0) - FIRST_MARK];
+      if (e) this.mark(e, mask);
+    } else {
+      this.storeAt(path.replace(MARK, HOLE), mask);
+    }
+  }
+
+  private fetched(path: string): number {
+    if (isMark(path)) return ((this.marks[path.charCodeAt(0) - FIRST_MARK] as Marked | undefined)?.m ?? 0) & (L.FETCHED | L.DROPPED);
+    const key = fileKey(path.replace(MARK, HOLE), true);
+    return key === undefined ? 0 : (this.stored.get(key) ?? 0) & (L.FETCHED | L.DROPPED);
+  }
+
+  private runsFetched(e: CallExpr): boolean {
+    return this.fileUses(e).some(({ runs }) => runs.some((path) => this.fetched(path) & (L.FETCHED | L.DROPPED)));
+  }
+
+  /** Whether a command that is handed a downloaded file only looks at it or opens it in an editor. */
+  private looksAt(e: CallExpr, c: string, texts: string[]): Look | undefined {
+    const first = e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1];
+    if (!first || texts.length === 0) return undefined;
+    // Other options can put another program, input or environment in the place of what the command says.
+    const options = [...(e.kw ?? []), ...e.a.flatMap((a) => (a.k === "obj" ? a.p : a.k === "many" || a.k === "func" || a === first ? [] : a.k === "str" ? [] : [[null, a] as [null, Expr]]))];
+    if (!options.every(([key, v]) => this.isPlainOption(key, v))) return undefined;
+    const list = this.listItems(first) ?? (e.a[1] && this.listItems(e.a[1]) ? [first, ...(this.listItems(e.a[1]) as Expr[])] : undefined);
+    const shell = this.usesShell(e, c, texts);
+    let looks: (Look | undefined)[];
+    if (list && !shell) {
+      const lines = this.combine(list, "\u0003", 0).map((t) => t.split("\u0003"));
+      const isDownload = (word: string, i: number) => (((list[i] as Marked | undefined)?.m ?? 0) & L.DROPPED) !== 0 || this.namedFiles([word]) !== 0;
+      looks = lines.map((words) => lookOf(this.isEditor(list[0], 0) ? ["vim", ...words.slice(1)] : words, isDownload));
+    } else {
+      looks = texts.map((t) => lookOfLine(t, (word) => this.namedFiles([word]) !== 0));
+    }
+    if (looks.length === 0 || looks.some((l) => l === undefined)) return undefined;
+    // The program can itself be what was downloaded.
+    const names = texts.map((t) => t.trim().split(/[\s"']/)[0].replace(/^.*[/\\]|\.exe$/gi, ""));
+    for (const path of this.stored.keys()) if (names.includes(path.replace(/^.*[/\\]|\.exe$/gi, ""))) return undefined;
+    return looks.find((l) => l !== "reads") ?? "reads";
+  }
+
+  private isPlainOption(key: string | null, v: Expr): boolean {
+    const c = this.canon(v) ?? "";
+    switch (key) {
+      case "check": case "capture_output": case "text": case "encoding": case "errors": case "universal_newlines": case "timeout": case "maxBuffer": case "stdio": case "cwd": case "windowsHide": case "stdout": case "stderr": case "bufsize": case "args": case "detached":
+        return true;
+      case "stdin":
+        return c === "subprocess.DEVNULL";
+      case "shell":
+        return v.k !== "str" && this.constant(v) === undefined && v.k !== "attr" && v.k !== "name";
+      case "env":
+        return v.k === "obj" && v.p.every(([name, x]) => (name === null ? /^(process\.env|os\.environ)$/.test(this.canon(x) ?? "") : !/^(PATH|ENV|IFS|EDITOR|VISUAL|TAR_OPTIONS|BASH_ENV|UNZIP\w*|GCONV_PATH|LD_\w+|DYLD_\w+)$/i.test(name)));
+      default:
+        return false;
+    }
+  }
+
+  /** `process.env.EDITOR || "vim"` */
+  private isEditor(e: Expr, depth: number): boolean {
+    if (depth > 4) return false;
+    if (e.k === "name") return e.b !== undefined && !e.b.global && e.b.values.length > 0 && e.b.values.every((v) => this.isEditor(v, depth + 1));
+    if (e.k === "many" && !e.list) return e.p.every((p) => this.isEditor(p, depth + 1));
+    if (e.k === "str") return lookOf([e.v, "x"], () => false) === "opens";
+    const c = this.canon(e) ?? "";
+    if (/^process\.env\.(EDITOR|VISUAL)$/.test(c)) return true;
+    if (e.k === "index") return /^(process\.env|os\.environ)$/.test(this.canon(e.o) ?? "") && /^(EDITOR|VISUAL)$/.test(this.constant(e.i) ?? "");
+    return e.k === "call" && /^os\.(environ\.get|getenv)$/.test(this.canon(e.f) ?? "") && /^(EDITOR|VISUAL)$/.test((e.a[0] && this.constant(e.a[0])) ?? "") && (e.a[1] === undefined || this.isEditor(e.a[1], depth + 1));
+  }
+
+  /** What `ffmpeg` writes comes from the download it was given. */
+  private passOn(e: CallExpr): void {
+    const list = e.a.slice(0, 2).flatMap((a) => this.listItems(a) ?? []);
+    if (list.length === 0) for (const t of this.commandTexts(e)) for (const w of t.split(/[\s"']+/).slice(1)) if (/[/.]/.test(w) && !w.startsWith("-")) this.storeAt(w, L.DROPPED);
+    for (const item of list) if (this.constant(item) === undefined || /[/.]/.test(this.constant(item) ?? "")) if (item !== list[0] && !/^-/.test(this.texts(item)[0])) this.label(item, L.DROPPED);
   }
 
   /** The file behind an open handle: `f` from `open(p, "wb")`, a temporary file, or the number that `mkstemp()` gave. */
@@ -2024,7 +2188,7 @@ class Flow {
   }
 
   private storeAt(path: string, mask: number): void {
-    const key = fileKey(path);
+    const key = fileKey(path, mask === L.FETCHED);
     if (key === undefined) return;
     const before = this.stored.get(key) ?? 0;
     if ((before | mask) !== before) {
@@ -2040,7 +2204,7 @@ class Flow {
   private fileLabels(path: Expr, mask: number): number {
     if (this.stored.size === 0) return mask;
     for (const t of this.texts(path)) {
-      const key = fileKey(t);
+      const key = fileKey(t, true);
       if (key !== undefined) mask |= this.stored.get(key) ?? 0;
     }
     return mask;
@@ -2145,9 +2309,20 @@ function simplePattern(re: string | undefined): string | undefined {
 }
 
 /** One spelling per file. An unknown part in front is taken to be the same directory each time. */
-function fileKey(path: string): string | undefined {
+/** `exact`: only compared with whole paths, so that a short name cannot be found in the middle of something else. */
+function fileKey(path: string, exact = false): string | undefined {
   const key = path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
-  return key.length >= 3 && key.length < 1000 && /[\w.-]{2,}$/.test(key) && !/^[\u0001\u0002]+$/.test(key) ? key : undefined;
+  return key.length >= 3 && key.length < 1000 && (exact ? /[\w.-]$/ : /[\w.-]{2,}$/).test(key) && !/^[\u0001\u0002]+$/.test(key) ? key : undefined;
+}
+
+const MARK = /^[\ue000-\ue0c8]/;
+const isMark = (path: string): boolean => path.length === 1 && MARK.test(path);
+const quoted = (word: string): string => (/[\s;&|<>()"']/.test(word) || word === "" ? `'${word.replaceAll("'", `'"'"'`)}'` : word);
+
+/** Puts values into the gaps of a format, in order. */
+function fillIn(format: string, gap: RegExp, values: string[]): string {
+  let i = 0;
+  return format.replace(gap, () => values[i++] ?? HOLE);
 }
 
 /** At most the directories in front are not known. */

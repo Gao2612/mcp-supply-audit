@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { Analysis, Analyzer } from "./code/analyzer.js";
+import { steersPrograms } from "./code/commands.js";
 import { FlowResult, L, Links } from "./code/flow.js";
 import { readShell } from "./code/shell.js";
 import { hidingCodec, readText } from "./code/text.js";
@@ -9,7 +10,7 @@ import { goBetweens, LEAKS, LinkedFile, linksBetween } from "./links.js";
 import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
 import { inside, newBudget } from "./package/inside.js";
 import { Loaded, loadTarget } from "./package/load.js";
-import { CodeContext, flowHits, Hit, shellFileHits, shellHits, textHits } from "./rules.js";
+import { CodeContext, flowHits, Hit, onlyShown, shellFileHits, shellHits, textHits } from "./rules.js";
 import { printable } from "./printable.js";
 import { summarize } from "./score.js";
 import { AuditResult, Ecosystem, Finding, LEVEL_RANK, PackageTree, UnreadFile } from "./types.js";
@@ -232,6 +233,7 @@ class TreeAudit {
       }
     }
     await this.link();
+    this.weighLooks();
     // C or Rust that is only shipped is dead text. It matters when installing compiles it.
     if (native.length > 0 && !this.inner && (this.tree.files.has("binding.gyp") || (this.tree.ecosystem === "pypi" && !/\.whl$/.test(this.tree.source)))) {
       this.unread.push({ file: `${this.label(native[0])}${native.length > 1 ? ` and ${native.length - 1} more` : ""}`, reason: "native-source" });
@@ -401,9 +403,30 @@ class TreeAudit {
     }
   }
 
+  /** Decides what a downloaded file that is only looked at amounts to. It takes the whole package to tell. */
+  private weighLooks(): void {
+    const held = this.held.splice(0);
+    if (held.length === 0) return;
+    const code = [...this.tree.files.keys()].filter((f) => JS.test(f) || PY.test(f) || SHELL.test(f) || this.files.has(f));
+    const steered =
+      code.some((f) => (SHELL.test(f) ? steersPrograms(this.text(f), "py") : steersPrograms(this.text(f), this.files.get(f)?.lang ?? (PY.test(f) ? "py" : "js")))) ||
+      [...this.tree.files].some(([f, { data }]) => !code.includes(f) && data.length < 2_000_000 && /\b(EDITOR|VISUAL|TAR_OPTIONS|BASH_ENV|GCONV_PATH|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_\w+)\s*=/.test(data.toString("latin1")));
+    for (const { hit, path, source } of held) {
+      const { look, ...plain } = hit;
+      if (steered) this.report([plain], path, source);
+      else if (look === "opens") this.report([onlyShown(hit)], path, source);
+    }
+  }
+
+  private readonly held: { hit: Hit; path: string; source: string }[] = [];
+
   private report(hits: Hit[], path: string, source: string): void {
     const data = this.tree.files.get(path)?.data;
     for (const h of hits) {
+      if (h.look) {
+        this.held.push({ hit: h, path, source });
+        continue;
+      }
       const isNew = this.told.isNew(data, `${h.rule}|${h.title}|${h.level}|${h.at}`);
       if (isNew || !this.usual) this.findings.push(locate(h, this.label(path), source));
     }
