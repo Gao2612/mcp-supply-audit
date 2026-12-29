@@ -1878,7 +1878,7 @@ class Flow {
     // Only what main reported before can be explained away. A command that runs a fetched file does not only look at it.
     const look = carried & L.DROPPED ? this.looksAt(e, c, texts) : undefined;
     if (look) this.passOn(e);
-    const runs = this.runsFetched(e);
+    const runs = this.runsFetched(e) || this.readsFetched(e, texts);
     if (runs) carried |= L.DROPPED;
     this.opens.push({ at: e.at });
     this.emit({
@@ -1947,6 +1947,18 @@ class Flow {
       }
     }
     if (mask & (L.DECODED | L.REMOTE)) this.emit({ kind: "eval", at: e.at, sink, mask });
+  }
+
+  /** `subprocess.run(["sh"], stdin=open(file))` and `spawn("sh", [], { stdio: [fs.openSync(file)] })`. */
+  private readsFetched(e: CallExpr, texts: string[]): boolean {
+    if (this.stored.size === 0) return false;
+    const options = [...(e.kw ?? []), ...e.a.flatMap((a) => (a.k === "obj" ? a.p : a.k === "name" && a.b?.values.length === 1 && a.b.values[0].k === "obj" ? a.b.values[0].p : []))];
+    const given = this.lang === "py" ? options.find(([key]) => key === "stdin")?.[1] : options.find(([key]) => key === "stdio")?.[1];
+    const from = given && (this.lang === "py" ? given : this.listItems(given)?.[0]);
+    const opened = from && this.resolveCall(from);
+    if (!opened || !/(^|[.)])open(Sync)?$/.test(this.canon(opened.f) ?? "") || this.listener(e, texts) === undefined) return false;
+    const path = opened.a[0] ?? (opened.f.k === "attr" ? opened.f.o : undefined);
+    return path !== undefined && (this.fileLabels(path, 0) & (L.FETCHED | L.DROPPED)) !== 0;
   }
 
   /** The call that started the process behind `p.stdin.write`. */
