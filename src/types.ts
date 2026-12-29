@@ -3,7 +3,7 @@ export type Level = "critical" | "high" | "medium" | "notice";
 
 export const LEVEL_RANK: Record<Level, number> = { notice: 1, medium: 2, high: 3, critical: 4 };
 
-export type RuleId = "SA-001" | "SA-002" | "SA-003" | "SA-004" | "SA-005" | "SA-006";
+export type RuleId = "SA-001" | "SA-002" | "SA-003" | "SA-004" | "SA-005" | "SA-006" | "SA-007";
 
 export type Ecosystem = "npm" | "pypi";
 
@@ -101,4 +101,6 @@ export interface RegistryFacts {
   installHooks?: Record<string, boolean>;
   provenance?: Record<string, boolean>;
   deprecated?: string;
+  /** Total installs or downloads the registry reports, when it reports any. */
+  downloads?: number;
 }

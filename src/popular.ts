@@ -30,3 +30,11 @@ export const POPULAR_PYPI = new Set(
   web3 eth-account solana ccxt python-telegram-bot discord.py tweepy docker kubernetes ansible fabric invoke
   mcp fastmcp mcp-server-git mcp-server-fetch mcp-server-time mcp-server-sqlite markitdown markitdown-mcp uv nltk spacy ultralytics`.split(/\s+/)
 );
+
+/** Well-known agent skill names worth imitating. A skill that is itself on the list is never reported as a lookalike. */
+export const POPULAR_SKILLS = new Set(
+  `pdf docx xlsx pptx frontend-design code-review webapp-testing mcp-builder skill-creator canvas-design
+  algorithmic-art brand-guidelines doc-coauthoring internal-comms slack-gif-creator theme-factory
+  web-artifacts-builder brainstorming test-driven-development systematic-debugging using-superpowers
+  writing-plans executing-plans requesting-code-review receiving-code-review verification-before-completion`.split(/\s+/)
+);
