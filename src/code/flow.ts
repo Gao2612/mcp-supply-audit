@@ -1,5 +1,5 @@
 import { Binding, CallExpr, Expr, FuncExpr, NameExpr, Target } from "./ir.js";
-import { credentialKind, HOSTED_CLIENT, isPublicIp, loginKind, SECRET_ENV, urlsIn } from "./places.js";
+import { credentialKind, HOSTED_CLIENT, isPublicIp, loginKind, MENTIONS_CREDENTIALS, SECRET_ENV, urlsIn } from "./places.js";
 import { FileUse, filesIn, FIRST_MARK, Look, lookOf, lookOfLine, MARKS } from "./commands.js";
 import { Names } from "./find.js";
 import { readShell, ShellSign } from "./shell.js";
@@ -286,8 +286,7 @@ class Flow {
     private readonly links?: Links
   ) {
     this.large = source.length > BUNDLE_SIZE;
-    this.mentionsCredentials =
-      /\.ssh|\.aws|npmrc|pypirc|git-credentials|netrc|credentials|\.azure|\.kube|\.docker|Login Data|Local State|Cookies|cookies\.sqlite|key4|wallet|Exodus|Electrum|Keychains|keychain|shadow|passwd|User Data|solana|nkbihf|bfnael|auth\.json|oauth_creds|hosts\.yml|Ledger|bitcoin|atomic/.test(source);
+    this.mentionsCredentials = MENTIONS_CREDENTIALS.test(source);
   }
 
   run(): FlowResult {

