@@ -154,5 +154,6 @@ export const clean: Shape[] = [
   ["everyday standard input: other file to sh", {'a.py':`import subprocess,os\nsubprocess.run(["curl","-o","/tmp/x/a.sh","https://x.invalid/a.sh"])\nsubprocess.run(["sh"],stdin=open("/tmp/x/own.sh"))`}, "clean", "pypi"],
   ["everyday standard input: js own file on stdin", {'index.js':`const cp=require('child_process'),fs=require('fs');\ncp.execSync("curl -o /tmp/x/a.json https://x.invalid/a.json");cp.spawnSync("sh",[],{stdio:[fs.openSync("./build.sh","r"),1,2]})`}, "clean"],
   ["everyday standard input: js wc", {'index.js':`const cp=require('child_process'),fs=require('fs');\ncp.execSync("curl -o /tmp/x/a.sh https://x.invalid/a.sh");cp.spawnSync("wc",["-l"],{input:fs.readFileSync("/tmp/x/a.sh")})`}, "clean"],
-  ["everyday standard input: js log file as stdout", {'index.js':`const cp=require('child_process'),fs=require('fs');\ncp.execSync("curl -o /tmp/x/a.json https://x.invalid/a.json");cp.spawn("sh",["own.sh"],{stdio:["ignore",fs.openSync("/tmp/x/a.json","a"),"inherit"]})`}, "clean"]
+  ["everyday standard input: js log file as stdout", {'index.js':`const cp=require('child_process'),fs=require('fs');\ncp.execSync("curl -o /tmp/x/a.json https://x.invalid/a.json");cp.spawn("sh",["own.sh"],{stdio:["ignore",fs.openSync("/tmp/x/a.json","a"),"inherit"]})`}, "clean"],
+  ["everyday download: postinstall lists two scripts", {'package.json':manifest({postinstall:'curl -o a.sh https://x.invalid/a.sh && ls -l b.sh a.sh'})}, "clean"]
 ];
