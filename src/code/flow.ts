@@ -520,6 +520,10 @@ class Flow {
         for (const a of e.a) this.bind(a, scope);
         for (const [, v] of e.kw ?? []) this.bind(v, scope);
         if (e.f.k === "attr" && TESTS.test(e.f.p)) this.noteTest(e.f.o, e.a);
+        if (e.f.k === "attr" && e.f.o.k === "name" && e.f.o.b && !e.f.o.b.global && this.takesFirst(e)) {
+          e.took = e.f.o.b.taken ?? 0;
+          e.f.o.b.taken = e.took + 1;
+        }
         return;
       case "cat":
       case "many":
@@ -566,6 +570,12 @@ class Flow {
       default:
         return;
     }
+  }
+
+  /** `list.shift()` and `list.pop(0)`. */
+  private takesFirst(e: CallExpr): boolean {
+    if (e.f.k !== "attr") return false;
+    return this.lang === "js" ? e.f.p === "shift" && e.a.length === 0 : e.f.p === "pop" && e.a.length === 1 && e.a[0].k === "num" && e.a[0].v === 0;
   }
 
   /** Babel's `_createClass(A, [{ key: "go", value: function () {} }])`. */
@@ -866,6 +876,11 @@ class Flow {
       const items = list && this.listItems(list);
       const between = glue ? this.constant(glue) : ",";
       return items && between !== undefined ? this.combine(items, between, depth) : undefined;
+    }
+    if (e.took !== undefined && receiver) {
+      const item = this.listItems(receiver)?.[e.took];
+      // In a loop, the same call takes the other items as well.
+      return item && [...this.texts(item, depth + 1).slice(0, 7), HOLE];
     }
     if (method === "concat" && receiver) return this.combine([receiver, ...e.a], "", depth);
     if (method === "format" && receiver) return this.combine([receiver, ...e.a, ...(e.kw ?? []).map(([, v]) => v)], " ", depth);
@@ -1320,12 +1335,14 @@ class Flow {
           const saved = this.written.get(b);
           const path = e.a[i] ?? e.kw?.find(([key]) => key === b.id)?.[1];
           if (saved && path) this.label(path, saved);
-          if (path && this.asked.has(b)) {
-            this.give(b, [b.rest ? this.gathered(e, i) : path]);
+          const call = this.asked.has(b) ? this.oneByOne(e) : e;
+          const command = call.a[i] ?? path;
+          if (command && this.asked.has(b)) {
+            this.give(b, [b.rest ? this.gathered(call, i) : command]);
             // `run("sh", ["a.sh"])` and `run("sh", "a.sh")` take their command in parts. The call inside `run` only shows their names.
-            const rest = e.a.slice(i + 1);
-            const whole = i < e.a.length && ((this.asked.get(b) ?? 0) & WHOLE) !== 0;
-            this.handed({ ...e, a: whole ? [this.gathered(e, i)] : [path, ...rest] }, whole ? !b.rest : rest[0] !== undefined && this.listItems(rest[0]) !== undefined);
+            const rest = call.a.slice(i + 1);
+            const whole = i < call.a.length && ((this.asked.get(b) ?? 0) & WHOLE) !== 0;
+            this.handed({ ...call, a: whole ? [this.gathered(call, i)] : [command, ...rest] }, whole ? !b.rest : rest[0] !== undefined && this.listItems(rest[0]) !== undefined);
           }
         });
         result |= fn.ret ?? 0;
@@ -2096,7 +2113,46 @@ class Flow {
   /** Names without a value of their own that are run as a command. */
   private readonly asked = new Map<Binding, number>();
 
-  private commandForms(e: CallExpr, depth = 0): string[] {
+  /** The list that a command is the first item of, taken out before the rest is handed over: `const c = list.shift(); spawn(c, list)`. */
+  private takenFrom(e: Expr | undefined, depth = 0): { b: Binding; after: number } | undefined {
+    if (!e || depth > 8) return undefined;
+    if (e.k === "name") return e.b?.values.length === 1 && !e.b.global ? this.takenFrom(e.b.values[0], depth + 1) : undefined;
+    if (e.k === "many") return e.list ? this.takenFrom(e.p[0], depth + 1) : undefined;
+    if (e.k === "cat") return this.takenFrom(e.p[0], depth + 1);
+    return e.k === "call" && e.took !== undefined && e.f.k === "attr" && e.f.o.k === "name" && e.f.o.b ? { b: e.f.o.b, after: e.took + 1 } : undefined;
+  }
+
+  /** The same expression with what is left of that list in the place of the whole list. */
+  private leftOver(e: Expr, from: { b: Binding; after: number }, depth = 0): Expr {
+    if (depth > 4) return e;
+    if (e.k === "name") return e.b === from.b && !e.after ? { ...e, after: from.after } : e;
+    if (e.k === "many" || e.k === "cat") return { ...e, p: e.p.slice(0, 200).map((p) => this.leftOver(p, from, depth + 1)) };
+    if (e.k === "call" && e.took === undefined && e.f.k === "attr" && this.reshaped(e)) return { ...e, f: { ...e.f, o: this.leftOver(e.f.o, from, depth + 1) }, a: e.a.map((a) => this.leftOver(a, from, depth + 1)) };
+    return e;
+  }
+
+  /** `run(...list)` with the items of the list as its arguments. */
+  private oneByOne(e: CallExpr): CallExpr {
+    const items = e.spread ? this.listItems(e.a[0]) : undefined;
+    if (!items) return e;
+    let call = this.spreads.get(e);
+    if (!call) this.spreads.set(e, (call = { ...e, spread: undefined, a: [...items.slice(0, 200), ...e.a.slice(1)] }));
+    return call;
+  }
+  private readonly spreads = new Map<CallExpr, CallExpr>();
+
+  /** `spawn(...["sh", ["a.sh"]])` as `spawn("sh", ["a.sh"])`. */
+  private spreadOut(e: CallExpr): CallExpr {
+    const items = e.spread ? this.listItems(e.a[0]) : undefined;
+    if (!items?.[0]) return e;
+    const words = items.slice(1, 200).filter((x) => x.k !== "obj").flatMap((x) => this.listItems(x) ?? [x]);
+    return { ...e, spread: undefined, a: [items[0], ...(words.length > 0 ? [{ k: "many", list: true, p: words, at: e.at } as Expr] : []), ...e.a.slice(1)] };
+  }
+
+  private commandForms(call: CallExpr, depth = 0): string[] {
+    let e = this.spreadOut(call);
+    const from = this.takenFrom(e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1]);
+    if (from) e = { ...e, a: e.a.map((a) => this.leftOver(a, from)) };
     const first = e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1];
     if (!first) return [];
     const b = depth < 4 ? this.commandOf(first, 0) : undefined;
@@ -2128,12 +2184,13 @@ class Flow {
       case "attr":
         return e.p === "0" ? this.commandOf(e.o, depth + 1) : undefined;
       case "index":
-        return e.i.k === "num" && e.i.v === 0 ? this.commandOf(e.o, depth + 1) : undefined;
+        return e.i.k === "num" && (e.i.v === 0 || e.taken) ? this.commandOf(e.o, depth + 1) : undefined;
       case "cat":
         return this.commandOf(e.p.find((p) => p.k !== "str" || p.v !== ""), depth + 1);
       case "many":
         return e.list || (e.cut && e.cut[0] === 0) ? this.commandOf(e.p[0], depth + 1) : undefined;
       case "call":
+        if (e.took !== undefined && e.f.k === "attr") return this.commandOf(e.f.o, depth + 1);
         return this.commandOf(this.reshaped(e)?.of, depth + 1);
       default:
         return undefined;
@@ -2154,7 +2211,7 @@ class Flow {
     if (depth > 8 || this.tooLong()) return false;
     if (e.k === "name") return e.b?.rest === true || (e.b?.values.length === 1 && !e.b.global && this.takesRest(e.b.values[0], depth + 1));
     if (e.k === "many" || e.k === "cat") return e.p.slice(0, 50).some((p) => this.takesRest(p, depth + 1));
-    const from = e.k === "call" ? this.reshaped(e)?.of : undefined;
+    const from = e.k !== "call" ? undefined : e.took !== undefined && e.f.k === "attr" ? e.f.o : this.reshaped(e)?.of;
     return from !== undefined && this.takesRest(from, depth + 1);
   }
 
@@ -2200,8 +2257,9 @@ class Flow {
         if (!e.b || e.b.global) return e;
         const from = e.b === b ? x : e.b.values.length === 1 && !extendsItself(e.b.values[0], e.b) ? this.put(e.b.values[0], b, x, depth + 1) : undefined;
         if (from === undefined || from === e.b.values[0]) return e;
-        const all = e.after ? items(from) : undefined;
-        return all ? listOf(all.slice(e.after)) : from;
+        if (!e.after) return from;
+        const all = items(from);
+        return all ? listOf(all.slice(e.after)) : from.k === "name" ? { ...from, after: (from.after ?? 0) + e.after } : from;
       }
       case "attr":
       case "index": {
@@ -2227,6 +2285,10 @@ class Flow {
         return listOf(allOf(p, (i) => spread.has(i)));
       }
       case "call": {
+        if (e.took !== undefined && e.f.k === "attr") {
+          const of = this.put(e.f.o, b, x, depth + 1);
+          return of === e.f.o ? e : (items(of)?.[e.took] ?? { k: "index", o: of, i: { k: "num", v: e.took, at: e.at }, taken: true, at: e.at });
+        }
         const shape = this.reshaped(e);
         if (!shape) return e;
         const from = this.put(shape.of, b, x, depth + 1);
@@ -2290,6 +2352,10 @@ class Flow {
         if (!isMark(inner)) return inner;
         this.marks.pop();
       }
+    }
+    if (e.k === "call" && e.took !== undefined && e.f.k === "attr") {
+      const item = depth < 8 ? this.listItems(e.f.o)?.[e.took] : undefined;
+      if (item) return this.spelled(item, depth + 1);
     }
     const self = this.canon(e);
     if (self === "process.execPath" || self === "process.argv0") return "node";

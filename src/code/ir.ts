@@ -10,7 +10,7 @@ export type Expr =
   /** A module, or a member of one when imported by name (`fs.readFile`). */
   | { k: "mod"; v: string; at: number }
   | { k: "attr"; o: Expr; p: string; at: number }
-  | { k: "index"; o: Expr; i: Expr; at: number }
+  | { k: "index"; o: Expr; i: Expr; taken?: boolean; at: number }
   | CallExpr
   /** String building: `+`, templates, f-strings, `%`. */
   | { k: "cat"; p: Expr[]; at: number }
@@ -48,6 +48,10 @@ export interface CallExpr {
   a: Expr[];
   kw?: [string | null, Expr][];
   isNew?: boolean;
+  /** The first argument is a list whose items are the arguments: `run(...list)`. */
+  spread?: boolean;
+  /** For `list.shift()`: how many items the calls before this one took. Filled in when names are bound. */
+  took?: number;
   at: number;
 }
 
@@ -78,6 +82,8 @@ export type Target = Expr | { k: "pat"; p: [string | null, Target][]; at: number
 export interface Binding {
   id: string;
   global: boolean;
+  /** Calls so far that take the first item out of this list. */
+  taken?: number;
   mask: number;
   values: Expr[];
   /** Compared with a name or a pattern somewhere, so it stands for chosen items and not for all of them. */

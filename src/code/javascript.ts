@@ -334,7 +334,8 @@ class Lowering {
       const passedOn = this.compiledExport(node, at);
       if (passedOn) return passedOn;
       const f = this.expr(node.expression);
-      return { k: "call", f, a: this.args(node.arguments), at: "at" in f && f.k === "attr" ? f.at : at };
+      const spread = node.arguments[0] !== undefined && ts.isSpreadElement(node.arguments[0]);
+      return { k: "call", f, a: this.args(node.arguments), at: "at" in f && f.k === "attr" ? f.at : at, ...(spread ? { spread } : {}) };
     }
     if (ts.isNewExpression(node)) return { k: "call", f: this.expr(node.expression), a: this.args(node.arguments), isNew: true, at };
     if (ts.isTemplateExpression(node)) {
