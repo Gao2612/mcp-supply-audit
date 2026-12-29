@@ -39,15 +39,29 @@ const REMOTE_SHELL = [
   /\b(?:perl|ruby|php)\b[^\n]{0,40}\s-\w*[er]\w*\s[^\n]{0,400}(?:socket|fsockopen|TCPSocket)[^\n]{0,600}\/bin\/(?:ba)?sh\b/i
 ];
 
+/** What stands before the name of a file that is made executable or run. */
+const BEFORE_IT = String.raw`(?:chmod\s+(?!0?[0246]{3}\s)\S+\s+\S*|(?:${RUNNER}|${STARTS})\s+(?:-\w+\s+)*["']?\S*|[;&|\n]\s*(?:\S*[/\\])?)`;
+const STARTS_NEXT = new RegExp(`${BEFORE_IT}$`, "i");
+
 function runsWhatItSaved(text: string, how: RegExp): boolean {
   const saved = how.exec(text);
   const plain = saved?.[1].replace(/^.*[/\\]/, "");
   if (!saved || !plain) return false;
   const after = text.slice(saved.index + saved[0].length);
-  // Building a pattern for each name takes much longer than seeing that the name does not come up again.
-  if (/^[\x20-\x7e]*$/.test(plain) && !after.toLowerCase().includes(plain.toLowerCase())) return false;
-  const name = escape(plain);
-  return new RegExp(String.raw`(?:chmod\s+(?!0?[0246]{3}\s)\S+\s+\S*|(?:${RUNNER}|${STARTS})\s+(?:-\w+\s+)*["']?\S*|[;&|\n]\s*(?:\S*[/\\])?)${name}(?![\w.])`, "i").test(after);
+  // Building a pattern for each name takes much longer than looking at the places where the name comes up again.
+  if (/^[\x20-\x7e]*$/.test(plain)) {
+    const low = after.toLowerCase();
+    const wanted = plain.toLowerCase();
+    if (!low.includes(wanted)) return false;
+    if (after.length < 2000 && low.length === after.length) {
+      const places: number[] = [];
+      for (let at = low.indexOf(wanted); at >= 0 && places.length <= 20; at = low.indexOf(wanted, at + 1)) places.push(at);
+      if (places.length <= 20) {
+        return places.some((at) => /^[\x20-\x7e]*$/.test(after.slice(at, at + plain.length)) && !/^[\w.]/.test(after.slice(at + plain.length, at + plain.length + 1)) && STARTS_NEXT.test(after.slice(0, at)));
+      }
+    }
+  }
+  return new RegExp(`${BEFORE_IT}${escape(plain)}(?![\\w.])`, "i").test(after);
 }
 
 const CALLS_OUT = /\b(?:curl|wget|nslookup|dig|host|ping|nc|ncat|iwr|irm|invoke-webrequest|invoke-restmethod)\b/i;

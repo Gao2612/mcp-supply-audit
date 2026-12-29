@@ -47,8 +47,8 @@ class Lower:
         if args is not None:
             every = args.posonlyargs + args.args
             pad = [None] * (len(every) - len(args.defaults)) + list(args.defaults)
-            pairs = list(zip(every, pad)) + list(zip(args.kwonlyargs, args.kw_defaults))
-            pairs += [(a, None) for a in (args.vararg, args.kwarg) if a]
+            pairs = list(zip(every, pad)) + [(a, None) for a in (args.vararg,) if a] + list(zip(args.kwonlyargs, args.kw_defaults))
+            pairs += [(a, None) for a in (args.kwarg,) if a]
             for a, d in pairs:
                 self.declare(a.arg)
                 t = {"k": "name", "v": a.arg, "at": at}
@@ -57,7 +57,10 @@ class Lower:
                     defaults.append({"k": "set", "t": t, "v": self.e(d), "at": at})
         out = defaults + [self.s(n) for n in body]
         names, _ = self.frames.pop()
-        return {"k": "func", "name": name, "params": params, "vars": list(names), "body": out, "at": at}
+        fn = {"k": "func", "name": name, "params": params, "vars": list(names), "body": out, "at": at}
+        if args is not None and args.vararg:
+            fn["rest"] = len(args.posonlyargs + args.args)
+        return fn
 
     def target(self, n):
         at = self.at(n)
@@ -69,6 +72,11 @@ class Lower:
         if isinstance(n, ast.Starred):
             return self.target(n.value)
         return self.e(n)
+
+    def whole(self, n):
+        minus = isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub)
+        n = n.operand if minus else n
+        return (-n.value if minus else n.value) if isinstance(n, ast.Constant) and type(n.value) is int else None
 
     def body(self, nodes, at):
         return [self.s(n) for n in nodes]
@@ -101,6 +109,8 @@ class Lower:
                     static = any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in m.decorator_list)
                     if fn["params"] and not static:
                         fn["self"] = fn["params"].pop(0)["v"]
+                        if "rest" in fn:
+                            fn["rest"] -= 1
                     props.append([m.name, fn])
                 elif isinstance(m, ast.Assign) and len(m.targets) == 1 and isinstance(m.targets[0], ast.Name):
                     props.append([m.targets[0].id, self.e(m.value)])
@@ -205,7 +215,11 @@ class Lower:
                 step = n.slice.step
                 if isinstance(step, ast.UnaryOp) and isinstance(step.op, ast.USub):
                     return {"k": "call", "f": {"k": "attr", "o": self.e(n.value), "p": "reversed", "at": at}, "a": [], "at": at}
-                return {"k": "many", "p": [self.e(n.value)], "at": at}
+                part = {"k": "many", "p": [self.e(n.value)], "at": at}
+                ends = [0 if n.slice.lower is None else self.whole(n.slice.lower), None if n.slice.upper is None else self.whole(n.slice.upper)]
+                if step is None and ends[0] is not None and (n.slice.upper is None or ends[1] is not None):
+                    part["cut"] = ends
+                return part
             return {"k": "index", "o": self.e(n.value), "i": self.e(n.slice), "at": at}
         if isinstance(n, ast.Call):
             return {"k": "call", "f": self.e(n.func), "a": [self.e(a) for a in n.args], "kw": [[k.arg, self.e(k.value)] for k in n.keywords], "at": at}
@@ -228,7 +242,11 @@ class Lower:
         if isinstance(n, ast.IfExp):
             return {"k": "many", "p": [{"k": "drop", "p": [self.e(n.test)], "at": at}, self.e(n.body), self.e(n.orelse)], "at": at}
         if isinstance(n, (ast.List, ast.Tuple, ast.Set)):
-            return {"k": "many", "list": True, "p": [self.e(x) for x in n.elts], "at": at}
+            out = {"k": "many", "list": True, "p": [self.e(x) for x in n.elts], "at": at}
+            spread = [i for i, x in enumerate(n.elts) if isinstance(x, ast.Starred)]
+            if spread:
+                out["spread"] = spread
+            return out
         if isinstance(n, ast.Dict):
             p = []
             for k, v in zip(n.keys, n.values):

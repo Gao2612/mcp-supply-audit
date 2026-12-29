@@ -16,8 +16,11 @@ export type Expr =
   | { k: "cat"; p: Expr[]; at: number }
   /** An object, a dict, or the body of a class. */
   | { k: "obj"; p: [string | null, Expr][]; at: number }
-  /** Any of these values: lists, conditionals, `||`. `xor` marks `a ^ b`. */
-  | { k: "many"; p: Expr[]; list?: boolean; xor?: boolean; at: number }
+  /**
+   * Any of these values: lists, conditionals, `||`. `xor` marks `a ^ b`. `spread` has the places of `...a` in a list.
+   * `cut` marks a part of one list, `a[1:]`, with where it starts and ends.
+   */
+  | { k: "many"; p: Expr[]; list?: boolean; xor?: boolean; spread?: number[]; cut?: [number, number | null]; at: number }
   /** Evaluated, but the result says nothing about the operands (`!x`, `a === b`). `re` holds the source of a regular expression. */
   | { k: "drop"; p: Expr[]; re?: string; at: number }
   | FuncExpr
@@ -35,6 +38,8 @@ export interface NameExpr {
   at: number;
   /** Filled in when names are bound. */
   b?: Binding;
+  /** What is left of this list after so many items: `rest` in `[first, ...rest] = list`. */
+  after?: number;
 }
 
 export interface CallExpr {
@@ -57,6 +62,8 @@ export interface FuncExpr {
   arrow?: boolean;
   /** What a Python method calls the instance. That parameter is left out of `params`. */
   self?: string | null;
+  /** The place of the parameter that takes all arguments from there on. */
+  rest?: number;
   /** Filled in when names are bound. */
   paramBindings?: Binding[];
   /** Labels of whatever the function returns. */
@@ -78,6 +85,8 @@ export interface Binding {
   /** For `v` in `[k, v]`: the binding of `k`. */
   key?: Binding;
   props?: Map<string, Expr[]>;
+  /** A parameter that takes all arguments from its place on. */
+  rest?: boolean;
   /** Methods added from outside the constructor: `A.prototype.go = ...`. */
   methods?: [string, Expr][];
 }
