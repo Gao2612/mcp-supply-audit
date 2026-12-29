@@ -14,7 +14,7 @@ const CREDENTIAL_FILES: { kind: string; path: RegExp; home?: RegExp }[] = [
   { kind: "crypto wallet", path: /(^|[/\\])(wallet\.dat|Exodus|Electrum|Ethereum[/\\]keystore|atomic|Ledger Live|\.electrum|\.exodus|\.bitcoin)([/\\]|$)|solana[/\\]id\.json$|nkbihfbeogaeaoehlefnkodbefgpgknn|bfnaelmomeimhlpmgjnjophhpkkoljpa/ },
   { kind: "macOS keychain", path: /login\.keychain(-db)?$|(^|[/\\])Library[/\\]Keychains([/\\]|$)/ },
   { kind: "system password file", path: /^\/etc\/(shadow|passwd)$/ },
-  { kind: "AI client logins", path: /(^|[/\\~])\.claude[/\\]\.credentials\.json$|(^|[/\\~])\.codex[/\\]auth\.json$|(^|[/\\~])\.gemini[/\\]oauth_creds\.json$/ }
+  { kind: "AI client logins", path: /(^|[/\\~])\.claude[/\\]\.credentials\.json$|(^|[/\\~])\.claude\.json$|(^|[/\\~])\.codex[/\\]auth\.json$|(^|[/\\~])\.gemini[/\\]oauth_creds\.json$|(^|[/\\~])\.opencode[/\\]auth\.json$/ }
 ];
 
 /** `.ssh/config` and `known_hosts` name hosts, not secrets; `.aws/config` the same. */
