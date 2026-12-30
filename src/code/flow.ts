@@ -1314,7 +1314,7 @@ class Flow {
     }
     for (const [how, i] of RUNS_FILE) {
       if (!how.test(c) || !e.a[i]) continue;
-      const file = this.fileLabels(e.a[i], masks[i]);
+      const file = this.fileLabels(e.a[i], masks[i]) | this.givenFile(e.a[i]);
       if (this.constant(e.a[i]) === undefined) this.loadsByName = true;
       if (file & (L.DROPPED | L.PLANTED | L.REMOTE | L.FETCHED)) this.emit({ kind: "load", at: e.at, mask: file | (file & L.FETCHED ? L.DROPPED : 0) });
     }
@@ -1811,7 +1811,7 @@ class Flow {
   private loads(e: CallExpr, mask: number, dynamic: boolean): void {
     const name = this.constant(e.a[0]);
     this.checkDisguise(e.a[0], name, "module");
-    const file = this.fileLabels(e.a[0], mask);
+    const file = this.fileLabels(e.a[0], mask) | this.givenFile(e.a[0]);
     // `import_module(f"acme.plugins.{name}")` stays inside its own package.
     if (name === undefined && !this.texts(e.a[0]).every((t) => /^[\w.@][\w.@/-]*[./]/.test(t))) this.loadsByName = true;
     if (file & (L.DROPPED | L.PLANTED | L.REMOTE | L.FETCHED)) this.emit({ kind: "load", at: e.at, mask: file | (file & L.FETCHED ? L.DROPPED : 0) });
@@ -2246,6 +2246,27 @@ class Flow {
 
   private joinsPath(e: CallExpr): boolean {
     return /(^|\.)path\.(join|resolve|normalize|abspath)$/.test(this.canon(e.f) ?? "");
+  }
+
+  /** Whether a file that is loaded is a downloaded one in one of the calls: `load("/tmp/a.js")` around `require(file)`. */
+  private givenFile(path: Expr, depth = 0): number {
+    if (!this.downloads || depth > 3 || this.constant(path) !== undefined) return 0;
+    let mask = 0;
+    for (const b of this.partsOf(path, new Set())) {
+      if (!this.parts.has(b)) {
+        this.parts.add(b);
+        this.changed = true;
+      }
+      for (const given of this.calls.get(b)?.values() ?? []) {
+        if (mask !== 0 || this.tooLong()) return mask;
+        const filled = [...given].reduce((x, [p, value]) => this.put(x, p, value, 0), path);
+        if (filled === path) continue;
+        // Data is read, whoever gets it.
+        if (!this.texts(filled).every((t) => /\.json$/i.test(t))) mask |= this.fileLabels(filled, 0) & (L.FETCHED | L.DROPPED);
+        mask |= this.givenFile(filled, depth + 1);
+      }
+    }
+    return mask;
   }
 
   /** The commands that a call with a fixed program comes to, for each way the parameters in it are filled: `run("a.sh")` around `spawn("sh", [file])`. */
@@ -2704,7 +2725,7 @@ class Flow {
     const word = (this.listItems(x) ?? [x]).slice(0, 20).find((w) => !/^-/.test(this.texts(w)[0]));
     // Data is read, whoever gets it.
     if (!word || this.listItems(word) || this.texts(word).every((t) => /\.json$/i.test(t))) return 0;
-    return this.fileLabels(word, (word as Marked).m ?? 0) & L.FETCHED;
+    return this.fileLabels(word, (word as Marked).m ?? 0) & (L.FETCHED | L.DROPPED) ? L.FETCHED : 0;
   }
 
   /** Files written by this code that a command line mentions. */
