@@ -172,6 +172,17 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
     }
     return yes;
   };
+  /** Starts programs or loads files by name, or hands on to a file that does. */
+  const starters = [new Map<string, boolean>(), new Map<string, boolean>(), new Map<string, boolean>()];
+  const startsPrograms = (name: string, hops = 2): boolean => {
+    let yes = starters[hops].get(name);
+    if (yes === undefined) {
+      const f = files.get(name)?.flow;
+      yes = f !== undefined && (f.opensProcess.length > 0 || f.loadsByName || (hops > 0 && f.modules.some((m) => startsPrograms(all.target(name, m)?.file ?? "", hops - 1))));
+      starters[hops].set(name, yes);
+    }
+    return yes;
+  };
   // `run(fetch())` in a file of its own, between the one that fetches and the one that runs.
   for (const [name, { flow }] of files) if (flow.modules.some((m) => all.target(name, m)?.file !== name && takesCode(all.target(name, m)?.file ?? "", 0))) near.add(name);
   const dropped = byName<number>();
@@ -254,7 +265,9 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
         // What a constructor stores is mixed with everything else in the object, which is too vague to follow code into.
         const hidden = (runs(target.file) || runs(name) ? L.PAYLOAD | (receiver.flow.decodes ? L.BLOB | L.NUMBERS : 0) : 0) | (takesCode(target.file) ? L.PAYLOAD | L.REMOTE | L.BODY | L.DECODED | L.DROPPED | L.PLANTED : 0);
         const collected = talksToBad(receiver) ? L.SECRET : 0;
-        const takes = receiver.flow.constructors.includes(target.member) ? leaks : leaks | hidden | collected;
+        // `run("a.sh")` around `spawn("sh", [file])`, for a file that was saved from the network.
+        const script = startsPrograms(target.file) ? L.FETCHED : 0;
+        const takes = receiver.flow.constructors.includes(target.member) ? leaks : leaks | hidden | collected | script;
         const passed = masks.map((m) => told(m, receiver.flow.runsText || receiver.flow.takesCommands)).map((m) => (m & takes ? (m & (takes | L.KEYED)) | (m & L.CRED ? L.KEYED : 0) : 0));
         if (passed.some((m) => m !== 0)) {
           const seeds = of(target.file).seeds;

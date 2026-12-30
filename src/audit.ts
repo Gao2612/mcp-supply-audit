@@ -294,7 +294,7 @@ class TreeAudit {
         const file = this.files.get(path);
         const key = JSON.stringify(links);
         const masks = [...Object.values(links.imports), ...Object.values(links.seeds).flat(), ...Object.values(links.gives ?? {}).flatMap((g) => Object.values(g))];
-        const kind = masks.some((m) => m & ~(L.REMOTE | L.BODY | L.DROPPED | L.PLANTED | L.DECODED)) ? "rest" : "downloads";
+        const kind = masks.some((m) => m & ~(L.REMOTE | L.BODY | L.DROPPED | L.PLANTED | L.DECODED | L.FETCHED)) ? "rest" : "downloads";
         if (!file || known.get(path) === key || left[kind]-- <= 0) continue;
         known.set(path, key);
         again.push({ path, file, result: this.readAgain(path, file, links) });
