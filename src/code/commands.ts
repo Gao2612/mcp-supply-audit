@@ -150,8 +150,11 @@ function savedBy(words: string[], program: string): { file?: string; dir?: strin
 /** The script that `sh x`, `python -u x` or `powershell -File x` runs. */
 function scriptOf(words: string[], program: string): string[] {
   const found: string[] = [];
+  // `node -e` takes a program. `sh -e` stops at the first error and then takes a script like any other.
+  const isShell = /^(ba|z|da|k|a)?sh$/.test(program);
   for (let i = 1; i < words.length; i++) {
     const w = words[i];
+    if (isShell && /^-[ep]$/.test(w)) continue;
     if (/^(-r|--require|--import|--loader|-File)$/i.test(w)) {
       if (words[i + 1] !== undefined) found.push(words[++i]);
       if (/^-File$/i.test(w)) return found;

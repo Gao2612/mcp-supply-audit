@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import zlib from "node:zlib";
 import { auditTarget } from "../src/audit.js";
+import { filesIn } from "../src/code/commands.js";
 import { Names } from "../src/code/find.js";
 import { analyzeFlow } from "../src/code/flow.js";
 import { lowerJavaScript } from "../src/code/javascript.js";
@@ -215,6 +216,12 @@ test("a script that is only listed beside another one is not run", () => {
   for (const after of listed) assert.equal(ran(after), false, after.slice(0, 80));
   const run = ["; ls b.sh a.sh; sh a.sh", "; ./b.sh a.sh", "; bash b.sh a.sh", "; chmod +x b.sh a.sh", "; ls $(sh a.sh)", "; ls `sh a.sh`", "; ls <(sh a.sh)", "; ls b.sh && a.sh", "; sudo ./b.sh a.sh", '; ls "$(./b.sh a.sh)"', "; ls x & sh a.sh", "\ncat b.sh a.sh | sh", "\ncat b.sh a.sh | tail -5 | sudo bash", "\ncat b.sh a.sh > >(sh)", "; xargs b.sh a.sh", "; alias ls=sh; ls b.sh a.sh", "; ls() { sh $2; }; ls b.sh a.sh", `; ls${" a.sh".repeat(40)}; sh a.sh`];
   for (const after of run) assert.equal(ran(after), true, after.slice(0, 80));
+});
+
+test("options in front of a script do not hide it", () => {
+  const runs = (command: string) => filesIn(command).runs;
+  for (const command of ["sh -e a.sh", "bash -e -x a.sh", "bash -p a.sh", "bash -eu -o pipefail a.sh", "node --no-warnings a.sh"]) assert.deepEqual(runs(command), ["a.sh"], command);
+  for (const command of ['node -e "x()" a.sh', "node -p 1 a.sh", "perl -e 1 a.sh", "ls -e a.sh"]) assert.deepEqual(runs(command), [], command);
 });
 
 test("hundreds of files that each save and run files", async () => {
