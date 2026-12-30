@@ -320,6 +320,7 @@ export function lookOf(words: string[], isDownload: (word: string, i: number) =>
   const program = programOf(words[0]);
   const rest = words.slice(1);
   if (READS.test(program)) return "reads";
+  if (program === "git") return keepsInGit(rest) ? "reads" : undefined;
   if (/^(curl|wget)$/.test(program)) return rest.some((w) => /^(-K|--config|-e|--execute|--use-askpass.*)$/.test(w)) ? undefined : "reads";
   if (/^(ffmpeg|ffprobe)$/.test(program)) {
     const known = rest.every((w, i) => !LOADS.test(w) && (!isDownload(w, i + 1) || rest[i - 1] === "-i" || i === rest.length - 1));
@@ -330,6 +331,21 @@ export function lookOf(words: string[], isDownload: (word: string, i: number) =>
   if (/^(tar|bsdtar)$/.test(program)) return /^-?[zjJv]*t[zjJvf]*$/.test(rest[0] ?? "") && rest.length === 2 ? "reads" : undefined;
   if (program === "unzip") return /^-[lt]$/.test(rest[0] ?? "") && rest.length === 2 ? "reads" : undefined;
   return undefined;
+}
+
+/** Files that git starts by itself, or that hold its settings. */
+export const HOOKS = /\.git|\.husky|hooks|(^|[/\\\x01])(pre|post|prepare|commit|update|applypatch|fsmonitor|push|reference|sendemail|proc|p4)[^/\\.]*$/i;
+
+/**
+ * `git add` puts a copy of a file in the index, and `git commit -m` keeps it.
+ * Neither starts it, but git starts its own hooks, and its settings name
+ * programs, so the name has to show that the file is neither.
+ */
+function keepsInGit(rest: string[]): boolean {
+  const all = (known: RegExp, word: (w: string) => boolean) => rest.slice(1).every((w, i) => /^(-\w*m|--message)$/.test(rest[i]) || (w.startsWith("-") ? known.test(w) : word(w)));
+  if (rest[0] === "add") return all(/^(-[AfNuv]+|--|--all|--force|--update|--verbose|--intent-to-add)$/, (w) => !HOOKS.test(w) && (/\.\w+$/.test(w) || /^[\w.@+-]+$/.test(baseOf(w))));
+  if (rest[0] === "commit") return rest.some((w) => /^(-\w*m|--message(=.*)?)$/.test(w)) && all(/^(-[aqsnvm]+|--|--message=.*|--all|--quiet|--no-verify|--allow-empty|--signoff)$/, (w) => !HOOKS.test(w));
+  return rest[0] === "push" && all(/^(-[ufq]+|--force|--quiet|--set-upstream|--tags|--follow-tags)$/, (w) => /^[\w./-]+$/.test(w));
 }
 
 /** The same for a whole command line. */
@@ -351,7 +367,7 @@ export function lookOfLine(command: string, isDownload: (word: string) => boolea
 // ---- The environment ------------------------------------------------------
 
 /** Variables that decide which program a plain name starts, or what it loads. */
-const STEERS = "(?:EDITOR|VISUAL|PATH|TAR_OPTIONS|UNZIP\\w*|BASH_ENV|ENV|GCONV_PATH|IFS|LD_\\w+|DYLD_\\w+)";
+const STEERS = "(?:EDITOR|VISUAL|PATH|GIT_(?:EXEC_PATH|DIR|CONFIG\\w*)|TAR_OPTIONS|UNZIP\\w*|BASH_ENV|ENV|GCONV_PATH|IFS|LD_\\w+|DYLD_\\w+)";
 const ASSIGNS = String.raw`\s*(?:=(?!=)|\?\?=|\|\|=|\+=)`;
 const FINE_USE = [
   new RegExp(String.raw`^\s*\??\.\s*get\s*\(\s*["']\w+["']`),
@@ -361,7 +377,7 @@ const FINE_USE = [
   /^\s*\.\s*(?:copy|items|keys|values)\s*\(\s*\)/
 ];
 const FINE_PROPERTY = [new RegExp(String.raw`^\s*\??\.\s*(?!${STEERS}\b)[A-Za-z_]\w*`), new RegExp(String.raw`^\s*\??\.\s*\w+\b(?!${ASSIGNS})`)];
-const NAMED = new RegExp(String.raw`(?:^|[^\w])(?:EDITOR|VISUAL|TAR_OPTIONS|BASH_ENV|GCONV_PATH|LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|DYLD_\w+)(?![\w])`, "g");
+const NAMED = new RegExp(String.raw`(?:^|[^\w])(?:EDITOR|VISUAL|GIT_(?:EXEC_PATH|DIR|CONFIG\w*)|TAR_OPTIONS|BASH_ENV|GCONV_PATH|LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|DYLD_\w+)(?![\w])`, "g");
 const READ_HERE = /(?:process\s*\??\.\s*env\s*\??\.\s*|(?:environ\s*\??\.\s*get|getenv)\s*\(\s*["']|(?:environ|process\s*\??\.\s*env)\s*\[\s*["'])$/;
 
 /**
