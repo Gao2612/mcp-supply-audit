@@ -298,7 +298,9 @@ const IMPORTS = /^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)
 export function goBetweens(tree: PackageTree, files: Map<string, LinkedFile>, idle: Map<string, string>): string[] {
   const matters = L.PAYLOAD | L.REMOTE | L.DROPPED | L.PLANTED | LEAKS;
   const telling = new Set<string>();
-  for (const [name, { lang, flow }] of files) if (lang === "py" && (flow.runsText || flow.takesCommands || flow.loadsByName || flow.networkCalls > 0 || Object.values(flow.exports).some((m) => m & matters))) telling.add(name);
+  // `def go(f): run(f)` is of use once something is saved for it to run.
+  const saves = [...files.values()].some(({ flow }) => Object.keys(flow.drops).length > 0);
+  for (const [name, { lang, flow }] of files) if (lang === "py" && ((saves && flow.opensProcess.length > 0) || flow.runsText || flow.takesCommands || flow.loadsByName || flow.networkCalls > 0 || Object.values(flow.exports).some((m) => m & matters))) telling.add(name);
   if (telling.size === 0) return [];
   const saved = new Names();
   for (const { flow } of files.values()) for (const f of Object.keys(flow.drops)) if (f.endsWith(".py")) saved.add(stemOf(f));

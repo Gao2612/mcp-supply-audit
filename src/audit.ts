@@ -129,6 +129,8 @@ const PY_WORTH_PARSING =
 /** Files are read twice when they work together. This bounds the extra time on a package built to need more. */
 const MAX_SECOND_READS = 400;
 const MAX_GO_BETWEENS = 2000;
+/** Commands for which it is looked up whether other files call them. The rest is reported. */
+const MAX_CALLERS = 200;
 /** Above this the text is only searched, not parsed. */
 const PARSE_LIMIT = 16 * 1024 * 1024;
 /** An archive in an archive in an archive is still read. */
@@ -412,10 +414,32 @@ class TreeAudit {
     const code = [...this.tree.files.keys()].filter((f) => JS.test(f) || PY.test(f) || SHELL.test(f) || this.files.has(f));
     const steered =
       code.some((f) => (SHELL.test(f) ? steersPrograms(this.text(f), "py") : steersPrograms(this.text(f), this.files.get(f)?.lang ?? (PY.test(f) ? "py" : "js")))) ||
-      [...this.tree.files].some(([f, { data }]) => !code.includes(f) && data.length < 2_000_000 && /\b(EDITOR|VISUAL|TAR_OPTIONS|BASH_ENV|GCONV_PATH|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_\w+)\s*=/.test(data.toString("latin1")));
+      [...this.tree.files].some(([f, { data }]) => !code.includes(f) && data.length < 2_000_000 && /\b(EDITOR|VISUAL|GIT_(?:EXEC_PATH|DIR|CONFIG\w*)|TAR_OPTIONS|BASH_ENV|GCONV_PATH|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_\w+)\s*=/.test(data.toString("latin1")));
+    // Whether the other files name both the one with the command and a function of it, not always in the
+    // same place: a third file can pass the function on. Each file is opened once.
+    const says = (word: string) => new RegExp(`(^|[^\\w$])${word.replace(/[^\w]/g, "\\$&")}(?![\\w$])`);
+    const called = new Set<Hit>(held.filter(({ hit }) => hit.callers).slice(MAX_CALLERS).map(({ hit }) => hit));
+    const entries = called.size < held.length ? entryFiles(this.tree) : new Set<string>();
+    const asked = held.flatMap(({ hit, path }) => {
+      if (!hit.callers || called.has(hit)) return [];
+      const stem = path.replace(/(\/(index|__init__))?\.\w+$/, "").replace(/^.*\//, "");
+      // `require("..")` does not name the file it loads.
+      const from = /^(index|__init__)$/.test(stem) || entries.has(path) || this.tree.files.has(path.replace(/[^/]*$/, "package.json")) ? undefined : says(stem);
+      return [{ hit, path, from, names: hit.callers.map((n) => (n === "" || n === "default" ? undefined : says(n))), loaded: !from, named: false }];
+    });
+    if (asked.length > 0 && !steered) for (const f of code) {
+      if (SHELL.test(f)) continue;
+      const text = this.text(f);
+      for (const a of asked) {
+        if (f === a.path) continue;
+        a.loaded ||= a.from?.test(text) === true || this.files.get(f)?.flow.loadsByName === true;
+        a.named ||= a.names.some((n) => !n || n.test(text));
+      }
+    }
+    for (const a of asked) if (a.loaded && a.named) called.add(a.hit);
     for (const { hit, path, source } of held) {
-      const { look, ...plain } = hit;
-      if (steered) this.report([plain], path, source);
+      const { look, callers: _, ...plain } = hit;
+      if (steered || called.has(hit)) this.report([plain], path, source);
       else if (look === "opens") this.report([onlyShown(hit)], path, source);
     }
   }
