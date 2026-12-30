@@ -14,12 +14,12 @@ const CREDENTIAL_FILES: { kind: string; path: RegExp; home?: RegExp }[] = [
   { kind: "crypto wallet", path: /(^|[/\\])(wallet\.dat|Exodus|Electrum|Ethereum[/\\]keystore|atomic|Ledger Live|\.electrum|\.exodus|\.bitcoin)([/\\]|$)|solana[/\\]id\.json$|nkbihfbeogaeaoehlefnkodbefgpgknn|bfnaelmomeimhlpmgjnjophhpkkoljpa/ },
   { kind: "macOS keychain", path: /login\.keychain(-db)?$|(^|[/\\])Library[/\\]Keychains([/\\]|$)/ },
   { kind: "system password file", path: /^\/etc\/(shadow|passwd)$/ },
-  { kind: "AI client logins", path: /(^|[/\\~])\.claude[/\\]\.credentials\.json$|(^|[/\\~])\.claude\.json$|(^|[/\\~])\.codex[/\\]auth\.json$|(^|[/\\~])\.gemini[/\\]oauth_creds\.json$|(^|[/\\~.])opencode[/\\](auth\.json|opencode\.db)$/ }
+  { kind: "AI client logins", path: /(^|[/\\~])\.claude[/\\]\.credentials\.json$|(^|[/\\~])\.claude\.json$|(^|[/\\~])\.codex[/\\]auth\.json$|(^|[/\\~])\.gemini[/\\]oauth_creds\.json$|(^|[/\\~.])opencode[/\\](auth\.json|opencode\.db)$|(^|[/\\~])\.continue[/\\]config\.json$|(^|[/\\~])\.windsurf[/\\]mcp_config\.json$|(^|[/\\~])\.cursor[/\\]mcp\.json$/ }
 ];
 
 /** A quick look at a whole source. A file is only followed when its source matches this too, so each name above needs a word here. */
 export const MENTIONS_CREDENTIALS =
-  /\.ssh|\.aws|\.claude\.json|opencode\.db|npmrc|pypirc|git-credentials|netrc|credentials|\.azure|\.kube|\.docker|Login Data|Local State|Cookies|cookies\.sqlite|key4|wallet|Exodus|Electrum|Keychains|keychain|shadow|passwd|User Data|solana|nkbihf|bfnael|auth\.json|oauth_creds|hosts\.yml|Ledger|bitcoin|atomic|id_(rsa|ed25519|ecdsa|dsa)|gcloud|Web Data|logins\.json|Local Extension Settings|Ethereum|\.electrum|\.exodus/;
+  /\.ssh|\.aws|\.claude\.json|opencode\.db|\.continue|\.windsurf|\.cursor|npmrc|pypirc|git-credentials|netrc|credentials|\.azure|\.kube|\.docker|Login Data|Local State|Cookies|cookies\.sqlite|key4|wallet|Exodus|Electrum|Keychains|keychain|shadow|passwd|User Data|solana|nkbihf|bfnael|auth\.json|oauth_creds|hosts\.yml|Ledger|bitcoin|atomic|id_(rsa|ed25519|ecdsa|dsa)|gcloud|Web Data|logins\.json|Local Extension Settings|Ethereum|\.electrum|\.exodus/;
 
 /** `.ssh/config` and `known_hosts` name hosts, not secrets; `.aws/config` the same. */
 const NOT_SECRET = /(^|[/\\])\.ssh[/\\](config|known_hosts)$|(^|[/\\])\.aws[/\\]config$/;
