@@ -301,10 +301,12 @@ class Flow {
       for (const fn of exported.functions.get(name) ?? []) {
         // `Reader.read(reader, data)` names the instance itself.
         const given = fn.self && !name.includes("()") && !this.constructors.has(name) && /\./.test(name) ? masks.slice(1) : masks;
-        fn.paramBindings?.forEach((b, i, all) => this.add(b, i === all.length - 1 || b.rest ? given.slice(i).reduce((a, m) => a | m, 0) : (given[i] ?? 0)));
+        // Only the first of several arguments can be the script that a program is started with.
+        fn.paramBindings?.forEach((b, i, all) => this.add(b, i === all.length - 1 || b.rest ? given.slice(i).reduce((a, m, n) => a | (n > 0 ? m & ~L.FETCHED : m), 0) : (given[i] ?? 0)));
       }
     }
     for (const [path, mask] of Object.entries(this.links?.drops ?? {})) this.remember(path, mask);
+    if (Object.values(this.links?.seeds ?? {}).some((masks) => masks.some((m) => m & L.FETCHED))) this.downloads = true;
     // Labels travel one call further per pass, so code can be written to need many of them.
     const deadline = Date.now() + SETTLE_MS;
     let settled = false;
@@ -470,6 +472,7 @@ class Flow {
       if (p.k === "pat") unpack.push(...this.unpack(p, temp, scope));
     });
     if (fn.rest !== undefined && fn.paramBindings[fn.rest]) fn.paramBindings[fn.rest].rest = true;
+    for (const b of fn.paramBindings) b.param = true;
     for (const e of fn.body) this.bind(e, scope);
     if (unpack.length > 0) fn.body = [...unpack, ...fn.body];
   }
@@ -741,7 +744,8 @@ class Flow {
   /** Values known to be stored under `o.p`. */
   private property(o: Expr, p: string): Expr[] {
     if (o.k === "obj") return o.p.filter(([key]) => key === p).map(([, v]) => v);
-    if (o.k === "call" && o.isNew && o.f.k === "name") return [...this.property(o.f, p), ...this.membersOf(o.f).filter(([key]) => key === p).map(([, x]) => x)];
+    // Python writes `new R()` as `R()`.
+    if (o.k === "call" && (o.isNew || this.lang === "py") && o.f.k === "name") return [...this.property(o.f, p), ...this.membersOf(o.f).filter(([key]) => key === p).map(([, x]) => x)];
     if (o.k !== "name" || !o.b) return [];
     const out = [...(o.b.props?.get(p) ?? [])];
     for (const v of o.b.values) {
@@ -1119,6 +1123,7 @@ class Flow {
         if (mask & L.ENV) mask = (mask & ~L.ENV) | L.KEY;
         this.assign(e.t, { k: "drop", p: [], at: e.at }, mask & ~HANDLES);
         if (e.t.k === "name" && e.t.b && this.asked.has(e.t.b)) this.giveEach(e.t.b, e.v);
+        if (e.t.k === "name" && e.t.b && this.parts.has(e.t.b)) this.noteEach(e.t.b, e.v);
         return 0;
       }
       case "ret": {
@@ -1303,7 +1308,10 @@ class Flow {
       const name = this.constant(e.a[0]);
       if (name !== undefined) this.modules.add(name);
     }
-    if (this.reporting && c !== "" && masks.some((m) => m & TRAVELS) && this.isElsewhere(e.f)) this.handsOver[c] = masks.map((m, i) => (m | (this.handsOver[c]?.[i] ?? 0)) & TRAVELS);
+    if (this.reporting && c !== "" && (this.downloads || masks.some((m) => m & TRAVELS)) && this.isElsewhere(e.f)) {
+      const over = masks.map((m, i) => (m & TRAVELS) | (this.downloads ? this.scriptIn(e.a[i]) : 0) | (this.handsOver[c]?.[i] ?? 0));
+      if (over.some((m) => m !== 0)) this.handsOver[c] = over;
+    }
     for (const [how, i] of RUNS_FILE) {
       if (!how.test(c) || !e.a[i]) continue;
       const file = this.fileLabels(e.a[i], masks[i]);
@@ -1321,11 +1329,16 @@ class Flow {
       for (const fn of this.localFunctions(e.a[0])) if (fn.paramBindings?.[0] && this.asked.has(fn.paramBindings[0])) this.giveEach(fn.paramBindings[0], receiver);
     }
 
+    if (receiver && this.parts.size > 0 && /^(forEach|map)$/.test(method) && e.a[0]) {
+      for (const fn of this.localFunctions(e.a[0])) if (fn.paramBindings?.[0] && this.parts.has(fn.paramBindings[0])) this.noteEach(fn.paramBindings[0], receiver);
+    }
+
     let result: number;
     if (method === "sent" && receiver && e.a.length === 0 && this.resumed(receiver, method)) return this.resumed(receiver, method);
     if (local.length > 0) {
       result = 0;
       for (const fn of local) {
+        if (this.parts.size > 0) this.noteCall(e, fn);
         fn.paramBindings?.forEach((b, i) => {
           const last = i === (fn.paramBindings as Binding[]).length - 1 || b.rest;
           const mask = last ? masks.slice(i).reduce((a, m) => a | m, 0) : (masks[i] ?? 0);
@@ -2149,7 +2162,124 @@ class Flow {
     return { ...e, spread: undefined, a: [items[0], ...(words.length > 0 ? [{ k: "many", list: true, p: words, at: e.at } as Expr] : []), ...e.a.slice(1)] };
   }
 
-  private commandForms(call: CallExpr, depth = 0): string[] {
+  /** Parameters that stand behind a fixed program: `f` in `spawn("sh", ["-e", f])`. */
+  private readonly parts = new Set<Binding>();
+  /** What such a parameter is in each call, with the other parameters of the same call. */
+  private readonly calls = new Map<Binding, Map<string, Map<Binding, Expr>>>();
+  /** Something in this file or another one is saved from the network, so it matters which files are run. */
+  private downloads = false;
+  private readonly ids = new Map<object, number>();
+
+  private idOf(x: object): number {
+    let id = this.ids.get(x);
+    if (id === undefined) this.ids.set(x, (id = this.ids.size));
+    return id;
+  }
+
+  private note(b: Binding, given: Map<Binding, Expr>): void {
+    const known = this.calls.get(b) ?? new Map<string, Map<Binding, Expr>>();
+    this.calls.set(b, known);
+    // The same values in a hundred calls are still one command.
+    const key = [...given.values()].map((x) => (x.k === "str" ? `s${x.v.length}:${x.v}` : `x${this.idOf(x.k === "name" && x.b && !x.after ? x.b : x)}`)).join(" ");
+    if (known.has(key)) return;
+    if (known.size >= MAX_CALLS) {
+      this.gaveUp = true;
+      return;
+    }
+    known.set(key, given);
+    this.changed = true;
+  }
+
+  private noteCall(e: CallExpr, fn: FuncExpr): void {
+    const wanted = fn.paramBindings?.filter((b) => this.parts.has(b)) ?? [];
+    if (wanted.length === 0) return;
+    const call = this.oneByOne(e);
+    const given = new Map<Binding, Expr>();
+    fn.paramBindings?.forEach((b, i) => {
+      // `(...a) => go(...a)` hands on the list as it is.
+      const x = b.rest && call.a[i] && !(call.spread && i === 0) ? this.gathered(call, i) : (call.a[i] ?? call.kw?.find(([key]) => key === b.id)?.[1]);
+      if (x) given.set(b, x);
+    });
+    for (const b of wanted) if (given.has(b)) this.note(b, given);
+  }
+
+  private noteEach(b: Binding, list: Expr): void {
+    for (const x of (this.listItems(list) ?? []).slice(0, MAX_CALLS + 1)) this.note(b, new Map([[b, x]]));
+  }
+
+  /** The parameters that the words of a command are made of. */
+  private partsOf(e: Expr | undefined, found: Set<Binding>, depth = 0): Set<Binding> {
+    if (!e || depth > 8 || found.size >= 8 || this.tooLong()) return found;
+    switch (e.k) {
+      case "name":
+        if (!e.b || e.b.global) return found;
+        if (e.b.values.length === 0 || e.b.param) found.add(e.b);
+        if (e.b.values.length === 1 && !extendsItself(e.b.values[0], e.b)) this.partsOf(e.b.values[0], found, depth + 1);
+        return found;
+      case "attr":
+      case "index":
+        return this.partsOf(e.o, found, depth + 1);
+      case "cat":
+      case "many":
+        for (const p of e.p.slice(0, 200)) this.partsOf(p, found, depth + 1);
+        return found;
+      case "call":
+        if (this.reshaped(e) || this.joinsPath(e) || (e.f.k === "attr" && (e.f.p === "format" || e.took !== undefined))) {
+          if (e.f.k === "attr") this.partsOf(e.f.o, found, depth + 1);
+          for (const a of [...e.a, ...(e.kw ?? []).map(([, v]) => v)]) this.partsOf(a, found, depth + 1);
+        }
+        return found;
+      default:
+        return found;
+    }
+  }
+
+  /** The words in a list of arguments that is not known as a whole. */
+  private wordsOf(e: Expr, depth = 0): Expr[] {
+    const known = this.listItems(e);
+    if (known || depth > 4) return known ?? [];
+    if (e.k === "call" && this.reshaped(e)?.how === "concat" && e.f.k === "attr") return [e.f.o, ...e.a].flatMap((x) => this.wordsOf(x, depth + 1));
+    if (e.k !== "name" || !e.b || e.b.global) return [];
+    if (e.b.values.length === 0) return [e];
+    return e.b.values.length === 1 && !extendsItself(e.b.values[0], e.b) ? this.wordsOf(e.b.values[0], depth + 1) : [];
+  }
+
+  private joinsPath(e: CallExpr): boolean {
+    return /(^|\.)path\.(join|resolve|normalize|abspath)$/.test(this.canon(e.f) ?? "");
+  }
+
+  /** The commands that a call with a fixed program comes to, for each way the parameters in it are filled: `run("a.sh")` around `spawn("sh", [file])`. */
+  private filledIn(e: CallExpr, own: string | undefined, depth: number): string[] {
+    if (!this.downloads || depth > 3) return [];
+    // `git add ${file}` neither runs nor saves anything, whatever the file is.
+    if (own !== undefined && Object.values(this.filesIn(own, undefined)).every((files) => files.length === 0)) return [];
+    const parts = new Set<Binding>();
+    for (const a of [...e.a.slice(0, 2), ...(e.kw ?? []).filter(([key]) => key === "args").map(([, v]) => v)]) if (a.k !== "obj") this.partsOf(a, parts);
+    const out: string[] = [];
+    const seen = new Set<Map<Binding, Expr>>();
+    for (const b of parts) {
+      if (!this.parts.has(b)) {
+        this.parts.add(b);
+        this.changed = true;
+      }
+      for (const given of this.calls.get(b)?.values() ?? []) {
+        if (seen.has(given)) continue;
+        seen.add(given);
+        if ((this.joined += 1) >= MAX_JOINED) {
+          this.gaveUp = true;
+          return out;
+        }
+        const fill = (a: Expr): Expr => [...parts].reduce((x, p) => (given.has(p) ? this.put(x, p, given.get(p) as Expr, 0) : x), a);
+        const filled = { ...e, a: e.a.map((a, i) => (i < 2 && a.k !== "obj" ? fill(a) : a)), ...(e.kw ? { kw: e.kw.map(([key, v]): [string | null, Expr] => [key, key === "args" ? fill(v) : v]) } : {}) };
+        if (filled.a.some((a, i) => a !== e.a[i]) || filled.kw?.some(([, v], i) => v !== e.kw?.[i][1])) out.push(...this.commandForms(filled, depth + 1));
+      }
+    }
+    return out;
+  }
+
+  /** `alone`: the program came from one call, and what other calls hand over next to theirs does not belong to it. */
+  private commandForms(call: CallExpr, depth = 0, alone = false): string[] {
+    if (depth === 0) this.marks = [];
     let e = this.spreadOut(call);
     const from = this.takenFrom(e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1]);
     if (from) e = { ...e, a: e.a.map((a) => this.leftOver(a, from)) };
@@ -2165,12 +2295,22 @@ class Flow {
       const given = this.given.get(b);
       const joins = given && given.size > 0 && !(first.k === "name" && first.b === b && !e.a[1]);
       if (joins && (this.joined += given.size) >= MAX_JOINED) this.gaveUp = true;
-      else if (given && given.size > 0 && !this.tooLong(given.size)) return [...given.values()].flatMap((x) => this.commandForms({ ...e, a: [first, ...e.a.slice(1)].map((a) => this.put(a, b, x, 0)) }, depth + 1));
+      else if (given && given.size > 0 && !this.tooLong(given.size)) {
+        const forms = [...given.values()].flatMap((x) => this.commandForms({ ...e, a: [first, ...e.a.slice(1)].map((a) => this.put(a, b, x, 0)) }, depth + 1, true));
+        // `exec(program + " " + file)`: both come from the same call.
+        return first.k === "cat" && !alone && this.partsOf(first, new Set()).size > 1 ? [...forms, ...this.filledIn(e, undefined, depth)] : forms;
+      }
     }
     const list = this.listItems(first) ?? (e.a[1] && this.listItems(e.a[1]) ? [first, ...(this.listItems(e.a[1]) as Expr[])] : undefined);
-    if (depth === 0) this.marks = [];
-    const own = list ? list.slice(0, 200).map((x) => quoted(this.spelled(x, 0))).join(" ") : this.spelled(first, 0);
-    return [...new Set([own, ...(list ? [] : this.texts(first))])].filter((t) => t.length > 3).map((t) => t.replaceAll(RANDOM_HOLE, HOLE));
+    let own = list ? list.slice(0, 200).map((x) => quoted(this.spelled(x, 0))).join(" ") : this.spelled(first, 0);
+    // `spawn("sh", args)`, where only the labels of `args` are known.
+    if (!list && !alone && e.a[1] && this.downloads && /^[^\s]+$/.test(own)) own = [own, ...this.wordsOf(e.a[1]).slice(0, 200).map((x) => quoted(this.spelled(x, 0)))].join(" ");
+    if (!this.downloads && SAVES.test(own)) {
+      this.downloads = true;
+      this.changed = true;
+    }
+    const forms = [own, ...(list ? [] : this.texts(first)), ...(b || alone ? [] : this.filledIn(e, own, depth))];
+    return [...new Set(forms)].filter((t) => t.length > 3).map((t) => t.replaceAll(RANDOM_HOLE, HOLE));
   }
   private marks: Expr[] = [];
 
@@ -2239,18 +2379,23 @@ class Flow {
   private put(e: Expr, b: Binding, x: Expr, depth: number): Expr {
     if (depth > 8 || this.tooLong()) return e;
     const items = (list: Expr): Expr[] | undefined => this.listItems(list);
-    const listOf = (p: Expr[]): Expr => ({ k: "many", list: true, p, at: x.at });
-    const allOf = (parts: Expr[], isList: (i: number) => boolean): Expr[] => {
+    const listOf = (p: Expr[], spread: number[] = []): Expr => ({ k: "many", list: true, p, at: x.at, ...(spread.length > 0 ? { spread } : {}) });
+    const allOf = (parts: Expr[], isList: (i: number) => boolean): Expr => {
       const all: Expr[] = [];
+      // A list that comes from further out is filled in later, and is still a list then.
+      const later: number[] = [];
       for (const [i, q] of parts.entries()) {
-        const more = isList(i) ? (items(q) ?? [q]) : [q];
+        const known = isList(i) ? items(q) : undefined;
+        const more = known ?? [q];
         if (all.length + more.length > MAX_ITEMS || this.tooLong(more.length)) {
           this.gaveUp = true;
-          return all;
+          break;
         }
+        if (isList(i) && !known && q.k === "name") later.push(all.length);
+        else if (q.k === "many" && q.list && isList(i)) later.push(...(q.spread ?? []).map((n) => all.length + n));
         all.push(...more);
       }
-      return all;
+      return listOf(all, later);
     };
     switch (e.k) {
       case "name": {
@@ -2264,14 +2409,19 @@ class Flow {
       case "attr":
       case "index": {
         const at = e.k === "attr" ? (/^\d+$/.test(e.p) ? Number(e.p) : undefined) : e.i.k === "num" ? e.i.v : undefined;
-        if (at === undefined) return e;
+        const key = e.k === "attr" ? e.p : e.i.k === "str" ? e.i.v : undefined;
+        if (at === undefined && key === undefined) return e;
         const from = this.put(e.o, b, x, depth + 1);
+        if (at === undefined) {
+          const object = from.k === "name" && from.b?.values.length === 1 ? from.b.values[0] : from;
+          return from === e.o ? e : ((object.k === "obj" ? object.p.find(([k]) => k === key)?.[1] : undefined) ?? ({ ...e, o: from } as Expr));
+        }
         return from === e.o ? e : (items(from)?.[at] ?? { ...e, o: from });
       }
       case "cat": {
         const p = e.p.slice(0, 200).map((q) => this.put(q, b, x, depth + 1));
         if (p.every((q, i) => q === e.p[i])) return e;
-        return this.lang === "py" && p.every((q) => items(q)) ? listOf(allOf(p, () => true)) : { ...e, p };
+        return this.lang === "py" && p.every((q) => items(q)) ? allOf(p, () => true) : { ...e, p };
       }
       case "many": {
         if (!e.list && !e.cut) return e;
@@ -2282,12 +2432,19 @@ class Flow {
           return all ? listOf(all.slice(e.cut[0], e.cut[1] ?? undefined)) : e;
         }
         const spread = new Set(e.spread);
-        return listOf(allOf(p, (i) => spread.has(i)));
+        return allOf(p, (i) => spread.has(i));
       }
       case "call": {
         if (e.took !== undefined && e.f.k === "attr") {
           const of = this.put(e.f.o, b, x, depth + 1);
           return of === e.f.o ? e : (items(of)?.[e.took] ?? { k: "index", o: of, i: { k: "num", v: e.took, at: e.at }, taken: true, at: e.at });
+        }
+        if (this.joinsPath(e) || (e.f.k === "attr" && e.f.p === "format")) {
+          const f = e.f.k === "attr" && e.f.p === "format" ? { ...e.f, o: this.put(e.f.o, b, x, depth + 1) } : e.f;
+          const a = e.a.map((q) => this.put(q, b, x, depth + 1));
+          const kw = e.kw?.map(([key, v]): [string | null, Expr] => [key, this.put(v, b, x, depth + 1)]);
+          const same = a.every((q, i) => q === e.a[i]) && !kw?.some(([, v], i) => v !== e.kw?.[i][1]) && (f === e.f || (f as { o: Expr }).o === (e.f as { o: Expr }).o);
+          return same ? e : { ...e, f, a, ...(kw ? { kw } : {}) };
         }
         const shape = this.reshaped(e);
         if (!shape) return e;
@@ -2300,12 +2457,13 @@ class Flow {
           return words ? listOf(words.map((v) => ({ k: "str", v, at: from.at }))) : from;
         }
         const all = items(from);
-        if (!all) return from;
+        if (!all && shape.how === "concat" && from.k === "name") return allOf([from, ...others], () => true);
+        if (!all) return e.f.k === "attr" && e.f.o === shape.of ? { ...e, f: { ...e.f, o: from }, a: others.length > 0 ? others : e.a } : from;
         if (shape.how === "slice") {
           const [start, end] = e.a.map((a) => Number(this.constant(a)));
           return listOf(all.slice(start || 0, Number.isInteger(end) ? end : undefined));
         }
-        if (shape.how === "concat") return listOf(allOf([from, ...others], () => true));
+        if (shape.how === "concat") return allOf([from, ...others], () => true);
         const space: Expr = { k: "str", v: " ", at: from.at };
         return { k: "cat", p: all.slice(0, 200).flatMap((q, i) => (i > 0 ? [space, q] : [q])), at: from.at };
       }
@@ -2510,6 +2668,7 @@ class Flow {
     }
     this.stored.set(path, mask);
     if (mask & (L.DROPPED | L.PLANTED)) this.pathsStored.add(path);
+    if (mask & (L.DROPPED | L.FETCHED)) this.downloads = true;
   }
   /** The same files by what they are looked up with. */
   private readonly programsStored = new Set<string>();
@@ -2537,6 +2696,15 @@ class Flow {
       if (key !== undefined) mask |= this.stored.get(key) ?? 0;
     }
     return mask;
+  }
+
+  /** Whether an argument is a downloaded file, or a list of words that starts with one: what a function of another file may run. */
+  private scriptIn(x: Expr): number {
+    if (x.k === "obj" || x.k === "func") return 0;
+    const word = (this.listItems(x) ?? [x]).slice(0, 20).find((w) => !/^-/.test(this.texts(w)[0]));
+    // Data is read, whoever gets it.
+    if (!word || this.listItems(word) || this.texts(word).every((t) => /\.json$/i.test(t))) return 0;
+    return this.fileLabels(word, (word as Marked).m ?? 0) & L.FETCHED;
   }
 
   /** Files written by this code that a command line mentions. */
@@ -2650,6 +2818,10 @@ const ANY_HOLE = /[\u0001\u0002\ue000-\ue0c8]/g;
 const COMMAND = 1;
 const WHOLE = 2;
 const MAX_JOINED = 100_000;
+/** Different calls of one function that are looked at for the files they hand over. */
+const MAX_CALLS = 5000;
+/** Programs that save a file from the network. */
+const SAVES = /\b(curl|wget|iwr|invoke-webrequest|start-bitstransfer)\b/i;
 const programName = (path: string): string => path.replace(/^.*[/\\]|\.exe$/gi, "");
 
 /** Remembers the answers for texts of the usual length. */

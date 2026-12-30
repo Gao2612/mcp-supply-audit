@@ -82,6 +82,8 @@ export type Target = Expr | { k: "pat"; p: [string | null, Target][]; at: number
 export interface Binding {
   id: string;
   global: boolean;
+  /** A parameter of a function, which can have a value of its own as its default. */
+  param?: boolean;
   /** Calls so far that take the first item out of this list. */
   taken?: number;
   mask: number;

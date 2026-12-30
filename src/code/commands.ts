@@ -30,6 +30,55 @@ const FETCH = /^(curl|wget|iwr|invoke-webrequest|start-bitstransfer)$/;
 /** Options that take the next word with them. */
 const TAKES_VALUE = /^(-X|-W|-Q|-O|-o|-I|-ExecutionPolicy|-ep|-ex|-WindowStyle|-w|--import-map|--config|--loader|-l)$/i;
 
+const NAMES_A_SHELL = /\balias\s|(?:^|[;&|\n])\s*(?:export\s+)?\w+=/;
+/** The word that a command starts with, behind `sudo` and the like. */
+const STARTS_WITH = /(^|[;&|\n({]|\b(?:then|do|else)[ \t])([ \t]*(?:(?:sudo|exec|nohup|env|command|time|do|then|else)[ \t]+)*)(\$\{?\w+\}?|"\$\{?\w+\}?"|[\w.+-]+)(?=(=?))/g;
+const DEFINES = /^\s*([\w.+-]+)=(?:'([^'\n]*)'|"([^"\n]*)"|([^\s;&|'"]*))/;
+
+/**
+ * `alias ls=sh; ls a.sh` and `R=sh; $R a.sh` with the program written out, or
+ * undefined where nothing changes. What this gives is one more way to read a
+ * command and never the only one: a script does not have to follow an alias.
+ */
+export function writtenOut(command: string): string | undefined {
+  const text = command.slice(0, MAX_COMMAND);
+  if (!NAMES_A_SHELL.test(text)) return undefined;
+  let names: Record<string, string> = Object.create(null);
+  let out = "";
+  let last = 0;
+  let seen = 0;
+  let inside = false;
+  for (const m of [...text.matchAll(STARTS_WITH)].slice(0, 2000)) {
+    const word = m[3];
+    const at = m.index + m[1].length + m[2].length;
+    for (; seen < at; seen++) inside = text[seen] === "\n" ? false : /["']/.test(text[seen]) ? !inside : inside;
+    // `echo "x; alias ls=sh"` defines nothing.
+    if (inside) continue;
+    if (word === "alias") {
+      let rest = text.slice(at + 5, at + 2000);
+      for (let d = DEFINES.exec(rest); d; d = DEFINES.exec(rest)) {
+        names[d[1]] = d[2] ?? d[3] ?? d[4];
+        rest = rest.slice(d[0].length);
+      }
+    } else if (word === "unalias") {
+      const gone = text.slice(at + 7, at + 500).split(/[;&|\n]/, 1)[0].split(/\s+/);
+      names = Object.assign(Object.create(null), Object.fromEntries(Object.entries(names).filter(([name]) => !gone.includes(name))));
+    } else if (word === "export" || m[4] === "=") {
+      const from = word === "export" ? at + 6 : at;
+      const d = DEFINES.exec(text.slice(from, from + 1000));
+      // `A=1 program` sets A for that program alone.
+      if (d && /^\s*([;&|\n]|$)/.test(text.slice(from + d[0].length, from + 1100))) names[`$${d[1]}`] = d[2] ?? d[3] ?? d[4];
+    } else {
+      const value = names[word.replace(/["{}]/g, "")];
+      if (value === undefined || value.trim() === "") continue;
+      out += text.slice(last, at) + value;
+      last = at + word.length;
+      if (out.length > 5 * MAX_COMMAND) break;
+    }
+  }
+  return last === 0 ? undefined : out + text.slice(last);
+}
+
 /** Splits a command line into the programs it starts. It knows the common quotes and operators, not the whole language of a shell. */
 function steps(command: string): Step[] {
   const text = command.slice(0, MAX_COMMAND).replace(/\\\r?\n/g, " ");
@@ -150,8 +199,11 @@ function savedBy(words: string[], program: string): { file?: string; dir?: strin
 /** The script that `sh x`, `python -u x` or `powershell -File x` runs. */
 function scriptOf(words: string[], program: string): string[] {
   const found: string[] = [];
+  // `node -e` takes a program. `sh -e` stops at the first error and then takes a script like any other.
+  const isShell = /^(ba|z|da|k|a)?sh$/.test(program);
   for (let i = 1; i < words.length; i++) {
     const w = words[i];
+    if (isShell && /^-[ep]$/.test(w)) continue;
     if (/^(-r|--require|--import|--loader|-File)$/i.test(w)) {
       if (words[i + 1] !== undefined) found.push(words[++i]);
       if (/^-File$/i.test(w)) return found;
@@ -171,6 +223,13 @@ function scriptOf(words: string[], program: string): string[] {
 /** Which files a command saves from the network, runs and renames. */
 export function filesIn(command: string, dir?: string, depth = 0): FileUse {
   const use: FileUse = { saves: [], runs: [], moves: [] };
+  const other = depth < 4 ? writtenOut(command) : undefined;
+  if (other !== undefined) {
+    const more = filesIn(other, dir, 4);
+    use.saves.push(...more.saves);
+    use.runs.push(...more.runs);
+    use.moves.push(...more.moves);
+  }
   const at = (list: string[], path: string | undefined): void => {
     if (path !== undefined && path !== "" && path !== "-") list.push(resolvePath(path, dir));
   };
