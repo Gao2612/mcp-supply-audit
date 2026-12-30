@@ -1,3 +1,4 @@
+import { writtenOut } from "./commands.js";
 import { credentialKind, hostOf, isCollector, isKnownInstaller, isPublicIp, SECRET_ENV, urlsIn } from "./places.js";
 
 export type ShellSign =
@@ -123,8 +124,10 @@ const WINDOW = 20_000;
 export function readShell(command: string): ShellSign[] {
   // Filler must not push the rest out of sight, so very long words are cut and long texts are read in overlapping pieces.
   const text = (command.length > WINDOW ? command.replace(/[^\s;&|]{2000,}/g, (w) => w.slice(0, 500) + w.slice(-500)) : command).replace(/\\\r?\n/g, " ");
-  if (text.length <= WINDOW) return readPiece(text);
+  const other = writtenOut(text);
+  if (text.length <= WINDOW && other === undefined) return readPiece(text);
   const signs = new Map<string, ShellSign>();
+  if (other !== undefined) for (const s of readPiece(other.slice(0, WINDOW))) signs.set(JSON.stringify(s), s);
   for (let at = 0; at < Math.min(text.length, 2_000_000); at += WINDOW - 5000) for (const s of readPiece(text.slice(at, at + WINDOW))) signs.set(JSON.stringify(s), s);
   return [...signs.values()];
 }
