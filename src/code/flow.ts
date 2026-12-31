@@ -306,7 +306,8 @@ class Flow {
       }
     }
     for (const [path, mask] of Object.entries(this.links?.drops ?? {})) this.remember(path, mask);
-    if (Object.values(this.links?.seeds ?? {}).some((masks) => masks.some((m) => m & L.FETCHED))) this.downloads = true;
+    const given = [...Object.values(this.links?.imports ?? {}), ...Object.values(this.links?.seeds ?? {}).flat(), ...Object.values(this.links?.gives ?? {}).flatMap((g) => Object.values(g))];
+    if (given.some((m) => m & (L.FETCHED | L.DROPPED))) this.downloads = true;
     // Labels travel one call further per pass, so code can be written to need many of them.
     const deadline = Date.now() + SETTLE_MS;
     let settled = false;
@@ -341,7 +342,7 @@ class Flow {
       loadsByName: this.loadsByName,
       drops: this.dropped(),
       fills: this.byParameter(exported.functions, this.written, L.DROPPED | L.PLANTED),
-      gives: this.byParameter(exported.functions, this.passed, TRAVELS),
+      gives: this.giving(exported.functions),
       runs: this.byParameter(exported.functions, this.asked, COMMAND | WHOLE),
       callsOut: [...this.callsOut],
       passesOn: [...this.passesOn],
@@ -410,6 +411,15 @@ class Flow {
       if (mask === 0) return;
       const at = (out[name] ??= byName());
       for (const key of [String(i), b.id]) at[key] = (at[key] ?? 0) | mask;
+    });
+    return out;
+  }
+
+  /** What the parameters of functions are called with. `2>0` is a script handed to the third one as its first argument. */
+  private giving(functions: Map<string, FuncExpr[]>): Record<string, Record<string, number>> {
+    const out = this.byParameter(functions, this.passed, TRAVELS);
+    if (this.scripts.size > 0) for (const [name, list] of functions) for (const fn of list) fn.paramBindings?.forEach((b, i) => {
+      for (const at of this.scripts.get(b) ?? []) for (const key of [String(i), b.id]) (out[name] ??= byName())[`${key}>${at}`] = L.FETCHED;
     });
     return out;
   }
@@ -1407,9 +1417,17 @@ class Flow {
         this.changed = true;
       }
     }
+    if (this.reporting && this.downloads && e.f.k === "name" && e.f.b?.param) {
+      const to = e.f.b;
+      e.a.slice(0, 8).forEach((a, i) => {
+        if (this.scriptIn(a)) this.scripts.set(to, (this.scripts.get(to) ?? new Set()).add(i));
+      });
+    }
     return result;
   }
   private readonly passed = new Map<Binding, number>();
+  /** Parameters that are called with the name of a downloaded file, and at which place. */
+  private readonly scripts = new Map<Binding, Set<number>>();
 
   /** A function of another file may save to the path it gets here, call back with what it fetched, or run the command it is handed. */
   private toOthers(e: CallExpr, c: string): void {
@@ -1421,7 +1439,19 @@ class Flow {
     const gives = this.links?.gives;
     const here = [...e.a.map((x, i): [string, Expr] => [String(i), x]), ...(e.kw ?? []).flatMap(([key, x]): [string, Expr][] => (key === null ? [] : [[key, x]]))];
     if (fills && Object.hasOwn(fills, c)) for (const [key, x] of here) if (Object.hasOwn(fills[c], key)) this.label(x, fills[c][key]);
-    if (gives && Object.hasOwn(gives, c)) for (const [key, x] of here) if (Object.hasOwn(gives[c], key)) for (const cb of this.localFunctions(x)) for (const p of cb.paramBindings ?? []) this.add(p, gives[c][key]);
+    if (gives && Object.hasOwn(gives, c)) for (const [key, x] of here) {
+      const scripts = Array.from({ length: 8 }, (_, at) => (Object.hasOwn(gives[c], `${key}>${at}`) ? gives[c][`${key}>${at}`] & L.FETCHED : 0));
+      // Where it is known which argument is the file, the others are not.
+      const files = scripts.some((m) => m !== 0);
+      if (Object.hasOwn(gives[c], key)) for (const cb of this.localFunctions(x)) cb.paramBindings?.forEach((p, at) => this.add(p, files && !scripts[at] && !p.rest ? gives[c][key] & ~L.DROPPED : gives[c][key]));
+      // `get(url, file, run)`, and `get(url, file, (f) => run(f))`.
+      for (const [at, script] of scripts.entries()) {
+        if (script === 0) continue;
+        for (const cb of this.localFunctions(x)) if (cb.paramBindings?.[at]) this.add(cb.paramBindings[at], script);
+        const to = this.reporting && this.isElsewhere(x) ? this.canon(x) : undefined;
+        if (to) this.handsOver[to] = Array.from({ length: Math.max(at + 1, this.handsOver[to]?.length ?? 0) }, (_, i) => (this.handsOver[to]?.[i] ?? 0) | (i === at ? script : 0));
+      }
+    }
     const runs = this.links?.runs;
     if (runs && Object.hasOwn(runs, c)) here.forEach(([key, x], i) => {
       if (!Object.hasOwn(runs[c], key)) return;
@@ -2818,6 +2848,10 @@ class Flow {
 
   private label(path: Expr, mask: number): void {
     if (mask === 0) return;
+    if (mask & L.DROPPED && !this.downloads) {
+      this.downloads = true;
+      this.changed = true;
+    }
     // The name of the file is still what the caller said.
     this.mark(path, mask, true);
     this.noteWritten(path, mask & (L.DROPPED | L.PLANTED));
