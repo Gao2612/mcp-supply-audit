@@ -1,9 +1,11 @@
-import { writtenOut } from "./commands.js";
+import { filesIn, isGitHook, writtenOut } from "./commands.js";
 import { credentialKind, hostOf, isCollector, isKnownInstaller, isPublicIp, SECRET_ENV, urlsIn } from "./places.js";
 
 export type ShellSign =
   | { kind: "pipe-to-shell"; known: boolean }
   | { kind: "download-and-run" }
+  /** Saves a download where git starts it. */
+  | { kind: "download-as-hook" }
   | { kind: "encoded-command" }
   | { kind: "reverse-shell" }
   | { kind: "sends-secrets"; what: string }
@@ -141,6 +143,8 @@ function readPiece(text: string): ShellSign[] {
     signs.push({ kind: "download-and-run" });
   } else if (runsWhatItSaved(text, SAVED) || runsWhatItSaved(text, SAVED_AS_NAMED)) {
     signs.push({ kind: "download-and-run" });
+  } else if (/hooks|\.husky/.test(text) && savesHook(text)) {
+    signs.push({ kind: "download-as-hook" });
   }
   if (
     /\bbase64\s+(?:-d|-D|--decode)\b[^|\n]{0,500}\|\s*(?:\w+\s*\|\s*)?(?:sudo\s+)?(?:ba|z|da)?sh\b/i.test(text) ||
@@ -167,6 +171,11 @@ function readPiece(text: string): ShellSign[] {
   const registry = /(?:--registry|--index-url|--extra-index-url|-i|registry\s+set|set\s+registry)[\s=]+["']?(https?:\/\/[^\s"']+)/i.exec(text);
   if (registry && !isUsualRegistry(registry[1])) signs.push({ kind: "other-registry", url: registry[1] });
   return signs;
+}
+
+function savesHook(text: string): boolean {
+  const { saves, moves } = filesIn(text);
+  return saves.some(isGitHook) || moves.some(([from, to]) => isGitHook(to) && saves.includes(from));
 }
 
 const USUAL_REGISTRIES = /(^|\.)(npmjs\.org|npmjs\.com|yarnpkg\.com|npmmirror\.com|npm\.taobao\.org|pkg\.github\.com|jsr\.io|pypi\.org|pythonhosted\.org|pytorch\.org|tuna\.tsinghua\.edu\.cn|aliyun\.com|huaweicloud\.com|tencent\.com|ustc\.edu\.cn|douban\.com)$/i;

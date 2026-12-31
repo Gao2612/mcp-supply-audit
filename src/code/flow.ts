@@ -1,6 +1,6 @@
 import { Binding, CallExpr, Expr, FuncExpr, NameExpr, Target } from "./ir.js";
 import { credentialKind, HOSTED_CLIENT, isPublicIp, loginKind, MENTIONS_CREDENTIALS, SECRET_ENV, urlsIn } from "./places.js";
-import { FileUse, filesIn, FIRST_MARK, HOOKS, Look, lookOf, lookOfLine, MARKS } from "./commands.js";
+import { FileUse, filesIn, FIRST_MARK, HOOKS, isGitHook, Look, lookOf, lookOfLine, MARKS } from "./commands.js";
 import { Names } from "./find.js";
 import { readShell, ShellSign } from "./shell.js";
 
@@ -60,6 +60,8 @@ export type FlowEvent =
   /** Code handed to another interpreter, as in `python -c "..."`. */
   | { kind: "nested"; at: number; lang: Lang; source: string; /** Only looks like code. */ guess?: boolean }
   | { kind: "send"; at: number; sink: string; mask: number; to: string[]; secrets: string[]; /** The library whose account it goes to. */ through?: string }
+  /** Code from elsewhere saved where git starts it. */
+  | { kind: "hook"; at: number; mask: number }
   | { kind: "remote-shell"; at: number }
   | { kind: "random-host"; at: number; url: string }
   | { kind: "ip"; at: number; host: string }
@@ -322,6 +324,7 @@ class Flow {
     this.net = 0;
     this.writes = 0;
     this.visitFunc(this.program);
+    for (const [at, mask] of this.hooks) this.emit({ kind: "hook", at, mask });
     return {
       settled: settled && !this.gaveUp,
       events: [...this.events.values()].sort((a, b) => a.at - b.at),
@@ -2143,8 +2146,8 @@ class Flow {
 
   private savesByCommand(e: CallExpr): void {
     for (const { saves, moves } of this.fileUses(e)) {
-      for (const path of saves) this.fetch(path, L.FETCHED);
-      for (const [from, to] of moves) this.fetch(to, this.fetched(from));
+      for (const path of saves) this.fetch(path, L.FETCHED, e.at);
+      for (const [from, to] of moves) this.fetch(to, this.fetched(from), e.at);
     }
   }
 
@@ -2706,12 +2709,16 @@ class Flow {
     return String.fromCharCode(FIRST_MARK + this.marks.length - 1);
   }
 
-  private fetch(path: string, mask: number): void {
+  private fetch(path: string, mask: number, at: number): void {
     if (mask === 0) return;
     if (isMark(path)) {
       const e = this.marks[path.charCodeAt(0) - FIRST_MARK];
-      if (e) this.mark(e, mask, true);
+      if (e) {
+        this.mark(e, mask, true);
+        this.noteHook(this.texts(e), mask, at);
+      }
     } else {
+      this.noteHook([path], mask, at);
       this.storeAt(path.replace(MARK, HOLE), mask);
     }
   }
@@ -2822,7 +2829,11 @@ class Flow {
   private passOn(e: CallExpr): void {
     const list = e.a.slice(0, 2).flatMap((a) => this.listItems(a) ?? []);
     if (list.length === 0) for (const t of this.commandTexts(e)) for (const w of t.split(/[\s"']+/).slice(1)) if (/[/.]/.test(w) && !w.startsWith("-")) this.storeAt(w, L.DROPPED);
-    for (const item of list) if (this.constant(item) === undefined || /[/.]/.test(this.constant(item) ?? "")) if (item !== list[0] && !/^-/.test(this.texts(item)[0])) this.label(item, L.DROPPED);
+    for (const item of list) if (this.constant(item) === undefined || /[/.]/.test(this.constant(item) ?? "")) if (item !== list[0] && !/^-/.test(this.texts(item)[0])) {
+      this.mark(item, L.DROPPED, true);
+      this.noteWritten(item, L.DROPPED);
+      for (const t of this.texts(item)) this.storeAt(t, L.DROPPED);
+    }
   }
 
   /** The file behind an open handle: `f` from `open(p, "wb")`, a temporary file, or the number that `mkstemp()` gave. */
@@ -2855,8 +2866,16 @@ class Flow {
     // The name of the file is still what the caller said.
     this.mark(path, mask, true);
     this.noteWritten(path, mask & (L.DROPPED | L.PLANTED));
-    for (const t of this.texts(path)) this.storeAt(t, mask);
+    const texts = this.texts(path);
+    for (const t of texts) this.storeAt(t, mask);
+    this.noteHook(texts, mask, path.at);
   }
+
+  private noteHook(paths: string[], mask: number, at: number): void {
+    if (mask & (L.DROPPED | L.FETCHED | L.PLANTED) && paths.some(isGitHook)) this.hooks.set(at, (this.hooks.get(at) ?? 0) | mask);
+  }
+  /** Where a git hook is filled with code from elsewhere. */
+  private readonly hooks = new Map<number, number>();
 
   private writing?: Expr;
 

@@ -333,6 +333,11 @@ export function lookOf(words: string[], isDownload: (word: string, i: number) =>
   return undefined;
 }
 
+const HOOK_NAMES = "(?:applypatch-msg|pre-applypatch|post-applypatch|pre-commit|pre-merge-commit|prepare-commit-msg|commit-msg|post-commit|pre-rebase|post-checkout|post-merge|pre-push|pre-receive|proc-receive|post-receive|post-update|reference-transaction|push-to-checkout|pre-auto-gc|post-rewrite|sendemail-validate|fsmonitor-watchman|post-index-change)";
+const HOOK = new RegExp(String.raw`(^|[/\\])(?:hooks|\.husky(?:[/\\]_)?)[/\\]${HOOK_NAMES}$|(^|[/\\])\.git[/\\](?:.*[/\\])?hooks[/\\](?:update|[\x01\x02\ue000-\ue0c8]+)$`);
+/** Whether git starts this file by itself: `.git/hooks/pre-commit`. The samples that git puts there do nothing. */
+export const isGitHook = (path: string): boolean => HOOK.test(path);
+
 /** Files that git starts by itself, or that hold its settings. */
 export const HOOKS = /\.git|\.husky|hooks|(^|[/\\\x01])(pre|post|prepare|commit|update|applypatch|fsmonitor|push|reference|sendemail|proc|p4)[^/\\.]*$/i;
 
