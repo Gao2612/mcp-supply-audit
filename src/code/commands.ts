@@ -333,13 +333,30 @@ export function lookOf(words: string[], isDownload: (word: string, i: number) =>
   return undefined;
 }
 
-const HOOK_NAMES = "(?:applypatch-msg|pre-applypatch|post-applypatch|pre-commit|pre-merge-commit|prepare-commit-msg|commit-msg|post-commit|pre-rebase|post-checkout|post-merge|pre-push|pre-receive|proc-receive|post-receive|post-update|reference-transaction|push-to-checkout|pre-auto-gc|post-rewrite|sendemail-validate|fsmonitor-watchman|post-index-change)";
-const HOOK = new RegExp(String.raw`(^|[/\\])(?:hooks|\.husky(?:[/\\]_)?)[/\\]${HOOK_NAMES}$|(^|[/\\])\.git[/\\](?:.*[/\\])?hooks[/\\](?:update|[\x01\x02\ue000-\ue0c8]+)$`);
+const HOOK_NAME = /^(applypatch-msg|pre-applypatch|post-applypatch|pre-commit|pre-merge-commit|prepare-commit-msg|commit-msg|post-commit|pre-rebase|post-checkout|post-merge|pre-push|pre-receive|proc-receive|post-receive|post-update|reference-transaction|push-to-checkout|pre-auto-gc|post-rewrite|sendemail-validate|fsmonitor-watchman|post-index-change)$/;
+/** A longer path cannot be opened, and a package can hold one of a million characters. */
+const MAX_PATH = 4096;
+
 /** Whether git starts this file by itself: `.git/hooks/pre-commit`. The samples that git puts there do nothing. */
-export const isGitHook = (path: string): boolean => HOOK.test(path);
+export function isGitHook(path: string): boolean {
+  const parts = path.slice(-MAX_PATH).toLowerCase().split(/[/\\]+(?:\.[/\\]+)*/);
+  const name = parts.pop() as string;
+  const folder = parts.pop();
+  if (folder === ".husky" || (folder === "_" && parts.pop() === ".husky")) return HOOK_NAME.test(name);
+  if (folder !== "hooks") return false;
+  // A name like `update`, or one that is not known, takes more to go by.
+  return HOOK_NAME.test(name) || (/^(update|[\x01\x02\ue000-\ue0c8]+)$/.test(name) && parts.includes(".git"));
+}
 
 /** Files that git starts by itself, or that hold its settings. */
-export const HOOKS = /\.git|\.husky|hooks|(^|[/\\\x01])(pre|post|prepare|commit|update|applypatch|fsmonitor|push|reference|sendemail|proc|p4)[^/\\.]*$/i;
+export function mayBeHook(path: string): boolean {
+  if (/\.git|\.husky|hooks/i.test(path)) return true;
+  const name = baseOf(path);
+  const dot = name.lastIndexOf(".");
+  // What stands before a part that is not known can end in a slash.
+  const starts = name.slice(dot + 1).split("\x01").slice(dot < 0 ? 0 : 1);
+  return starts.some((s) => /^(pre|post|commit|update|applypatch|fsmonitor|push|reference|sendemail|proc|p4)/i.test(s));
+}
 
 /**
  * `git add` puts a copy of a file in the index, and `git commit -m` keeps it.
@@ -348,8 +365,8 @@ export const HOOKS = /\.git|\.husky|hooks|(^|[/\\\x01])(pre|post|prepare|commit|
  */
 function keepsInGit(rest: string[]): boolean {
   const all = (known: RegExp, word: (w: string) => boolean) => rest.slice(1).every((w, i) => /^(-\w*m|--message)$/.test(rest[i]) || (w.startsWith("-") ? known.test(w) : word(w)));
-  if (rest[0] === "add") return all(/^(-[AfNuv]+|--|--all|--force|--update|--verbose|--intent-to-add)$/, (w) => !HOOKS.test(w) && (/\.\w+$/.test(w) || /^[\w.@+-]+$/.test(baseOf(w))));
-  if (rest[0] === "commit") return rest.some((w) => /^(-\w*m|--message(=.*)?)$/.test(w)) && all(/^(-[aqsnvm]+|--|--message=.*|--all|--quiet|--no-verify|--allow-empty|--signoff)$/, (w) => !HOOKS.test(w));
+  if (rest[0] === "add") return all(/^(-[AfNuv]+|--|--all|--force|--update|--verbose|--intent-to-add)$/, (w) => !mayBeHook(w) && (/\.\w+$/.test(w) || /^[\w.@+-]+$/.test(baseOf(w))));
+  if (rest[0] === "commit") return rest.some((w) => /^(-\w*m|--message(=.*)?)$/.test(w)) && all(/^(-[aqsnvm]+|--|--message=.*|--all|--quiet|--no-verify|--allow-empty|--signoff)$/, (w) => !mayBeHook(w));
   return rest[0] === "push" && all(/^(-[ufq]+|--force|--quiet|--set-upstream|--tags|--follow-tags)$/, (w) => /^[\w./-]+$/.test(w));
 }
 

@@ -1,6 +1,6 @@
 import { Binding, CallExpr, Expr, FuncExpr, NameExpr, Target } from "./ir.js";
 import { credentialKind, HOSTED_CLIENT, isPublicIp, loginKind, MENTIONS_CREDENTIALS, SECRET_ENV, urlsIn } from "./places.js";
-import { FileUse, filesIn, FIRST_MARK, HOOKS, isGitHook, Look, lookOf, lookOfLine, MARKS } from "./commands.js";
+import { FileUse, filesIn, FIRST_MARK, isGitHook, Look, lookOf, lookOfLine, MARKS, mayBeHook } from "./commands.js";
 import { Names } from "./find.js";
 import { readShell, ShellSign } from "./shell.js";
 
@@ -2764,7 +2764,7 @@ class Flow {
     const names = texts.map((t) => t.trim().split(/[\s"']/)[0]).map(programName);
     if (names.some((name) => this.programsStored.has(name))) return undefined;
     // `git commit` starts the hooks.
-    if (texts.some((t) => /\bgit\b/.test(t)) && (this.programsStored.has("git") || [...this.stored.keys()].some((f) => HOOKS.test(f)))) return undefined;
+    if (texts.some((t) => /\bgit\b/.test(t)) && (this.programsStored.has("git") || [...this.stored.keys()].some(mayBeHook))) return undefined;
     return looks.find((l) => l !== "reads") ?? "reads";
   }
 
