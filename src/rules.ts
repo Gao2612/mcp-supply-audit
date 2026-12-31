@@ -80,6 +80,15 @@ function addressesOf(flow: FlowResult): Addresses {
   return known;
 }
 
+const hooks = new WeakMap<FlowResult, Set<number>>();
+
+/** Where a file saves a git hook. */
+function hooksOf(flow: FlowResult): Set<number> {
+  let known = hooks.get(flow);
+  if (!known) hooks.set(flow, (known = new Set(flow.events.filter((e) => e.kind === "hook").map((e) => e.at))));
+  return known;
+}
+
 /**
  * In a bundle of many libraries, two things in the same file can be strangers to
  * each other. Code that stands next to a network call is not: padding a file
@@ -494,7 +503,7 @@ function plantedHit(at: number, when: string | undefined): Hit {
 
 function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, context: CodeContext, when: string | undefined): Hit[] {
   // The same hook is found by following the file as well.
-  const signs = flow.events.some((x) => x.kind === "hook" && x.at === e.at) ? e.signs.filter((s) => s.kind !== "download-as-hook") : e.signs;
+  const signs = e.signs.some((s) => s.kind === "download-as-hook") && hooksOf(flow).has(e.at) ? e.signs.filter((s) => s.kind !== "download-as-hook") : e.signs;
   const hits = shellHits(signs, e.at, context.install ? "install" : "code");
   if (e.mask & L.PAYLOAD && (e.steered || e.encoded)) {
     hits.push({
