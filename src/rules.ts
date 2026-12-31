@@ -521,7 +521,9 @@ function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, con
       mayBeFine: "Wrappers around native tools fetch their binary this way. Check the address and whether a checksum is verified.",
       ...(e.look ? { look: e.look, ...(e.callers ? { callers: e.callers } : {}) } : {})
     });
-  } else if (e.mask & L.REMOTE && e.steered && e.shell) {
+  }
+  // A helper can be handed a downloaded file in one call and a command from the network in another.
+  if (e.mask & L.REMOTE && e.steered && e.shell && !(e.mask & (L.PAYLOAD | L.PLANTED))) {
     hits.push({
       rule: "SA-005",
       level: inBundle(context, flow, e.at) ? "notice" : "high",
