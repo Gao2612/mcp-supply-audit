@@ -1,6 +1,6 @@
 import { Binding, CallExpr, Expr, FuncExpr, NameExpr, Target } from "./ir.js";
 import { credentialKind, HOSTED_CLIENT, isPublicIp, loginKind, MENTIONS_CREDENTIALS, SECRET_ENV, urlsIn } from "./places.js";
-import { FileUse, filesIn, FIRST_MARK, HOOKS, Look, lookOf, lookOfLine, MARKS } from "./commands.js";
+import { FileUse, filesIn, FIRST_MARK, isGitHook, Look, lookOf, lookOfLine, MARKS, mayBeHook } from "./commands.js";
 import { Names } from "./find.js";
 import { readShell, ShellSign } from "./shell.js";
 
@@ -60,6 +60,8 @@ export type FlowEvent =
   /** Code handed to another interpreter, as in `python -c "..."`. */
   | { kind: "nested"; at: number; lang: Lang; source: string; /** Only looks like code. */ guess?: boolean }
   | { kind: "send"; at: number; sink: string; mask: number; to: string[]; secrets: string[]; /** The library whose account it goes to. */ through?: string }
+  /** Code from elsewhere saved where git starts it. */
+  | { kind: "hook"; at: number; mask: number }
   | { kind: "remote-shell"; at: number }
   | { kind: "random-host"; at: number; url: string }
   | { kind: "ip"; at: number; host: string }
@@ -306,7 +308,8 @@ class Flow {
       }
     }
     for (const [path, mask] of Object.entries(this.links?.drops ?? {})) this.remember(path, mask);
-    if (Object.values(this.links?.seeds ?? {}).some((masks) => masks.some((m) => m & L.FETCHED))) this.downloads = true;
+    const given = [...Object.values(this.links?.imports ?? {}), ...Object.values(this.links?.seeds ?? {}).flat(), ...Object.values(this.links?.gives ?? {}).flatMap((g) => Object.values(g))];
+    if (given.some((m) => m & (L.FETCHED | L.DROPPED))) this.downloads = true;
     // Labels travel one call further per pass, so code can be written to need many of them.
     const deadline = Date.now() + SETTLE_MS;
     let settled = false;
@@ -321,6 +324,7 @@ class Flow {
     this.net = 0;
     this.writes = 0;
     this.visitFunc(this.program);
+    for (const [at, mask] of this.hooks) this.emit({ kind: "hook", at, mask });
     return {
       settled: settled && !this.gaveUp,
       events: [...this.events.values()].sort((a, b) => a.at - b.at),
@@ -341,7 +345,7 @@ class Flow {
       loadsByName: this.loadsByName,
       drops: this.dropped(),
       fills: this.byParameter(exported.functions, this.written, L.DROPPED | L.PLANTED),
-      gives: this.byParameter(exported.functions, this.passed, TRAVELS),
+      gives: this.giving(exported.functions),
       runs: this.byParameter(exported.functions, this.asked, COMMAND | WHOLE),
       callsOut: [...this.callsOut],
       passesOn: [...this.passesOn],
@@ -410,6 +414,15 @@ class Flow {
       if (mask === 0) return;
       const at = (out[name] ??= byName());
       for (const key of [String(i), b.id]) at[key] = (at[key] ?? 0) | mask;
+    });
+    return out;
+  }
+
+  /** What the parameters of functions are called with. `2>0` is a script handed to the third one as its first argument. */
+  private giving(functions: Map<string, FuncExpr[]>): Record<string, Record<string, number>> {
+    const out = this.byParameter(functions, this.passed, TRAVELS);
+    if (this.scripts.size > 0) for (const [name, list] of functions) for (const fn of list) fn.paramBindings?.forEach((b, i) => {
+      for (const at of this.scripts.get(b) ?? []) for (const key of [String(i), b.id]) (out[name] ??= byName())[`${key}>${at}`] = L.FETCHED;
     });
     return out;
   }
@@ -1407,9 +1420,17 @@ class Flow {
         this.changed = true;
       }
     }
+    if (this.reporting && this.downloads && e.f.k === "name" && e.f.b?.param) {
+      const to = e.f.b;
+      e.a.slice(0, 8).forEach((a, i) => {
+        if (this.scriptIn(a)) this.scripts.set(to, (this.scripts.get(to) ?? new Set()).add(i));
+      });
+    }
     return result;
   }
   private readonly passed = new Map<Binding, number>();
+  /** Parameters that are called with the name of a downloaded file, and at which place. */
+  private readonly scripts = new Map<Binding, Set<number>>();
 
   /** A function of another file may save to the path it gets here, call back with what it fetched, or run the command it is handed. */
   private toOthers(e: CallExpr, c: string): void {
@@ -1421,7 +1442,19 @@ class Flow {
     const gives = this.links?.gives;
     const here = [...e.a.map((x, i): [string, Expr] => [String(i), x]), ...(e.kw ?? []).flatMap(([key, x]): [string, Expr][] => (key === null ? [] : [[key, x]]))];
     if (fills && Object.hasOwn(fills, c)) for (const [key, x] of here) if (Object.hasOwn(fills[c], key)) this.label(x, fills[c][key]);
-    if (gives && Object.hasOwn(gives, c)) for (const [key, x] of here) if (Object.hasOwn(gives[c], key)) for (const cb of this.localFunctions(x)) for (const p of cb.paramBindings ?? []) this.add(p, gives[c][key]);
+    if (gives && Object.hasOwn(gives, c)) for (const [key, x] of here) {
+      const scripts = Array.from({ length: 8 }, (_, at) => (Object.hasOwn(gives[c], `${key}>${at}`) ? gives[c][`${key}>${at}`] & L.FETCHED : 0));
+      // Where it is known which argument is the file, the others are not.
+      const files = scripts.some((m) => m !== 0);
+      if (Object.hasOwn(gives[c], key)) for (const cb of this.localFunctions(x)) cb.paramBindings?.forEach((p, at) => this.add(p, files && !scripts[at] && !p.rest ? gives[c][key] & ~L.DROPPED : gives[c][key]));
+      // `get(url, file, run)`, and `get(url, file, (f) => run(f))`.
+      for (const [at, script] of scripts.entries()) {
+        if (script === 0) continue;
+        for (const cb of this.localFunctions(x)) if (cb.paramBindings?.[at]) this.add(cb.paramBindings[at], script);
+        const to = this.reporting && this.isElsewhere(x) ? this.canon(x) : undefined;
+        if (to) this.handsOver[to] = Array.from({ length: Math.max(at + 1, this.handsOver[to]?.length ?? 0) }, (_, i) => (this.handsOver[to]?.[i] ?? 0) | (i === at ? script : 0));
+      }
+    }
     const runs = this.links?.runs;
     if (runs && Object.hasOwn(runs, c)) here.forEach(([key, x], i) => {
       if (!Object.hasOwn(runs[c], key)) return;
@@ -2113,8 +2146,8 @@ class Flow {
 
   private savesByCommand(e: CallExpr): void {
     for (const { saves, moves } of this.fileUses(e)) {
-      for (const path of saves) this.fetch(path, L.FETCHED);
-      for (const [from, to] of moves) this.fetch(to, this.fetched(from));
+      for (const path of saves) this.fetch(path, L.FETCHED, e.at);
+      for (const [from, to] of moves) this.fetch(to, this.fetched(from), e.at);
     }
   }
 
@@ -2398,10 +2431,13 @@ class Flow {
     const parts = new Set<Binding>();
     for (const a of [...e.a.slice(0, 2), ...(e.kw ?? []).filter(([key]) => key === "args").map(([, v]) => v)]) if (a.k !== "obj") this.partsOf(a, parts);
     if (idle) {
-      // Whether it only looks at them takes knowing what they are.
-      for (const b of parts) if (!this.parts.has(b)) {
-        this.parts.add(b);
-        this.changed = true;
+      // Whether it only looks at them takes knowing what they are, also when a function hands on what it was given.
+      for (const b of parts) {
+        if (!this.parts.has(b)) {
+          this.parts.add(b);
+          this.changed = true;
+        }
+        if (parts.size < 50) for (const given of [...(this.calls.get(b)?.values() ?? [])].slice(0, 200)) this.partsOf(given.get(b), new Set()).forEach((p) => parts.add(p));
       }
       return [];
     }
@@ -2676,12 +2712,16 @@ class Flow {
     return String.fromCharCode(FIRST_MARK + this.marks.length - 1);
   }
 
-  private fetch(path: string, mask: number): void {
+  private fetch(path: string, mask: number, at: number): void {
     if (mask === 0) return;
     if (isMark(path)) {
       const e = this.marks[path.charCodeAt(0) - FIRST_MARK];
-      if (e) this.mark(e, mask, true);
+      if (e) {
+        this.mark(e, mask, true);
+        this.noteHook(this.texts(e), mask, at);
+      }
     } else {
+      this.noteHook([path], mask, at);
       this.storeAt(path.replace(MARK, HOLE), mask);
     }
   }
@@ -2697,15 +2737,16 @@ class Flow {
   }
 
   /** Whether a command that is handed a downloaded file only looks at it or opens it in an editor. */
-  private looksAt(e: CallExpr, c: string, texts: string[]): Look | undefined {
+  private looksAt(e: CallExpr, c: string, texts: string[], depth = 0): Look | undefined {
     const first = e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1];
     if (!first || texts.length === 0) return undefined;
     // Other options can put another program, input or environment in the place of what the command says.
     const options = [...(e.kw ?? []), ...e.a.flatMap((a) => (a.k === "obj" ? a.p : a.k === "many" || a.k === "func" || a === first ? [] : a.k === "str" ? [] : [[null, a] as [null, Expr]]))];
     if (!options.every(([key, v]) => this.isPlainOption(key, v))) return undefined;
     const each = this.inEachCall(e, first);
+    if (!each && depth > 0 && this.openParts(e).length > 0) return undefined;
     if (each) {
-      const looks = each.map((x) => this.looksAt(x, c, this.commandTexts(x)));
+      const looks = depth < 4 ? each.map((x) => this.looksAt(x, c, this.commandTexts(x), depth + 1)) : [undefined];
       return looks.some((l) => l === undefined) ? undefined : (looks.find((l) => l !== "reads") ?? "reads");
     }
     const list = this.listItems(first) ?? (e.a[1] && this.listItems(e.a[1]) ? [first, ...(this.listItems(e.a[1]) as Expr[])] : undefined);
@@ -2723,16 +2764,21 @@ class Flow {
     const names = texts.map((t) => t.trim().split(/[\s"']/)[0]).map(programName);
     if (names.some((name) => this.programsStored.has(name))) return undefined;
     // `git commit` starts the hooks.
-    if (texts.some((t) => /\bgit\b/.test(t)) && (this.programsStored.has("git") || [...this.stored.keys()].some((f) => HOOKS.test(f)))) return undefined;
+    if (texts.some((t) => /\bgit\b/.test(t)) && (this.programsStored.has("git") || [...this.stored.keys()].some(mayBeHook))) return undefined;
     return looks.find((l) => l !== "reads") ?? "reads";
+  }
+
+  /** The parameters that a command is made of. */
+  private openParts(e: CallExpr): Binding[] {
+    const parts = new Set<Binding>();
+    for (const w of [e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1], e.a[1]]) if (w && w.k !== "obj") this.partsOf(w, parts);
+    return [...parts].filter((b) => b.param);
   }
 
   /** `execSync("ls " + file)` in a function, with the file that each of its calls hands over. Nothing when one of them is not known. */
   private inEachCall(e: CallExpr, first: Expr): CallExpr[] | undefined {
     const words = [first, ...(e.a[1] && e.a[1] !== first && e.a[1].k !== "obj" ? [e.a[1]] : [])];
-    const parts = new Set<Binding>();
-    for (const w of words) this.partsOf(w, parts);
-    const open = [...parts].filter((b) => b.param);
+    const open = this.openParts(e);
     // More than one could each come from another call.
     if (open.length !== 1 || open[0].values.length > 0) return undefined;
     const b = open[0];
@@ -2741,14 +2787,12 @@ class Flow {
     const out: CallExpr[] = [];
     for (const given of calls.values()) {
       const x = given.get(b) as Expr;
-      const texts = this.texts(x);
+      // What a function hands on is filled in from its own calls next.
+      const handsOn = [...this.partsOf(x, new Set())].some((p) => p.param);
+      const texts = handsOn ? ["."] : this.texts(x);
       if (texts.length === 0 || texts.some((t) => !t.replace(MARK, HOLE).replaceAll(RANDOM_HOLE, HOLE).replaceAll(HOLE, "") || this.tooLong())) return undefined;
       const fill = (a: Expr): Expr => (words.includes(a) ? this.put(a, b, x, 0) : a);
       const filled: CallExpr = { ...e, a: e.a.map(fill), ...(e.kw ? { kw: e.kw.map(([key, v]): [string | null, Expr] => [key, fill(v)]) } : {}) };
-      // A value that is the parameter itself would never be filled in.
-      const left = new Set<Binding>();
-      for (const w of [filled.a[0] ?? filled.kw?.find(([key]) => key === "args")?.[1], filled.a[1]]) if (w && w.k !== "obj") this.partsOf(w, left);
-      if ([...left].some((p) => p.param)) return undefined;
       out.push(filled);
     }
     const names = this.calledAs(b);
@@ -2792,7 +2836,11 @@ class Flow {
   private passOn(e: CallExpr): void {
     const list = e.a.slice(0, 2).flatMap((a) => this.listItems(a) ?? []);
     if (list.length === 0) for (const t of this.commandTexts(e)) for (const w of t.split(/[\s"']+/).slice(1)) if (/[/.]/.test(w) && !w.startsWith("-")) this.storeAt(w, L.DROPPED);
-    for (const item of list) if (this.constant(item) === undefined || /[/.]/.test(this.constant(item) ?? "")) if (item !== list[0] && !/^-/.test(this.texts(item)[0])) this.label(item, L.DROPPED);
+    for (const item of list) if (this.constant(item) === undefined || /[/.]/.test(this.constant(item) ?? "")) if (item !== list[0] && !/^-/.test(this.texts(item)[0])) {
+      this.mark(item, L.DROPPED, true);
+      this.noteWritten(item, L.DROPPED);
+      for (const t of this.texts(item)) this.storeAt(t, L.DROPPED);
+    }
   }
 
   /** The file behind an open handle: `f` from `open(p, "wb")`, a temporary file, or the number that `mkstemp()` gave. */
@@ -2818,11 +2866,54 @@ class Flow {
 
   private label(path: Expr, mask: number): void {
     if (mask === 0) return;
+    if (mask & L.DROPPED && !this.downloads) {
+      this.downloads = true;
+      this.changed = true;
+    }
     // The name of the file is still what the caller said.
     this.mark(path, mask, true);
     this.noteWritten(path, mask & (L.DROPPED | L.PLANTED));
-    for (const t of this.texts(path)) this.storeAt(t, mask);
+    const texts = this.texts(path);
+    for (const t of texts) this.storeAt(t, mask);
+    this.noteHook(texts, mask, path.at);
+    if (mask & (L.DROPPED | L.PLANTED | L.FETCHED)) for (const [each, at] of this.inCalls(path)) {
+      for (const t of each) this.storeAt(t, mask);
+      this.noteHook(each, mask, at);
+    }
   }
+
+  /** What a path made of parameters is in each call: `save(dir, name)` around `path.join(dir, name)`, and `save({ to })`. */
+  private inCalls(path: Expr): [string[], number][] {
+    // A plain parameter gets its label where the function is called.
+    if (path.k === "name" && path.b && path.b.values.length === 0) return [];
+    const parts = this.partsOf(path, new Set());
+    const out: [string[], number][] = [];
+    const seen = new Set<Map<Binding, Expr>>();
+    for (const b of parts) {
+      if (!this.parts.has(b)) {
+        this.parts.add(b);
+        this.changed = true;
+      }
+      for (const given of this.calls.get(b)?.values() ?? []) {
+        if (seen.has(given) || this.tooLong()) continue;
+        seen.add(given);
+        if ((this.joined += 1) >= MAX_JOINED) {
+          this.gaveUp = true;
+          return out;
+        }
+        const filled = [...parts].reduce((x, p) => (given.has(p) ? this.put(x, p, given.get(p) as Expr, 0) : x), path);
+        if (filled === path) continue;
+        out.push([this.texts(filled).filter((t) => !/^[\x01\x02]*$/.test(t)), (given.get(b) as Expr).at]);
+      }
+    }
+    return out;
+  }
+
+  private noteHook(paths: string[], mask: number, at: number): void {
+    if (mask & (L.DROPPED | L.FETCHED | L.PLANTED) && paths.some(isGitHook)) this.hooks.set(at, (this.hooks.get(at) ?? 0) | mask);
+  }
+  /** Where a git hook is filled with code from elsewhere. */
+  private readonly hooks = new Map<number, number>();
 
   private writing?: Expr;
 

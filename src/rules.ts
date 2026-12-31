@@ -80,6 +80,15 @@ function addressesOf(flow: FlowResult): Addresses {
   return known;
 }
 
+const hooks = new WeakMap<FlowResult, Set<number>>();
+
+/** Where a file saves a git hook. */
+function hooksOf(flow: FlowResult): Set<number> {
+  let known = hooks.get(flow);
+  if (!known) hooks.set(flow, (known = new Set(flow.events.filter((e) => e.kind === "hook").map((e) => e.at))));
+  return known;
+}
+
 /**
  * In a bundle of many libraries, two things in the same file can be strangers to
  * each other. Code that stands next to a network call is not: padding a file
@@ -113,6 +122,9 @@ export function shellHits(signs: ShellSign[], at: number, where: "install" | "co
         break;
       case "download-and-run":
         add("SA-001", weigh("critical", "high", "notice"), "Downloads a file and runs it", `Saves a file from the network and then runs it, ${during}.`, INSTALL_WHY, "Wrappers around native tools fetch their binary this way. Check the address and whether a checksum is verified.");
+        break;
+      case "download-as-hook":
+        hits.push(hookHit(at, weigh("critical", "medium", "notice"), undefined, `, ${during}`));
         break;
       case "encoded-command":
         add("SA-002", weigh("critical", "critical", "high"), "Runs an encoded command", `Decodes a command and runs it, ${during}.`, "Encoding a command has one practical effect: people who read the file cannot see what it does.", "PowerShell wrappers sometimes encode a command to avoid quoting problems. Decode it and read it.");
@@ -177,7 +189,7 @@ export function shellFileHits(source: string, context: CodeContext): Hit[] {
   // Saving on one line and running on the next is the usual form, so read the file as a whole too.
   if (!hits.some((h) => h.rule === "SA-001")) {
     const body = source.split("\n").map((l) => (/^\s*#/.test(l) ? "" : l)).join("\n");
-    const sign = readShell(body).find((s) => s.kind === "download-and-run");
+    const sign = readShell(body).find((s) => s.kind === "download-and-run" || s.kind === "download-as-hook");
     if (sign) hits.push(...shellHits([sign], Math.max(0, body.search(/\b(curl|wget|iwr|Invoke-WebRequest)\b/i)), context.install ? "install" : "script"));
   }
   return hits;
@@ -307,6 +319,22 @@ export function flowHits(flow: FlowResult, context: CodeContext): Hit[] {
           why: "The code that runs is not in the package, so reviewing the package does not cover it.",
           mayBeFine: "Plugin managers and tools with optional parts work like this."
         });
+        break;
+      case "hook":
+        if (e.mask & (L.DROPPED | L.FETCHED)) {
+          const { bad } = addressesOf(flow);
+          add(hookHit(e.at, bad ? "critical" : when ? "high" : "medium", bad, when ? `, ${when}` : ""));
+        } else {
+          add({
+            rule: "SA-002",
+            level: when ? "critical" : "high",
+            title: "Unpacks a hidden program as a git hook",
+            at: e.at,
+            message: `Decodes data shipped in the package and saves it as a git hook${when ? `, ${when}` : ""}.`,
+            why: "Git starts its hooks by itself, for example at the next commit. Encoding one keeps people from seeing what it does.",
+            mayBeFine: "Hard to explain in honest code: a hook is a short script and can be written out."
+          });
+        }
         break;
       case "send": {
         const hit = sendHit(e, flow, context, when);
@@ -449,6 +477,18 @@ function evalHit(e: Extract<FlowEvent, { kind: "eval" }>, when: string | undefin
   };
 }
 
+function hookHit(at: number, level: Level, bad: string | undefined, when: string): Hit {
+  return {
+    rule: "SA-001",
+    level,
+    title: "Saves a download as a git hook",
+    at,
+    message: `Saves a file from the network${bad ? ` (${bad})` : ""} as a git hook${when}.`,
+    why: "Git starts its hooks by itself, for example at the next commit. What runs then is not in the package.",
+    mayBeFine: "Tools that set up a repository fetch a shared hook this way. Check the address, and read the hook."
+  };
+}
+
 function plantedHit(at: number, when: string | undefined): Hit {
   return {
     rule: "SA-002",
@@ -462,7 +502,9 @@ function plantedHit(at: number, when: string | undefined): Hit {
 }
 
 function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, context: CodeContext, when: string | undefined): Hit[] {
-  const hits = shellHits(e.signs, e.at, context.install ? "install" : "code");
+  // The same hook is found by following the file as well.
+  const signs = e.signs.some((s) => s.kind === "download-as-hook") && hooksOf(flow).has(e.at) ? e.signs.filter((s) => s.kind !== "download-as-hook") : e.signs;
+  const hits = shellHits(signs, e.at, context.install ? "install" : "code");
   if (e.mask & L.PAYLOAD && (e.steered || e.encoded)) {
     hits.push({
       rule: "SA-002",
@@ -488,7 +530,9 @@ function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, con
       mayBeFine: "Wrappers around native tools fetch their binary this way. Check the address and whether a checksum is verified.",
       ...(e.look ? { look: e.look, ...(e.callers ? { callers: e.callers } : {}) } : {})
     });
-  } else if (e.mask & L.REMOTE && e.steered && e.shell) {
+  }
+  // A helper can be handed a downloaded file in one call and a command from the network in another.
+  if (e.mask & L.REMOTE && e.steered && e.shell && !(e.mask & (L.PAYLOAD | L.PLANTED))) {
     hits.push({
       rule: "SA-005",
       level: inBundle(context, flow, e.at) ? "notice" : "high",

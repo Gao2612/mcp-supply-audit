@@ -211,7 +211,7 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
   for (const [name, file] of files) {
     const { flow } = file;
     const bad = talksToBad(file);
-    const wanted = leaks | (runs(name) ? L.PAYLOAD | (flow.decodes || flow.runsText ? L.BLOB | L.NUMBERS : 0) : 0) | (bad ? L.SECRET : 0) | (near.has(name) ? L.REMOTE | L.BODY | L.DROPPED | L.PLANTED : 0);
+    const wanted = leaks | (runs(name) ? L.PAYLOAD | (flow.decodes || flow.runsText ? L.BLOB | L.NUMBERS : 0) : 0) | (bad ? L.SECRET : 0) | (near.has(name) ? L.REMOTE | L.BODY | L.DROPPED | L.PLANTED : startsPrograms(name) ? L.DROPPED : 0);
     const named = droppedFiles.length > 0 ? new Set(stems.in(file.source)) : undefined;
     if (named && named.size > 0) for (const { to, mask, stem } of droppedFiles) {
       if (!named.has(stem)) continue;
@@ -244,6 +244,7 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
       const fills = pick(by.fills, (m) => m);
       if (fills) (of(name).fills ??= byName())[callee] = fills;
       const gives = pick(by.gives, (m) => {
+        if (m & L.FETCHED) return startsPrograms(name) ? m : 0;
         const mask = told(m, flow.runsText || flow.opensProcess.length > 0);
         return mask & wanted ? mask & (wanted | L.DECODED | L.KEYED) : 0;
       });

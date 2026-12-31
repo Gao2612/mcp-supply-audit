@@ -31,7 +31,7 @@ Every finding comes with the file, line and column, what was found, why it is su
 
 | Rule | Looks for | Highest level |
 | --- | --- | --- |
-| **SA-001** Runs code at install time | `preinstall`, `install` and `postinstall` scripts (also of packages bundled inside), `setup.py`, `setup.cfg`, build scripts and in-tree build backends, `binding.gyp` commands and `.pth` files that download and run something. Scripts are followed into the other scripts and files they use. | critical |
+| **SA-001** Runs code at install time | `preinstall`, `install` and `postinstall` scripts (also of packages bundled inside), `setup.py`, `setup.cfg`, build scripts and in-tree build backends, `binding.gyp` commands and `.pth` files that download and run something. Scripts are followed into the other scripts and files they use. A download that any code saves as a git hook counts too, because git starts it by itself. | critical |
 | **SA-002** Hidden payload | base64, hex or compressed text that is decoded and then executed; code fetched from the network and executed, also when it is fed to a shell or interpreter on standard input; a hidden program that is saved as a file and started; code pushed past the edge of the editor; data in invisible characters; look-alike letters and encodings that hide Python code; programs written in punctuation; machine-obfuscated code; function names spelled in encoded form | critical |
 | **SA-003** Sends secrets out | the whole environment, SSH and cloud keys, npm and PyPI tokens, browser data, wallets, or a login asked from `gh`, `gcloud` or the cloud machine, that end up in a request, a socket, a DNS lookup, a chat bot or a `curl` command; code that swaps a copied wallet address | critical |
 | **SA-004** Spreads itself | code that copies itself, writes into other installed packages, or publishes packages | notice |
@@ -126,7 +126,7 @@ On 29 December 2026 the rules were run over 635 popular packages (403 from npm, 
 
 The others do what the report says, and mean no harm by it. `sphinx` stays on the list on purpose: a relative address looks harmless, but a `<base>` element or another file of the package can point it anywhere. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 225 packages that had not been used before, the first run gave six false alarms, three of them critical. Five are fixed. 92 of the 635 hold compiled or otherwise unreadable files, some of them in test archives, so without `--accept-unread` they get no grade.
 
-The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 674 ways, with 225 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
+The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 714 ways, with 244 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
 
 ## Development
 
