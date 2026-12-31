@@ -2869,6 +2869,37 @@ class Flow {
     const texts = this.texts(path);
     for (const t of texts) this.storeAt(t, mask);
     this.noteHook(texts, mask, path.at);
+    if (mask & (L.DROPPED | L.PLANTED | L.FETCHED)) for (const [each, at] of this.inCalls(path)) {
+      for (const t of each) this.storeAt(t, mask);
+      this.noteHook(each, mask, at);
+    }
+  }
+
+  /** What a path made of parameters is in each call: `save(dir, name)` around `path.join(dir, name)`, and `save({ to })`. */
+  private inCalls(path: Expr): [string[], number][] {
+    // A plain parameter gets its label where the function is called.
+    if (path.k === "name" && path.b && path.b.values.length === 0) return [];
+    const parts = this.partsOf(path, new Set());
+    const out: [string[], number][] = [];
+    const seen = new Set<Map<Binding, Expr>>();
+    for (const b of parts) {
+      if (!this.parts.has(b)) {
+        this.parts.add(b);
+        this.changed = true;
+      }
+      for (const given of this.calls.get(b)?.values() ?? []) {
+        if (seen.has(given) || this.tooLong()) continue;
+        seen.add(given);
+        if ((this.joined += 1) >= MAX_JOINED) {
+          this.gaveUp = true;
+          return out;
+        }
+        const filled = [...parts].reduce((x, p) => (given.has(p) ? this.put(x, p, given.get(p) as Expr, 0) : x), path);
+        if (filled === path) continue;
+        out.push([this.texts(filled).filter((t) => !/^[\x01\x02]*$/.test(t)), (given.get(b) as Expr).at]);
+      }
+    }
+    return out;
   }
 
   private noteHook(paths: string[], mask: number, at: number): void {
