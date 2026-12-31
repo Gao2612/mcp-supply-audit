@@ -2431,10 +2431,13 @@ class Flow {
     const parts = new Set<Binding>();
     for (const a of [...e.a.slice(0, 2), ...(e.kw ?? []).filter(([key]) => key === "args").map(([, v]) => v)]) if (a.k !== "obj") this.partsOf(a, parts);
     if (idle) {
-      // Whether it only looks at them takes knowing what they are.
-      for (const b of parts) if (!this.parts.has(b)) {
-        this.parts.add(b);
-        this.changed = true;
+      // Whether it only looks at them takes knowing what they are, also when a function hands on what it was given.
+      for (const b of parts) {
+        if (!this.parts.has(b)) {
+          this.parts.add(b);
+          this.changed = true;
+        }
+        if (parts.size < 50) for (const given of [...(this.calls.get(b)?.values() ?? [])].slice(0, 200)) this.partsOf(given.get(b), new Set()).forEach((p) => parts.add(p));
       }
       return [];
     }
@@ -2734,15 +2737,16 @@ class Flow {
   }
 
   /** Whether a command that is handed a downloaded file only looks at it or opens it in an editor. */
-  private looksAt(e: CallExpr, c: string, texts: string[]): Look | undefined {
+  private looksAt(e: CallExpr, c: string, texts: string[], depth = 0): Look | undefined {
     const first = e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1];
     if (!first || texts.length === 0) return undefined;
     // Other options can put another program, input or environment in the place of what the command says.
     const options = [...(e.kw ?? []), ...e.a.flatMap((a) => (a.k === "obj" ? a.p : a.k === "many" || a.k === "func" || a === first ? [] : a.k === "str" ? [] : [[null, a] as [null, Expr]]))];
     if (!options.every(([key, v]) => this.isPlainOption(key, v))) return undefined;
     const each = this.inEachCall(e, first);
+    if (!each && depth > 0 && this.openParts(e).length > 0) return undefined;
     if (each) {
-      const looks = each.map((x) => this.looksAt(x, c, this.commandTexts(x)));
+      const looks = depth < 4 ? each.map((x) => this.looksAt(x, c, this.commandTexts(x), depth + 1)) : [undefined];
       return looks.some((l) => l === undefined) ? undefined : (looks.find((l) => l !== "reads") ?? "reads");
     }
     const list = this.listItems(first) ?? (e.a[1] && this.listItems(e.a[1]) ? [first, ...(this.listItems(e.a[1]) as Expr[])] : undefined);
@@ -2764,12 +2768,17 @@ class Flow {
     return looks.find((l) => l !== "reads") ?? "reads";
   }
 
+  /** The parameters that a command is made of. */
+  private openParts(e: CallExpr): Binding[] {
+    const parts = new Set<Binding>();
+    for (const w of [e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1], e.a[1]]) if (w && w.k !== "obj") this.partsOf(w, parts);
+    return [...parts].filter((b) => b.param);
+  }
+
   /** `execSync("ls " + file)` in a function, with the file that each of its calls hands over. Nothing when one of them is not known. */
   private inEachCall(e: CallExpr, first: Expr): CallExpr[] | undefined {
     const words = [first, ...(e.a[1] && e.a[1] !== first && e.a[1].k !== "obj" ? [e.a[1]] : [])];
-    const parts = new Set<Binding>();
-    for (const w of words) this.partsOf(w, parts);
-    const open = [...parts].filter((b) => b.param);
+    const open = this.openParts(e);
     // More than one could each come from another call.
     if (open.length !== 1 || open[0].values.length > 0) return undefined;
     const b = open[0];
@@ -2778,14 +2787,12 @@ class Flow {
     const out: CallExpr[] = [];
     for (const given of calls.values()) {
       const x = given.get(b) as Expr;
-      const texts = this.texts(x);
+      // What a function hands on is filled in from its own calls next.
+      const handsOn = [...this.partsOf(x, new Set())].some((p) => p.param);
+      const texts = handsOn ? ["."] : this.texts(x);
       if (texts.length === 0 || texts.some((t) => !t.replace(MARK, HOLE).replaceAll(RANDOM_HOLE, HOLE).replaceAll(HOLE, "") || this.tooLong())) return undefined;
       const fill = (a: Expr): Expr => (words.includes(a) ? this.put(a, b, x, 0) : a);
       const filled: CallExpr = { ...e, a: e.a.map(fill), ...(e.kw ? { kw: e.kw.map(([key, v]): [string | null, Expr] => [key, fill(v)]) } : {}) };
-      // A value that is the parameter itself would never be filled in.
-      const left = new Set<Binding>();
-      for (const w of [filled.a[0] ?? filled.kw?.find(([key]) => key === "args")?.[1], filled.a[1]]) if (w && w.k !== "obj") this.partsOf(w, left);
-      if ([...left].some((p) => p.param)) return undefined;
       out.push(filled);
     }
     const names = this.calledAs(b);
