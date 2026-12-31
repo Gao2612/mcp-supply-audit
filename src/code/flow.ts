@@ -178,7 +178,11 @@ const COPY = /^(fs\.(copyFile|copyFileSync|cp|cpSync)|shutil\.(copy|copy2|copyfi
 const INSPECTS = /^(?!.*--plugin)(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum)\s[^;&|<>`$\n]*$/;
 /** The same file under another name afterwards. */
 const MOVES = /^(fs\.(copy|copyFile|cp|rename|move|link|symlink)(Sync)?|shutil\.(copy|copy2|copyfile|copytree|move)|os\.(rename|renames|replace|link|symlink))$/;
-const REQUIRES = /(^|\.)require$|(^|module\.|Module\.)_load$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/;
+const REQUIRES: Record<Lang, RegExp> = {
+  // `Module` is reached in many ways: `module.constructor._load`, `require.main.constructor._load`.
+  js: /(^|\.)(require|_load)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/,
+  py: /(^|\.)require$|^_load$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/
+};
 /** Python's ways to run a file by path, and which argument is the path. */
 const RUNS_FILE: [RegExp, number][] = [
   [/^(runpy\.run_(path|module)|execfile)$/, 0],
@@ -732,7 +736,7 @@ class Flow {
       case "call": {
         const f = this.canon(e.f, depth);
         const callee = e.f.k === "name" ? e.f.v : e.f.k === "attr" ? e.f.p : "";
-        if (f !== undefined && (REQUIRES.test(f) || f === "module.createRequire()")) return e.a[0] && this.constant(e.a[0]);
+        if (f !== undefined && (REQUIRES[this.lang].test(f) || f === "module.createRequire()")) return e.a[0] && this.constant(e.a[0]);
         if (f === "process.binding" || f === "process._linkedBinding") return /^(spawn_sync|process_wrap)$/.test((e.a[0] && this.constant(e.a[0])) ?? "") ? "child_process.$binding" : `${f}()`;
         // `(function () { return this })()` and `Function("return this")()` are the global object.
         if (this.lang === "js" && this.returnsThis(e.f)) return "";
@@ -1341,7 +1345,7 @@ class Flow {
     const named = (e.kw ?? []).map(([key, v]) => (key === "env" ? this.visit(v) & ~(L.ENV | L.DUMP) : this.visit(v)));
     const every = [...masks, ...named].reduce((a, b) => a | b, 0);
 
-    if (REQUIRES.test(c) && e.a[0]) {
+    if (REQUIRES[this.lang].test(c) && e.a[0]) {
       this.loads(e, masks[0], c === "require");
       const name = this.constant(e.a[0]);
       if (name !== undefined) this.modules.add(name);
@@ -1407,7 +1411,7 @@ class Flow {
       }
       if (e.f.k !== "func" && e.isNew) result |= every & ~HANDLES;
     } else {
-      result = this.outcome(e, c, method, on, masks, every) | this.fromElsewhere(`${c}()`) | (on & L.SOCKET && /^(recv\w*|read\w*|makefile|on|once|pipe)$/.test(method) ? L.BODY : 0) | (REQUIRES.test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
+      result = this.outcome(e, c, method, on, masks, every) | this.fromElsewhere(`${c}()`) | (on & L.SOCKET && /^(recv\w*|read\w*|makefile|on|once|pipe)$/.test(method) ? L.BODY : 0) | (REQUIRES[this.lang].test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
       // `.then(atob)` and `.map(JSON.stringify)` hand back what that function returns.
       if (/^(then|map|flatMap)$/.test(method)) result |= handedBack;
       const forCallback = ((result | on) & ~HANDLES) | (method === "then" ? on & L.ENV : 0);
