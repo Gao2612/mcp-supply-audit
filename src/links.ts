@@ -289,8 +289,9 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
 /** Words that a command needs before it can say anything by itself. */
 const TELLS = /\b(curl|wget|iwr|irm|invoke-\w+|start-bitstransfer|bitsadmin|certutil|mshta|regsvr32|rundll32|powershell|pwsh|base64|xxd|nc|ncat|socat|telnet|nslookup|dig|publish|upload|registry)\b|\/dev\/(tcp|udp)|https?:/i;
 
-/** `stage2` for `/tmp/stage2.py` and `/tmp/stage2/__init__.py`. */
+/** `stage2` for `/tmp/stage2.py` and `/tmp/stage2/__init__.py`. One letter stands in every file, so `/tmp/x` keeps its place. */
 function stemOf(file: string): string {
+  if (/[/\x01\x02][\w-]$/.test(file)) return file.replace(/^.*(?=[/\x01\x02].$)/, "").replace(/^[\x01\x02]/, "/");
   return file.replace(/(\/__init__)?\.\w+$/, "").replace(/^.*[/\x01\x02]/, "");
 }
 

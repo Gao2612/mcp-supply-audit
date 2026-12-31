@@ -2755,7 +2755,7 @@ class Flow {
 
   private fetched(path: string): number {
     if (isMark(path)) return ((this.marks[path.charCodeAt(0) - FIRST_MARK] as Marked | undefined)?.m ?? 0) & (L.FETCHED | L.DROPPED);
-    const key = fileKey(path.replace(MARK, HOLE), true);
+    const key = fileKey(path.replace(MARK, HOLE));
     return key === undefined ? 0 : (this.stored.get(key) ?? 0) & (L.FETCHED | L.DROPPED);
   }
 
@@ -3112,7 +3112,7 @@ class Flow {
   private readonly pathsStored = new Names();
 
   private storeAt(path: string, mask: number): void {
-    const key = fileKey(path, mask === L.FETCHED);
+    const key = fileKey(path);
     if (key === undefined) return;
     const before = this.stored.get(key) ?? 0;
     if ((before | mask) !== before) {
@@ -3128,7 +3128,7 @@ class Flow {
   private fileLabels(path: Expr, mask: number): number {
     if (this.stored.size === 0) return mask;
     for (const t of this.texts(path)) {
-      const key = fileKey(t, true);
+      const key = fileKey(t);
       if (key !== undefined) mask |= this.stored.get(key) ?? 0;
     }
     return mask;
@@ -3146,7 +3146,7 @@ class Flow {
   /** Files written by this code that a command line mentions. */
   private namedFiles(texts: string[]): number {
     let mask = 0;
-    for (const t of texts) for (const path of this.pathsStored.in(t)) mask |= (this.stored.get(path) ?? 0) & (L.DROPPED | L.PLANTED);
+    for (const t of texts) for (const path of this.pathsStored.in(t)) if (!SHORT_NAME.test(path) || standsAlone(path, t)) mask |= (this.stored.get(path) ?? 0) & (L.DROPPED | L.PLANTED);
     return mask;
   }
 
@@ -3242,10 +3242,18 @@ function simplePattern(re: string | undefined): string | undefined {
 }
 
 /** One spelling per file. An unknown part in front is taken to be the same directory each time. */
-/** `exact`: only compared with whole paths, so that a short name cannot be found in the middle of something else. */
-function fileKey(path: string, exact = false): string | undefined {
-  const key = path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
-  return key.length >= 3 && key.length < 1000 && (exact ? /[\w.-]$/ : /[\w.-]{2,}$/).test(key) && !/^[\u0001\u0002]+$/.test(key) ? key : undefined;
+function fileKey(path: string): string | undefined {
+  let key = path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
+  // As short as this, a name says something only with the place in front.
+  if (/^[\w-]{1,2}$/.test(key)) key = `./${key}`;
+  return key.length >= 3 && key.length < 1000 && /[\w.-]$/.test(key) && !/^[\u0001\u0002]+$/.test(key) ? key : undefined;
+}
+
+const SHORT_NAME = /(^|[^\w.-])[\w.-]$/;
+/** `/tmp/x` in `sh /tmp/x`, and not in `sh /tmp/x.sh` or `ls /tmp/x/data`. */
+function standsAlone(path: string, text: string): boolean {
+  for (let at = text.indexOf(path); at >= 0; at = text.indexOf(path, at + 1)) if (!/^[\w./\\-]/.test(text.slice(at + path.length, at + path.length + 1)) && !/[\w.-]$/.test(text.slice(Math.max(0, at - 1), at))) return true;
+  return false;
 }
 
 /** Everything that stands for a value that is not known. */
