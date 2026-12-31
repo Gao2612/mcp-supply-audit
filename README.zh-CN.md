@@ -16,7 +16,7 @@ npx github:Gao2612/mcp-supply-audit npm:some-mcp-server
 
 | 规则 | 查什么 | 最高级别 |
 | --- | --- | --- |
-| **SA-001** 安装期执行 | `preinstall` / `install` / `postinstall` 脚本（包括捆绑在里面的包）、`setup.py`、`setup.cfg`、构建脚本和包内自带的构建后端、`binding.gyp` 里的命令、`.pth` 文件，看它们有没有下载东西再运行。会顺着脚本查到它用到的其他脚本和文件 | critical |
+| **SA-001** 安装期执行 | `preinstall` / `install` / `postinstall` 脚本（包括捆绑在里面的包）、`setup.py`、`setup.cfg`、构建脚本和包内自带的构建后端、`binding.gyp` 里的命令、`.pth` 文件，看它们有没有下载东西再运行。会顺着脚本查到它用到的其他脚本和文件。任何代码把下载的东西存成 git 钩子也算，因为 git 会自己运行它 | critical |
 | **SA-002** 混淆载荷 | base64、hex 或压缩文本解码后执行；从网络拿代码来执行，包括从标准输入喂给 shell 或解释器；把藏起来的程序存成文件再启动；把代码推到编辑器看不见的右边；用不可见字符藏数据；用形近字母或特殊编码藏 Python 代码；只用标点符号写成的程序；混淆工具处理过的代码；把函数名编码后再调用 | critical |
 | **SA-003** 密钥外发 | 整个环境变量、SSH 和云密钥、npm / PyPI token、浏览器数据、钱包，或者向 `gh`、`gcloud`、云主机要来的登录凭证，经请求、socket、DNS 查询、聊天机器人或 `curl` 发出去；偷换你复制的钱包地址 | critical |
 | **SA-004** 自传播 | 复制自己、改写别的已安装的包、发布包 | notice（只提示） |
