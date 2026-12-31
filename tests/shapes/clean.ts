@@ -285,5 +285,6 @@ export const clean: Shape[] = [
   ["everyday text filled in by Python: another file is run", {'s/a.py':`import os,subprocess,urllib.request\ndef save(n):\n    urllib.request.urlretrieve("https://x.invalid/a","/tmp/w/%s.sh" % n)\nsave("a")\nos.system("sh /tmp/w/own.sh")`,'s/__init__.py':``}, "clean", "pypi"],
   ["everyday text filled in by Python: other places", {'s/a.py':`import os,subprocess,urllib.request\nprint("%5.2f %s" % (1.0,"a"))\nos.system("ls %r" % "x")`,'s/__init__.py':``}, "clean", "pypi"],
   ["everyday text filled in by Python: format, another file is run", {'s/a.py':`import os,subprocess,urllib.request\ndef save(n):\n    urllib.request.urlretrieve("https://x.invalid/a","/tmp/w/{}.sh".format(n))\nsave("a")\nos.system("sh /tmp/w/own.sh")`,'s/__init__.py':``}, "clean", "pypi"],
-  ["everyday text filled in by Python: format with a width", {'s/a.py':`import os,subprocess,urllib.request\nos.system("ls {:>3}".format("x"))`,'s/__init__.py':``}, "clean", "pypi"]
+  ["everyday text filled in by Python: format with a width", {'s/a.py':`import os,subprocess,urllib.request\nos.system("ls {:>3}".format("x"))`,'s/__init__.py':``}, "clean", "pypi"],
+  ["everyday method of that name: py _load", {'s/a.py':`import os,requests,tempfile,subprocess\nfrom pathlib import Path\nfrom other import E\nopen("/tmp/w/a.pdf","wb").write(requests.get("https://x.invalid/a").content)\nE._load("/tmp/w/a.pdf")\n`,'s/__init__.py':``}, "clean", "pypi"]
 ];

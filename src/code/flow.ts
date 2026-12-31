@@ -178,7 +178,7 @@ const COPY = /^(fs\.(copyFile|copyFileSync|cp|cpSync)|shutil\.(copy|copy2|copyfi
 const INSPECTS = /^(?!.*--plugin)(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum)\s[^;&|<>`$\n]*$/;
 /** The same file under another name afterwards. */
 const MOVES = /^(fs\.(copy|copyFile|cp|rename|move|link|symlink)(Sync)?|shutil\.(copy|copy2|copyfile|copytree|move)|os\.(rename|renames|replace|link|symlink))$/;
-const REQUIRES = /(^|\.)(require|_load)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/;
+const REQUIRES = /(^|\.)require$|(^|module\.|Module\.)_load$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/;
 /** Python's ways to run a file by path, and which argument is the path. */
 const RUNS_FILE: [RegExp, number][] = [
   [/^(runpy\.run_(path|module)|execfile)$/, 0],
