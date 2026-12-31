@@ -196,7 +196,7 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
   const droppedFiles = Object.entries(dropped).map(([to, mask]) => ({ to, mask, stem: stemOf(to) }));
   const stems = new Names();
   for (const { stem } of droppedFiles) stems.add(stem);
-  const serves = [...files.values()].some(({ flow }) => Object.keys(flow.fills).length > 0 || Object.keys(flow.gives).length > 0 || Object.keys(flow.runs).length > 0);
+  const serves = [...files.values()].some(({ flow }) => Object.keys(flow.fills).length > 0 || Object.keys(flow.saves).length > 0 || Object.keys(flow.gives).length > 0 || Object.keys(flow.runs).length > 0);
   /** The file that holds a function, past those that only pass it on. */
   const settle = (from: string, name: string): Place | undefined => {
     let target = all.target(from, name);
@@ -243,6 +243,10 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
       };
       const fills = pick(by.fills, (m) => m);
       if (fills) (of(name).fills ??= byName())[callee] = fills;
+      // Which files are moved only matters where some come from elsewhere.
+      const downloads = flow.networkCalls > 0 || Object.keys(flow.drops).length > 0 || links.get(name)?.drops !== undefined;
+      const saves = Object.hasOwn(by.saves, at.member) ? by.saves[at.member].filter(({ from }) => !from || downloads) : [];
+      if (saves.length > 0) (of(name).saves ??= byName())[callee] = saves;
       const gives = pick(by.gives, (m) => {
         if (m & L.FETCHED) return startsPrograms(name) ? m : 0;
         const mask = told(m, flow.runsText || flow.opensProcess.length > 0);
@@ -285,12 +289,15 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
 /** Words that a command needs before it can say anything by itself. */
 const TELLS = /\b(curl|wget|iwr|irm|invoke-\w+|start-bitstransfer|bitsadmin|certutil|mshta|regsvr32|rundll32|powershell|pwsh|base64|xxd|nc|ncat|socat|telnet|nslookup|dig|publish|upload|registry)\b|\/dev\/(tcp|udp)|https?:/i;
 
-/** `stage2` for `/tmp/stage2.py` and `/tmp/stage2/__init__.py`. */
+/** `stage2` for `/tmp/stage2.py` and `/tmp/stage2/__init__.py`. One letter stands in every file, so `/tmp/x` keeps its place. */
 function stemOf(file: string): string {
+  if (/[/\x01\x02][\w-]$/.test(file)) return file.replace(/^.*(?=[/\x01\x02].$)/, "").replace(/^[\x01\x02]/, "/");
   return file.replace(/(\/__init__)?\.\w+$/, "").replace(/^.*[/\x01\x02]/, "");
 }
 
 const IMPORTS = /^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n#;]+))|import[ \t]+([\w., \t]+))/gm;
+
+const MOVES_FILES = /\bos\.(rename|renames|replace|link|symlink)\b|\bshutil\.(copy\w*|move)\b|\.rename\(|\bfrom[ \t]+(os|shutil)[ \t]+import\b/;
 
 /**
  * Python files that do nothing by themselves are not analyzed. Some of them hand
@@ -305,6 +312,9 @@ export function goBetweens(tree: PackageTree, files: Map<string, LinkedFile>, id
   if (telling.size === 0) return [];
   const saved = new Names();
   for (const { flow } of files.values()) for (const f of Object.keys(flow.drops)) if (f.endsWith(".py")) saved.add(stemOf(f));
+  // `def put(a, b): os.replace(a, b)` is of use to a file that downloads.
+  const downloads = [...files.values()].some(({ lang, flow }) => lang === "py" && flow.networkCalls > 0) && [...files.values()].some(({ flow }) => flow.opensProcess.length > 0 || flow.loadsByName);
+  const movers = downloads ? [...idle].filter(([, source]) => MOVES_FILES.test(source)).map(([name]) => name) : [];
   const targets = new Map<string, Set<string>>();
   for (const [name, source] of idle) {
     const to = new Set<string>();
@@ -327,5 +337,8 @@ export function goBetweens(tree: PackageTree, files: Map<string, LinkedFile>, id
     for (const name of more) telling.add(name);
     out.push(...more);
   }
+  // Last, because the number of files that are read this way is limited.
+  const users = [...targets].filter(([, to]) => movers.some((name) => to.has(name))).map(([name]) => name);
+  for (const name of new Set([...movers, ...users])) if (!telling.has(name)) out.push(name);
   return out;
 }

@@ -326,10 +326,10 @@ class TreeAudit {
    */
   private async own(path: string, file: ReadFile, links: Links, flow: FlowResult): Promise<Partial<FlowResult>> {
     if (Object.keys(links.seeds).length === 0) return {};
-    const alone = Object.keys(links.imports).length === 0 && !links.fills && !links.gives && !links.runs ? { flow: file.flow } : await this.analyze(file.lang, path, file.source, { ...links, seeds: {} });
-    const { exports: own, fills, gives, runs } = "failure" in alone ? file.flow : alone.flow;
+    const alone = Object.keys(links.imports).length === 0 && !links.fills && !links.saves && !links.gives && !links.runs ? { flow: file.flow } : await this.analyze(file.lang, path, file.source, { ...links, seeds: {} });
+    const { exports: own, fills, saves, gives, runs } = "failure" in alone ? file.flow : alone.flow;
     const exports = Object.fromEntries(Object.entries(flow.exports).map(([name, mask]) => [name, (mask & ~(LEAKS | L.SECRET | L.KEYED | L.REMOTE | L.BODY | L.DROPPED | L.PLANTED)) | (Object.hasOwn(own, name) ? own[name] : 0)]));
-    return { exports, fills, gives, runs };
+    return { exports, fills, saves, gives, runs };
   }
 
   /** Entry points and files that other files load, when their names do not say that they are code. */

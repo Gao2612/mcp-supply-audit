@@ -78,6 +78,60 @@ class Lower:
         n = n.operand if minus else n
         return (-n.value if minus else n.value) if isinstance(n, ast.Constant) and type(n.value) is int else None
 
+    def filled(self, n):
+        """The parts of '%s/%s.sh' % (a, b) in the order of the text, like those of an f-string. None where the places are not that plain."""
+        left = self.e(n.left) if isinstance(n.left, ast.Constant) and isinstance(n.left.value, str) else None
+        if left is None or left["k"] != "str" or len(left["v"]) > 10000:
+            return None
+        bits = re.split(r"%(?:\((\w+)\))?([sdi%])", left["v"])
+        if any("%" in b for b in bits[::3]):
+            return None
+        named = {k.value: v for k, v in zip(n.right.keys, n.right.values) if isinstance(k, ast.Constant)} if isinstance(n.right, ast.Dict) else None
+        values = list(n.right.elts) if isinstance(n.right, ast.Tuple) else [n.right]
+        places = [name for name, kind in zip(bits[1::3], bits[2::3]) if kind != "%"]
+        if any(isinstance(v, ast.Starred) for v in values) or not places or len(places) > 50:
+            return None
+        if (any(p not in named for p in places)) if named is not None else (any(p is not None for p in places) or len(places) != len(values)):
+            return None
+        parts, order = [], iter(places if named is not None else values)
+        for text, kind in zip(bits[::3], bits[2::3] + [None]):
+            if text != "":
+                parts.append({**left, "v": text})
+            if kind == "%":
+                parts.append({**left, "v": "%"})
+            elif kind is not None:
+                value = next(order)
+                parts.append(self.e(named[value] if named is not None else value))
+        return parts
+
+    def formatted(self, n):
+        """The same for '{}/{}.sh'.format(a, b)."""
+        if not (isinstance(n.func, ast.Attribute) and n.func.attr == "format" and isinstance(n.func.value, ast.Constant) and isinstance(n.func.value.value, str)):
+            return None
+        left = self.e(n.func.value)
+        bits = re.split(r"(\{\{|\}\})|\{(\w*)(?:![rsa])?\}", left["v"]) if len(left["v"]) <= 10000 else []
+        if not 3 < len(bits) < 150 or any("{" in b or "}" in b for b in bits[::3]) or any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords):
+            return None
+        values = {k.arg: k.value for k in n.keywords}
+        values.update((str(i), a) for i, a in enumerate(n.args))
+        places = [name for name in bits[2::3] if name is not None]
+        if any(p not in values for p in places if p != "") or places.count("") > len(n.args):
+            return None
+        parts, count = [], 0
+        for i in range(0, len(bits), 3):
+            if bits[i] != "":
+                parts.append({**left, "v": bits[i]})
+            if i + 1 == len(bits):
+                break
+            if bits[i + 1] is not None:
+                parts.append({**left, "v": bits[i + 1][0]})
+                continue
+            name = bits[i + 2]
+            if name == "":
+                name, count = str(count), count + 1
+            parts.append(self.e(values[name]))
+        return parts
+
     def body(self, nodes, at):
         return [self.s(n) for n in nodes]
 
@@ -222,10 +276,16 @@ class Lower:
                 return part
             return {"k": "index", "o": self.e(n.value), "i": self.e(n.slice), "at": at}
         if isinstance(n, ast.Call):
+            text = self.formatted(n)
+            if text is not None:
+                return {"k": "cat", "p": text, "at": at}
             return {"k": "call", "f": self.e(n.func), "a": [self.e(a) for a in n.args], "kw": [[k.arg, self.e(k.value)] for k in n.keywords], "at": at}
         if isinstance(n, ast.JoinedStr):
             return {"k": "cat", "p": [self.e(v.value if isinstance(v, ast.FormattedValue) else v) for v in n.values], "at": at}
         if isinstance(n, ast.BinOp):
+            text = self.filled(n) if isinstance(n.op, ast.Mod) else None
+            if text is not None:
+                return {"k": "cat", "p": text, "at": at}
             if isinstance(n.op, (ast.Add, ast.Mod)):
                 parts, cur, op = [], n, type(n.op)
                 while isinstance(cur, ast.BinOp) and type(cur.op) is op:

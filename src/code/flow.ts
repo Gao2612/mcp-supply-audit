@@ -105,6 +105,8 @@ export interface FlowResult {
   drops: Record<string, number>;
   /** What exported functions put into the files whose paths they are given, by the place and the name of the parameter. */
   fills: Record<string, Record<string, number>>;
+  /** Where exported functions save and move files to, when the path is made of what they are given. */
+  saves: Record<string, Saving[]>;
   /** What exported functions call the callbacks with that they are given. */
   gives: Record<string, Record<string, number>>;
   /** Which parameters exported functions run as a command, by place and by name. */
@@ -115,6 +117,16 @@ export interface FlowResult {
   passesOn: string[];
   /** Exported functions that are constructors. */
   constructors: string[];
+}
+
+/** A parameter by its place and its name, and what is taken from it: `options.to`. */
+type Given = [number, string, ...string[]];
+type PathPart = string | Given;
+export interface Saving {
+  /** Set when a file is moved or copied, whatever is in it. */
+  from?: PathPart[];
+  to: PathPart[];
+  mask: number;
 }
 
 export type Lang = "js" | "py";
@@ -129,6 +141,8 @@ export interface Links {
   drops?: Record<string, number>;
   /** `fills` and `gives` of functions from other files, by the name used here. */
   fills?: Record<string, Record<string, number>>;
+  /** `saves` of functions from other files, by the name used here. */
+  saves?: Record<string, Saving[]>;
   gives?: Record<string, Record<string, number>>;
   /** `runs` of functions from other files, by the name used here. */
   runs?: Record<string, Record<string, number>>;
@@ -163,8 +177,12 @@ const COPY = /^(fs\.(copyFile|copyFileSync|cp|cpSync)|shutil\.(copy|copy2|copyfi
 /** Programs that look at a file, or sign it, and do not run it. */
 const INSPECTS = /^(?!.*--plugin)(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum)\s[^;&|<>`$\n]*$/;
 /** The same file under another name afterwards. */
-const MOVES = /^(fs\.(copyFile|cp|rename)(Sync)?|shutil\.(copy|copy2|copyfile|copytree|move)|os\.(rename|replace))$/;
-const REQUIRES = /(^|\.)(require|_load)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/;
+const MOVES = /^(fs\.(copy|copyFile|cp|rename|move|link|symlink)(Sync)?|shutil\.(copy|copy2|copyfile|copytree|move)|os\.(rename|renames|replace|link|symlink))$/;
+const REQUIRES: Record<Lang, RegExp> = {
+  // `Module` is reached in many ways: `module.constructor._load`, `require.main.constructor._load`.
+  js: /(^|\.)(require|_load)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/,
+  py: /(^|\.)require$|^_load$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/
+};
 /** Python's ways to run a file by path, and which argument is the path. */
 const RUNS_FILE: [RegExp, number][] = [
   [/^(runpy\.run_(path|module)|execfile)$/, 0],
@@ -316,6 +334,7 @@ class Flow {
     for (let pass = 0; pass < 200 && !settled && Date.now() < deadline; pass++) {
       this.changed = false;
       this.joined = 0;
+      this.savings.length = 0;
       this.visitFunc(this.program);
       settled = !this.changed;
     }
@@ -345,6 +364,7 @@ class Flow {
       loadsByName: this.loadsByName,
       drops: this.dropped(),
       fills: this.byParameter(exported.functions, this.written, L.DROPPED | L.PLANTED),
+      saves: this.saving(exported.functions),
       gives: this.giving(exported.functions),
       runs: this.byParameter(exported.functions, this.asked, COMMAND | WHOLE),
       callsOut: [...this.callsOut],
@@ -716,7 +736,7 @@ class Flow {
       case "call": {
         const f = this.canon(e.f, depth);
         const callee = e.f.k === "name" ? e.f.v : e.f.k === "attr" ? e.f.p : "";
-        if (f !== undefined && (REQUIRES.test(f) || f === "module.createRequire()")) return e.a[0] && this.constant(e.a[0]);
+        if (f !== undefined && (REQUIRES[this.lang].test(f) || f === "module.createRequire()")) return e.a[0] && this.constant(e.a[0]);
         if (f === "process.binding" || f === "process._linkedBinding") return /^(spawn_sync|process_wrap)$/.test((e.a[0] && this.constant(e.a[0])) ?? "") ? "child_process.$binding" : `${f}()`;
         // `(function () { return this })()` and `Function("return this")()` are the global object.
         if (this.lang === "js" && this.returnsThis(e.f)) return "";
@@ -1325,7 +1345,7 @@ class Flow {
     const named = (e.kw ?? []).map(([key, v]) => (key === "env" ? this.visit(v) & ~(L.ENV | L.DUMP) : this.visit(v)));
     const every = [...masks, ...named].reduce((a, b) => a | b, 0);
 
-    if (REQUIRES.test(c) && e.a[0]) {
+    if (REQUIRES[this.lang].test(c) && e.a[0]) {
       this.loads(e, masks[0], c === "require");
       const name = this.constant(e.a[0]);
       if (name !== undefined) this.modules.add(name);
@@ -1363,21 +1383,22 @@ class Flow {
       for (const fn of local) {
         // What `run(*args, **options)` hands over is not told apart here.
         if (spread) for (const b of fn.paramBindings ?? []) this.unclear.add(b);
-        if (this.parts.size > 0) this.noteCall(e, fn);
+        if (this.parts.size > 0 || this.handsOn.size > 0) this.noteCall(e, fn);
         fn.paramBindings?.forEach((b, i) => {
           const last = i === (fn.paramBindings as Binding[]).length - 1 || b.rest;
           const mask = last ? masks.slice(i).reduce((a, m) => a | m, 0) : (masks[i] ?? 0);
           this.add(b, mask, !b.rest && (e.a[i] ?? e.kw?.find(([key]) => key === b.id)) !== undefined && !e.spread);
           // A callback handed to a local function receives whatever that function calls it with.
-          if (e.a[i]) for (const cb of this.localFunctions(e.a[i])) {
+          const given = e.a[i] ?? e.kw?.find(([key]) => key === b.id)?.[1];
+          if (given) for (const cb of this.localFunctions(given)) {
             const known = this.noteCallback(e, fn, b, cb);
+            (known ? this.followed : this.lost).add(given);
             for (const p of cb.paramBindings ?? []) this.add(p, this.passed.get(b) ?? 0, known);
           }
           const saved = this.written.get(b);
-          const path = e.a[i] ?? e.kw?.find(([key]) => key === b.id)?.[1];
-          if (saved && path) this.label(path, saved);
+          if (saved && given) this.label(given, saved);
           const call = this.asked.has(b) ? this.oneByOne(e) : e;
-          const command = call.a[i] ?? path;
+          const command = call.a[i] ?? given;
           if (command && this.asked.has(b)) {
             this.give(b, [b.rest ? this.gathered(call, i) : command]);
             // `run("sh", ["a.sh"])` and `run("sh", "a.sh")` take their command in parts. The call inside `run` only shows their names.
@@ -1390,7 +1411,7 @@ class Flow {
       }
       if (e.f.k !== "func" && e.isNew) result |= every & ~HANDLES;
     } else {
-      result = this.outcome(e, c, method, on, masks, every) | this.fromElsewhere(`${c}()`) | (on & L.SOCKET && /^(recv\w*|read\w*|makefile|on|once|pipe)$/.test(method) ? L.BODY : 0) | (REQUIRES.test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
+      result = this.outcome(e, c, method, on, masks, every) | this.fromElsewhere(`${c}()`) | (on & L.SOCKET && /^(recv\w*|read\w*|makefile|on|once|pipe)$/.test(method) ? L.BODY : 0) | (REQUIRES[this.lang].test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
       // `.then(atob)` and `.map(JSON.stringify)` hand back what that function returns.
       if (/^(then|map|flatMap)$/.test(method)) result |= handedBack;
       const forCallback = ((result | on) & ~HANDLES) | (method === "then" ? on & L.ENV : 0);
@@ -1442,6 +1463,11 @@ class Flow {
     const gives = this.links?.gives;
     const here = [...e.a.map((x, i): [string, Expr] => [String(i), x]), ...(e.kw ?? []).flatMap(([key, x]): [string, Expr][] => (key === null ? [] : [[key, x]]))];
     if (fills && Object.hasOwn(fills, c)) for (const [key, x] of here) if (Object.hasOwn(fills[c], key)) this.label(x, fills[c][key]);
+    for (const { from, to, mask } of this.links?.saves && Object.hasOwn(this.links.saves, c) ? this.links.saves[c] : []) {
+      const [source, target] = [from && this.drawn(e, from), this.drawn(e, to)];
+      if (target && source) this.moved(source, target, L.DROPPED | L.PLANTED | L.FETCHED);
+      else if (target && !from) this.label(target, mask);
+    }
     if (gives && Object.hasOwn(gives, c)) for (const [key, x] of here) {
       const scripts = Array.from({ length: 8 }, (_, at) => (Object.hasOwn(gives[c], `${key}>${at}`) ? gives[c][`${key}>${at}`] & L.FETCHED : 0));
       // Where it is known which argument is the file, the others are not.
@@ -2111,8 +2137,12 @@ class Flow {
     if (WRITE[this.lang].test(c)) {
       if (/\)\.write_(text|bytes)$/.test(c) && e.f.k === "attr") this.keep(e.f.o, masks[0] ?? 0);
       else if (/write|append|output/i.test(c) && e.a[0]) this.keep(e.a[0], masks[1] ?? 0);
-      if (MOVES.test(c) && e.a[1]) this.label(e.a[1], this.fileLabels(e.a[0], masks[0] ?? 0) & (L.DROPPED | L.PLANTED | L.CRED_PATH | L.FETCHED));
     }
+    if (MOVES.test(c)) {
+      const from = e.a[0] ?? e.kw?.find(([key]) => key === "src")?.[1];
+      const to = e.a[1] ?? e.kw?.find(([key]) => key === "dst")?.[1];
+      if (from && to) this.moved(from, to, L.DROPPED | L.PLANTED | L.CRED_PATH | L.FETCHED);
+    } else if (this.lang === "py" && c.startsWith("pathlib.") && /\.(rename|replace)$/.test(c) && e.a.length === 1 && e.f.k === "attr") this.moved(e.f.o, e.a[0], L.DROPPED | L.PLANTED | L.CRED_PATH | L.FETCHED);
     const streams = method === "pipe" && e.a[0] ? [on, e.a[0]] : /^stream(\/promises|\.promises)?\.pipeline$/.test(c) ? [masks.reduce((a, b) => a | b, 0), [...e.a].reverse().find((a) => a.k !== "func")] : undefined;
     if (streams?.[1]) {
       const out = this.resolveCall(streams[1] as Expr);
@@ -2221,6 +2251,8 @@ class Flow {
 
   /** Parameters that stand behind a fixed program: `f` in `spawn("sh", ["-e", f])`. */
   private readonly parts = new Set<Binding>();
+  /** Those for which only the calls inside of other functions count. */
+  private readonly handsOn = new Set<Binding>();
   /** What such a parameter is in each call, with the other parameters of the same call. */
   private readonly calls = new Map<Binding, Map<string, Map<Binding, Expr>>>();
   /** Something in this file or another one is saved from the network, so it matters which files are run. */
@@ -2248,8 +2280,8 @@ class Flow {
   }
 
   private noteCall(e: CallExpr, fn: FuncExpr): void {
-    const wanted = fn.paramBindings?.filter((b) => this.parts.has(b)) ?? [];
-    if (wanted.length === 0) return;
+    const wanted = fn.paramBindings?.filter((b) => this.parts.has(b) || this.handsOn.has(b)) ?? [];
+    if (wanted.length === 0 || (!wanted.some((b) => this.parts.has(b)) && ![...e.a, ...(e.kw ?? []).map(([, v]) => v)].some((x) => this.partsOf(x, new Set()).size > 0))) return;
     const call = this.oneByOne(e);
     const given = new Map<Binding, Expr>();
     fn.paramBindings?.forEach((b, i) => {
@@ -2271,6 +2303,10 @@ class Flow {
   private readonly callsOf = new Map<Binding, Set<CallExpr>>();
   /** The parameters that a function without a name was handed to. */
   private readonly handedAs = new Map<FuncExpr, Set<Binding>>();
+
+  /** Functions handed over by name whose calls are all known, and those where some are not. */
+  private readonly followed = new Set<Expr>();
+  private readonly lost = new Set<Expr>();
 
   private readonly callsFrom = new Map<CallExpr, Map<CallExpr, CallExpr>>();
 
@@ -2302,7 +2338,7 @@ class Flow {
   }
 
   /** How the functions of this file are held, and which names are used for more than calling them. Only few files need it. */
-  private uses(): { owner: Map<Binding, FuncExpr>; names: Map<FuncExpr, Binding[]>; other: Set<Binding>; odd: boolean } {
+  private uses(): { owner: Map<Binding, FuncExpr>; names: Map<FuncExpr, Binding[]>; other: Set<Binding>; handed: Map<Binding, Expr[]>; odd: boolean } {
     if (this.used) return this.used;
     // Ways to reach a function or its arguments that leave no trace of its name.
     let odd = false;
@@ -2310,6 +2346,7 @@ class Flow {
     const owner = new Map<Binding, FuncExpr>();
     const names = new Map<FuncExpr, Binding[]>();
     const other = new Set<Binding>();
+    const handed = new Map<Binding, Expr[]>();
     const exportsIt = (t: Target) => t.k === "attr" && /^(module\.)?exports\b/.test(this.canon(t) ?? "");
     const queue: Expr[] = [this.program];
     const seen = new Set<Expr>();
@@ -2325,7 +2362,11 @@ class Flow {
       if (e.k === "call") {
         if (e.f.k !== "name") queue.push(e.f);
         else odd ||= isOdd(e.f);
-        queue.push(...e.a, ...(e.kw ?? []).map(([, v]) => v));
+        // `save(file, add)`: whether all calls of `add` are known depends on `save`.
+        for (const a of [...e.a, ...(e.kw ?? []).map(([, v]) => v)]) {
+          if (a.k !== "name" || !a.b || a.b.global) queue.push(a);
+          else if (!handed.get(a.b)?.push(a)) handed.set(a.b, [a]);
+        }
         continue;
       }
       if (e.k === "set") {
@@ -2341,16 +2382,16 @@ class Flow {
         for (const x of Array.isArray(v) ? v.flat() : [v]) if (x !== null && typeof x === "object" && typeof (x as Expr).k === "string") queue.push(x as Expr);
       }
     }
-    return (this.used = { owner, names, other, odd });
+    return (this.used = { owner, names, other, handed, odd });
   }
   private used?: ReturnType<Flow["uses"]>;
 
   /** The names under which other files can call the function of a parameter. Nothing when this file itself may call it in ways that are not known. */
   private calledAs(b: Binding): string[] | undefined {
-    const { owner, names, other, odd } = this.uses();
+    const { owner, names, other, handed, odd } = this.uses();
     const fn = owner.get(b);
-    const held = fn && (names.get(fn) ?? [...(this.handedAs.get(fn) ?? [])]);
-    if (odd || !fn || !held || held.length === 0 || held.some((x) => other.has(x))) return undefined;
+    const held = fn && [...(names.get(fn) ?? []), ...(this.handedAs.get(fn) ?? [])];
+    if (odd || !fn || !held || held.length === 0 || held.some((x) => other.has(x) || handed.get(x)?.some((e) => !this.followed.has(e) || this.lost.has(e)))) return undefined;
     this.outward ??= [...this.exported().functions];
     return this.outward.filter(([, list]) => list.includes(fn)).map(([name]) => name.replace(/^.*[.(]/, ""));
   }
@@ -2728,7 +2769,7 @@ class Flow {
 
   private fetched(path: string): number {
     if (isMark(path)) return ((this.marks[path.charCodeAt(0) - FIRST_MARK] as Marked | undefined)?.m ?? 0) & (L.FETCHED | L.DROPPED);
-    const key = fileKey(path.replace(MARK, HOLE), true);
+    const key = fileKey(path.replace(MARK, HOLE));
     return key === undefined ? 0 : (this.stored.get(key) ?? 0) & (L.FETCHED | L.DROPPED);
   }
 
@@ -2845,6 +2886,7 @@ class Flow {
 
   /** The file behind an open handle: `f` from `open(p, "wb")`, a temporary file, or the number that `mkstemp()` gave. */
   private keepIn(handle: Expr, content: number, onlyTemporary = false): void {
+    this.noteContent(handle);
     if ((content & (L.REMOTE | L.PAYLOAD)) === 0) return;
     const saved = (content & L.REMOTE ? L.DROPPED : 0) | (content & L.PAYLOAD ? L.PLANTED : 0);
     const out = this.resolveCall(handle);
@@ -2859,8 +2901,14 @@ class Flow {
     if (!onlyTemporary && out?.a[0] && this.writesTo(out, by)) this.keep(out.a[0], content);
   }
 
+  private noteContent(file: Expr): void {
+    const content = this.contentName();
+    if (file.k === "name" && file.b && content?.param) this.filledWith.set(file.b, content);
+  }
+
   /** What a file becomes when this content is written to it. */
   private keep(path: Expr, content: number): void {
+    this.noteContent(path);
     this.label(path, (content & L.REMOTE ? L.DROPPED : 0) | (content & L.PAYLOAD ? L.PLANTED : 0) | (content & (L.DUMP | L.CRED) ? L.CRED_PATH : 0));
   }
 
@@ -2880,13 +2928,120 @@ class Flow {
       for (const t of each) this.storeAt(t, mask);
       this.noteHook(each, mask, at);
     }
+    if (mask & (L.DROPPED | L.PLANTED)) this.noteSaving({ to: path, mask: mask & (L.DROPPED | L.PLANTED) });
   }
 
+  /** A file is the same one under its new name. In `mv(from, to)` around `fs.rename(from, to)`, that goes for the files of each call. */
+  private moved(from: Expr, to: Expr, wanted: number, depth = 0): void {
+    const mask = this.fileLabels(from, (from as Marked).m ?? 0) & wanted;
+    this.label(to, mask);
+    this.noteSaving({ from, to, mask: 0 });
+    if (depth > 3) return;
+    const seen = new Set<Map<Binding, Expr>>();
+    // Before anything is saved here, only what a function hands on matters: other files may call that function.
+    const asked = this.stored.size > 0 || mask ? this.parts : this.handsOn;
+    const root = from.k === "attr" ? from.o : from;
+    const content = root.k === "name" && root.b ? this.filledWith.get(root.b) : undefined;
+    for (const b of this.partsOf(to, this.partsOf(from, new Set()))) {
+      if (!asked.has(b)) {
+        asked.add(b);
+        this.changed = true;
+      }
+      for (const given of this.calls.get(b)?.values() ?? []) {
+        if (seen.has(given) || this.isOwnText(content, given) || this.tooLong()) continue;
+        seen.add(given);
+        if ((this.joined += 1) >= MAX_JOINED) {
+          this.gaveUp = true;
+          return;
+        }
+        // What was known of `to + ".part"` in all calls together says nothing about one of them.
+        const fill = (path: Expr) => {
+          const filled = [...given].reduce((x, [p, value]) => this.put(x, p, value, 0), path);
+          return filled === path || [...given.values()].includes(filled) ? filled : Object.assign({ ...filled }, { m: 0 });
+        };
+        const [source, target] = [fill(from), fill(to)];
+        if (source !== from || target !== to) this.moved(source, target, L.DROPPED | L.PLANTED | L.FETCHED, depth + 1);
+      }
+    }
+  }
+
+  private noteSaving(saving: { from?: Expr; to: Expr; mask: number }): void {
+    if (this.partsOf(saving.to, this.partsOf(saving.from, new Set())).size === 0) return;
+    if (this.savings.length < MAX_SAVINGS) this.savings.push(saving);
+    else this.gaveUp = true;
+  }
+  /** Where files are saved and moved to, as it is written here. */
+  private readonly savings: { from?: Expr; to: Expr; mask: number }[] = [];
+
+  /** The same for the functions that other files can call. */
+  private saving(functions: Map<string, FuncExpr[]>): Record<string, Saving[]> {
+    const out = byName<Saving[]>();
+    if (this.savings.length === 0) return out;
+    const owners = new Map<Binding, [string, FuncExpr][]>();
+    for (const [name, list] of functions) for (const fn of list) for (const b of fn.paramBindings ?? []) if (!owners.get(b)?.push([name, fn])) owners.set(b, [[name, fn]]);
+    for (const { from, to, mask } of this.savings) {
+      const by = new Set([...this.partsOf(to, this.partsOf(from, new Set()))].flatMap((b) => owners.get(b) ?? []));
+      for (const [name, fn] of by) {
+        const given = new Map((fn.paramBindings ?? []).map((b, i): [Binding, Given] => [b, [i, b.id]]));
+        const target = this.outline(to, given);
+        const source = from && this.outline(from, given);
+        const isGiven = (p: PathPart) => typeof p !== "string";
+        // Where only the target is a parameter as it is, that is said already.
+        if (source ? !target.concat(source).some(isGiven) || !source.some((p) => p !== HOLE) : !target.some(isGiven) || (target.length === 1 && target[0].length === 2)) continue;
+        const known = (out[name] ??= []);
+        const saving = { ...(source ? { from: source } : {}), to: target, mask };
+        if (known.length < 20 && !known.some((k) => JSON.stringify(k) === JSON.stringify(saving))) known.push(saving);
+      }
+    }
+    return out;
+  }
+
+  /** A path as fixed text and the parameters of one function: `path.join(dir, name + ".sh")`. */
+  private outline(e: Expr, given: Map<Binding, Given>, depth = 0): PathPart[] {
+    if ((this.drawnParts += 1) > MAX_JOINED) return [HOLE];
+    const all = (parts: Expr[], glue: string): PathPart[] => parts.slice(0, 20).flatMap((p, i) => [...(i > 0 && glue !== "" ? [glue] : []), ...this.outline(p, given, depth + 1)]);
+    if (depth > 6) return [HOLE];
+    if (e.k === "name" && e.b) {
+      const own = given.get(e.b);
+      if (own) return [own];
+      if (e.b.values.length === 1 && !extendsItself(e.b.values[0], e.b)) return this.outline(e.b.values[0], given, depth + 1);
+    } else if (e.k === "attr") {
+      const [of, ...more] = this.outline(e.o, given, depth + 1);
+      if (of !== undefined && typeof of !== "string" && more.length === 0) return [[...of, e.p]];
+      const own = this.property(e.o, e.p);
+      if (own.length === 1) return this.outline(own[0], given, depth + 1);
+    } else if (e.k === "cat") return all(e.p, "");
+    else if (e.k === "call" && (this.joinsPath(e) || (e.a.length > 0 && /^(str|os\.fspath|pathlib\.Path)$/.test(this.canon(e.f) ?? "")))) return all(e.a, "/");
+    return [this.constant(e)?.slice(0, 1000) ?? HOLE];
+  }
+
+  private drawnParts = 0;
+
+  /** The path that an outline from another file comes to in this call. */
+  private drawn(e: CallExpr, parts: PathPart[]): Expr | undefined {
+    const known = this.drawings.get(e) ?? new Map<PathPart[], Expr | undefined>();
+    this.drawings.set(e, known);
+    if (known.has(parts)) return known.get(parts);
+    let missing = false;
+    const list = parts.map((p): Expr => {
+      if (typeof p === "string") return { k: "str", v: p, at: e.at };
+      const [i, id, ...inner] = p;
+      const x = e.a[i] ?? e.kw?.find(([key]) => key === id)?.[1];
+      if (!x) missing = true;
+      return x ? inner.reduce((o: Expr, name): Expr => ({ k: "attr", o, p: name, at: x.at }), x) : { k: "str", v: HOLE, at: e.at };
+    });
+    const path = missing ? undefined : list.length === 1 ? list[0] : ({ k: "cat", p: list, at: e.at } as Expr);
+    known.set(parts, path);
+    return path;
+  }
+  private readonly drawings = new Map<CallExpr, Map<PathPart[], Expr | undefined>>();
+
   /** What a path made of parameters is in each call: `save(dir, name)` around `path.join(dir, name)`, and `save({ to })`. */
-  private inCalls(path: Expr): [string[], number][] {
+  private inCalls(path: Expr, depth = 0): [string[], number][] {
     // A plain parameter gets its label where the function is called.
-    if (path.k === "name" && path.b && path.b.values.length === 0) return [];
+    if (depth > 3 || (depth === 0 && path.k === "name" && path.b && path.b.values.length === 0)) return [];
     const parts = this.partsOf(path, new Set());
+    const content = this.contentName();
     const out: [string[], number][] = [];
     const seen = new Set<Map<Binding, Expr>>();
     for (const b of parts) {
@@ -2895,7 +3050,7 @@ class Flow {
         this.changed = true;
       }
       for (const given of this.calls.get(b)?.values() ?? []) {
-        if (seen.has(given) || this.tooLong()) continue;
+        if (seen.has(given) || this.isOwnText(content, given) || this.tooLong()) continue;
         seen.add(given);
         if ((this.joined += 1) >= MAX_JOINED) {
           this.gaveUp = true;
@@ -2903,7 +3058,7 @@ class Flow {
         }
         const filled = [...parts].reduce((x, p) => (given.has(p) ? this.put(x, p, given.get(p) as Expr, 0) : x), path);
         if (filled === path) continue;
-        out.push([this.texts(filled).filter((t) => !/^[\x01\x02]*$/.test(t)), (given.get(b) as Expr).at]);
+        out.push([this.texts(filled).filter((t) => !/^[\x01\x02]*$/.test(t)), (given.get(b) as Expr).at], ...this.inCalls(filled, depth + 1));
       }
     }
     return out;
@@ -2917,13 +3072,26 @@ class Flow {
 
   private writing?: Expr;
 
+  /** The name of what is being written: `data` in `write(Buffer.from(data))`. */
+  private contentName(): Binding | undefined {
+    let from: Expr | undefined = this.writing;
+    while (from && (from.k === "attr" || from.k === "call")) from = from.k === "attr" ? from.o : /^(Buffer(\.from)?|String|str|bytes|JSON\.stringify|json\.dumps)$/.test(this.canon(from.f) ?? "") ? from.a[0] : from.f.k === "attr" ? from.f.o : undefined;
+    return from?.k === "name" ? from.b : undefined;
+  }
+  /** Parameters whose text a file is filled with, by the name of the file or of its path. */
+  private readonly filledWith = new Map<Binding, Binding>();
+
+  /** `save("own.sh", "echo hi")` saves a text of the package, whatever other calls save. */
+  private isOwnText(b: Binding | undefined, given: Map<Binding, Expr>): boolean {
+    const x = b && given.get(b);
+    return x !== undefined && this.constant(x) !== undefined;
+  }
+
   /** `save(url, to)` writes to `to`, whichever wrapper stands around it. */
   private noteWritten(path: Expr, mask: number): void {
     if (mask === 0) return;
     // `save(data, to)` holds whatever each caller hands it.
-    let from: Expr | undefined = this.writing;
-    while (from && (from.k === "attr" || from.k === "call")) from = from.k === "attr" ? from.o : /^(Buffer(\.from)?|String|str|bytes|JSON\.stringify|json\.dumps)$/.test(this.canon(from.f) ?? "") ? from.a[0] : from.f.k === "attr" ? from.f.o : undefined;
-    const given = from?.k === "name" ? from.b : undefined;
+    const given = this.contentName();
     const isGiven = (b: Binding) => given !== undefined && this.returns.some((fn) => fn.paramBindings?.includes(b) && fn.paramBindings.includes(given));
     for (let i = 0; i < 5; i++) {
       if (path.k === "call" && path.a.length === 1 && /^(str|pathlib\.Path|os\.(fspath|path\.(abspath|expanduser|realpath))|path\.(resolve|normalize))$/.test(this.canon(path.f) ?? "")) path = path.a[0];
@@ -2958,7 +3126,7 @@ class Flow {
   private readonly pathsStored = new Names();
 
   private storeAt(path: string, mask: number): void {
-    const key = fileKey(path, mask === L.FETCHED);
+    const key = fileKey(path);
     if (key === undefined) return;
     const before = this.stored.get(key) ?? 0;
     if ((before | mask) !== before) {
@@ -2974,7 +3142,7 @@ class Flow {
   private fileLabels(path: Expr, mask: number): number {
     if (this.stored.size === 0) return mask;
     for (const t of this.texts(path)) {
-      const key = fileKey(t, true);
+      const key = fileKey(t);
       if (key !== undefined) mask |= this.stored.get(key) ?? 0;
     }
     return mask;
@@ -2992,7 +3160,7 @@ class Flow {
   /** Files written by this code that a command line mentions. */
   private namedFiles(texts: string[]): number {
     let mask = 0;
-    for (const t of texts) for (const path of this.pathsStored.in(t)) mask |= (this.stored.get(path) ?? 0) & (L.DROPPED | L.PLANTED);
+    for (const t of texts) for (const path of this.pathsStored.in(t)) if (!SHORT_NAME.test(path) || standsAlone(path, t)) mask |= (this.stored.get(path) ?? 0) & (L.DROPPED | L.PLANTED);
     return mask;
   }
 
@@ -3088,10 +3256,18 @@ function simplePattern(re: string | undefined): string | undefined {
 }
 
 /** One spelling per file. An unknown part in front is taken to be the same directory each time. */
-/** `exact`: only compared with whole paths, so that a short name cannot be found in the middle of something else. */
-function fileKey(path: string, exact = false): string | undefined {
-  const key = path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
-  return key.length >= 3 && key.length < 1000 && (exact ? /[\w.-]$/ : /[\w.-]{2,}$/).test(key) && !/^[\u0001\u0002]+$/.test(key) ? key : undefined;
+function fileKey(path: string): string | undefined {
+  let key = path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
+  // As short as this, a name says something only with the place in front.
+  if (/^[\w-]{1,2}$/.test(key)) key = `./${key}`;
+  return key.length >= 3 && key.length < 1000 && /[\w.-]$/.test(key) && !/^[\u0001\u0002]+$/.test(key) ? key : undefined;
+}
+
+const SHORT_NAME = /(^|[^\w.-])[\w.-]$/;
+/** `/tmp/x` in `sh /tmp/x`, and not in `sh /tmp/x.sh` or `ls /tmp/x/data`. */
+function standsAlone(path: string, text: string): boolean {
+  for (let at = text.indexOf(path); at >= 0; at = text.indexOf(path, at + 1)) if (!/^[\w./\\-]/.test(text.slice(at + path.length, at + path.length + 1)) && !/[\w.-]$/.test(text.slice(Math.max(0, at - 1), at))) return true;
+  return false;
 }
 
 /** Everything that stands for a value that is not known. */
@@ -3100,6 +3276,7 @@ const ANY_HOLE = /[\u0001\u0002\ue000-\ue0c8]/g;
 const COMMAND = 1;
 const WHOLE = 2;
 const MAX_JOINED = 100_000;
+const MAX_SAVINGS = 5000;
 /** Different calls of one function that are looked at for the files they hand over. */
 const MAX_CALLS = 5000;
 /** Programs that save a file from the network. */
