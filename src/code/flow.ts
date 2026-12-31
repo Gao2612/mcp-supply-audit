@@ -1385,15 +1385,16 @@ class Flow {
           const mask = last ? masks.slice(i).reduce((a, m) => a | m, 0) : (masks[i] ?? 0);
           this.add(b, mask, !b.rest && (e.a[i] ?? e.kw?.find(([key]) => key === b.id)) !== undefined && !e.spread);
           // A callback handed to a local function receives whatever that function calls it with.
-          if (e.a[i]) for (const cb of this.localFunctions(e.a[i])) {
+          const given = e.a[i] ?? e.kw?.find(([key]) => key === b.id)?.[1];
+          if (given) for (const cb of this.localFunctions(given)) {
             const known = this.noteCallback(e, fn, b, cb);
+            (known ? this.followed : this.lost).add(given);
             for (const p of cb.paramBindings ?? []) this.add(p, this.passed.get(b) ?? 0, known);
           }
           const saved = this.written.get(b);
-          const path = e.a[i] ?? e.kw?.find(([key]) => key === b.id)?.[1];
-          if (saved && path) this.label(path, saved);
+          if (saved && given) this.label(given, saved);
           const call = this.asked.has(b) ? this.oneByOne(e) : e;
-          const command = call.a[i] ?? path;
+          const command = call.a[i] ?? given;
           if (command && this.asked.has(b)) {
             this.give(b, [b.rest ? this.gathered(call, i) : command]);
             // `run("sh", ["a.sh"])` and `run("sh", "a.sh")` take their command in parts. The call inside `run` only shows their names.
@@ -2299,6 +2300,10 @@ class Flow {
   /** The parameters that a function without a name was handed to. */
   private readonly handedAs = new Map<FuncExpr, Set<Binding>>();
 
+  /** Functions handed over by name whose calls are all known, and those where some are not. */
+  private readonly followed = new Set<Expr>();
+  private readonly lost = new Set<Expr>();
+
   private readonly callsFrom = new Map<CallExpr, Map<CallExpr, CallExpr>>();
 
   /** `save(file, (f) => run(f))`, where `save` ends with `done(file)`. Says whether all that the callback gets is known. */
@@ -2329,7 +2334,7 @@ class Flow {
   }
 
   /** How the functions of this file are held, and which names are used for more than calling them. Only few files need it. */
-  private uses(): { owner: Map<Binding, FuncExpr>; names: Map<FuncExpr, Binding[]>; other: Set<Binding>; odd: boolean } {
+  private uses(): { owner: Map<Binding, FuncExpr>; names: Map<FuncExpr, Binding[]>; other: Set<Binding>; handed: Map<Binding, Expr[]>; odd: boolean } {
     if (this.used) return this.used;
     // Ways to reach a function or its arguments that leave no trace of its name.
     let odd = false;
@@ -2337,6 +2342,7 @@ class Flow {
     const owner = new Map<Binding, FuncExpr>();
     const names = new Map<FuncExpr, Binding[]>();
     const other = new Set<Binding>();
+    const handed = new Map<Binding, Expr[]>();
     const exportsIt = (t: Target) => t.k === "attr" && /^(module\.)?exports\b/.test(this.canon(t) ?? "");
     const queue: Expr[] = [this.program];
     const seen = new Set<Expr>();
@@ -2352,7 +2358,11 @@ class Flow {
       if (e.k === "call") {
         if (e.f.k !== "name") queue.push(e.f);
         else odd ||= isOdd(e.f);
-        queue.push(...e.a, ...(e.kw ?? []).map(([, v]) => v));
+        // `save(file, add)`: whether all calls of `add` are known depends on `save`.
+        for (const a of [...e.a, ...(e.kw ?? []).map(([, v]) => v)]) {
+          if (a.k !== "name" || !a.b || a.b.global) queue.push(a);
+          else if (!handed.get(a.b)?.push(a)) handed.set(a.b, [a]);
+        }
         continue;
       }
       if (e.k === "set") {
@@ -2368,16 +2378,16 @@ class Flow {
         for (const x of Array.isArray(v) ? v.flat() : [v]) if (x !== null && typeof x === "object" && typeof (x as Expr).k === "string") queue.push(x as Expr);
       }
     }
-    return (this.used = { owner, names, other, odd });
+    return (this.used = { owner, names, other, handed, odd });
   }
   private used?: ReturnType<Flow["uses"]>;
 
   /** The names under which other files can call the function of a parameter. Nothing when this file itself may call it in ways that are not known. */
   private calledAs(b: Binding): string[] | undefined {
-    const { owner, names, other, odd } = this.uses();
+    const { owner, names, other, handed, odd } = this.uses();
     const fn = owner.get(b);
-    const held = fn && (names.get(fn) ?? [...(this.handedAs.get(fn) ?? [])]);
-    if (odd || !fn || !held || held.length === 0 || held.some((x) => other.has(x))) return undefined;
+    const held = fn && [...(names.get(fn) ?? []), ...(this.handedAs.get(fn) ?? [])];
+    if (odd || !fn || !held || held.length === 0 || held.some((x) => other.has(x) || handed.get(x)?.some((e) => !this.followed.has(e) || this.lost.has(e)))) return undefined;
     this.outward ??= [...this.exported().functions];
     return this.outward.filter(([, list]) => list.includes(fn)).map(([name]) => name.replace(/^.*[.(]/, ""));
   }
