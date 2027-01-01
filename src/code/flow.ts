@@ -1299,6 +1299,7 @@ class Flow {
       case "ret": {
         const mask = this.visit(e.v) | (this.stored.size > 0 && this.buildsPath(e.v) ? this.fileLabels(e.v, 0) & (L.DROPPED | L.PLANTED) : 0);
         const fn = this.returns[this.returns.length - 1];
+        this.plainRet.set(fn, (this.plainRet.get(fn) ?? 0) | this.saidByCalls(e.v, fn, mask));
         if (e.v.k === "name" && e.v.b) this.namesBack.add(e.v.b);
         this.handedBack.set(fn, (this.handedBack.get(fn) ?? new Set()).add(e.v));
         if (((fn.ret as number) | mask) !== fn.ret) {
@@ -1545,8 +1546,9 @@ class Flow {
             this.handed({ ...call, a: whole ? [this.gathered(call, i)] : [command, ...rest] }, whole ? !b.rest : rest[0] !== undefined && this.listItems(rest[0]) !== undefined);
           }
         });
-        result |= fn.ret ?? 0;
+        result |= (this.saysAll(e) ? this.plainRet.get(fn) : fn.ret) ?? 0;
       }
+      result |= this.cameBack.get(e) ?? 0;
       if (e.f.k !== "func" && e.isNew) result |= every & ~HANDLES;
     } else {
       result = this.outcome(e, c, method, on, masks, every) | saved | this.fromElsewhere(`${c}()`) | (on & L.SOCKET && /^(recv\w*|read\w*|makefile|on|once|pipe)$/.test(method) ? L.BODY : 0) | (REQUIRES[this.lang].test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
@@ -3137,6 +3139,7 @@ class Flow {
         for (const f of fillings) this.noteFilling(f);
       }
       for (const f of fillings) if (f.item) this.fill(f);
+      if (content & (L.REMOTE | L.PAYLOAD) && fillings.some((f) => !f.item && !f.text.some(({ x }) => openIn(x).length > 0))) this.keptPlain.add(this.shape(path));
       // Each turn of the loop says by itself what goes where.
       if (fillings.length > 0 && fillings.every((f) => f.item && !f.text.some(({ x }) => openIn(x).length > 0)) && !(content & (L.DUMP | L.CRED))) return;
     }
@@ -3228,7 +3231,8 @@ class Flow {
       if (this.overfull.has(fn)) this.gaveUp = true;
       const given = this.givenBy(e, callee);
       for (const of of fillings ?? []) {
-        for (const f of this.fillingsBy(e, of, () => ({ to: this.seenThrough(this.pathFor(of.to, given)), text: this.textFor(of.text, given), depth: of.depth + 1, loops: this.loopsFor(of, given) }))) this.fill(f);
+        const filled = this.fillingsBy(e, of, () => ({ to: this.seenThrough(this.pathFor(of.to, given)), text: this.textFor(of.text, given), depth: of.depth + 1, loops: this.loopsFor(of, given) })).reduce((all, f) => all | this.fill(f), 0);
+        if (filled && this.backs.has(of)) this.cameBack.set(e, (this.cameBack.get(e) ?? 0) | filled);
       }
       // `each(save, path, text)`, where `each` calls what it gets.
       if (depth < 4) for (const call of calls ?? []) {
@@ -3634,6 +3638,69 @@ class Flow {
     return e.k === "call" ? e.a.slice(0, 20).flatMap((p) => this.loopsIn(p, depth + 1)) : [];
   }
 
+  /** Fillings of a function that hands back the path of the file, and what each call got that way. */
+  private readonly backs = new Set<Filling>();
+  private readonly cameBack = new Map<CallExpr, number>();
+
+  /** What a function returns, without the files of which each call says what is in them. */
+  private readonly plainRet = new Map<FuncExpr, number>();
+
+  /** `save(name, text)` that returns the path: what is in the file is up to each call. */
+  private saidByCalls(x: Expr, fn: FuncExpr, mask: number): number {
+    let from = x;
+    for (let i = 0; i < 5 && from.k === "name" && from.b && !from.b.param && from.b.values.length === 1 && from.b.values[0].k !== "drop"; i++) from = from.b.values[0];
+    const rest = mask & ~(L.DROPPED | L.PLANTED);
+    const told = [...(from.k === "call" ? (this.madeBy.get(from) ?? []) : [])].flatMap(([of, made]) => (this.backs.has(of as Filling) ? made : []));
+    if (told.length > 0 && from.k === "call") {
+      for (const f of told) this.backs.add(f);
+      return this.localFunctions(from.f).reduce((all, to) => all | (this.plainRet.get(to) ?? 0), rest | this.looseIn(told));
+    }
+    const own = this.toldOf(x, [fn]);
+    for (const f of own) this.backs.add(f);
+    return own.length > 0 && !this.keptPlain.has(this.shape(x)) ? rest | this.looseIn(own) : mask;
+  }
+
+  /** Whether a call says all that is in the file that it gets the path of. */
+  private saysAll(e: CallExpr): boolean {
+    const back = [...(this.madeBy.get(e) ?? [])].flatMap(([of, made]) => (this.backs.has(of as Filling) ? made : []));
+    return back.length > 0 && !back.some((f) => f.text.some(({ x }) => openIn(x).length > 0));
+  }
+
+  /** The fillings that write to this path, in the functions around. */
+  private toldOf(path: Expr, around: FuncExpr[]): Filling[] {
+    if (this.fillings.size === 0) return [];
+    const shape = this.shape(path);
+    return around.flatMap((fn) => (this.fillings.get(fn) ?? []).filter((f) => this.shape(f.to) === shape));
+  }
+
+  /** What callers that are not known may have put into the file. */
+  private looseIn(fillings: Filling[]): number {
+    return fillings.reduce((all, f) => all | this.maskOf(f), 0);
+  }
+
+  /** Paths to which something is written here that no call says, such as `fs.writeFile(path + ".part", downloaded)`. */
+  private readonly keptPlain = new Set<string>();
+  private readonly shapes = new Map<Expr, string>();
+
+  /** Two paths of the same shape are the same file. */
+  private shape(e: Expr): string {
+    let known = this.shapes.get(e);
+    if (known === undefined) this.shapes.set(e, (known = this.shapeOf(this.seenThrough(e), 0)));
+    return known;
+  }
+
+  private shapeOf(e: Expr, depth: number): string {
+    if (depth < 8) {
+      if (e.k === "str") return JSON.stringify(e.v.slice(0, 2000));
+      if (e.k === "name" && e.b) return e.b.global ? e.v : `#${this.idOf(e.b)}`;
+      if (e.k === "mod") return e.v;
+      if (e.k === "attr") return `${this.shapeOf(e.o, depth + 1)}.${e.p}`;
+      if (e.k === "cat" && e.p.length < 50) return `[${e.p.map((p) => this.shapeOf(p, depth + 1)).join("+")}]`;
+      if (e.k === "call" && e.a.length < 50 && this.joinsPath(e)) return `(${e.a.map((p) => this.shapeOf(p, depth + 1)).join("/")})`;
+    }
+    return `#${this.idOf(e)}`;
+  }
+
   /** What the file holds after a call of which the text is known. */
   private maskOf({ text, loops }: Filling): number {
     const labels = (x: Expr) => {
@@ -3760,6 +3827,28 @@ class Flow {
 
   /** A file is the same one under its new name. In `mv(from, to)` around `fs.rename(from, to)`, that goes for the files of each call. */
   private moved(from: Expr, to: Expr, wanted: number, depth = 0): void {
+    if (depth === 0) {
+      // `write(to + ".part", text)` and then `rename(to + ".part", to)`: the text ends up in `to`.
+      const told = this.toldOf(from, this.returns);
+      const known = this.movedOn.get(from) ?? new Map<Filling, Filling>();
+      this.movedOn.set(from, known);
+      for (const f of told) if (!known.has(f)) {
+        const on = { ...f, to: this.seenThrough(to) };
+        known.set(f, on);
+        this.noteFilling(on);
+      }
+      if (told.length > 0 && !this.keptPlain.has(this.shape(from))) {
+        this.label(to, this.looseIn(told) & wanted);
+        wanted &= ~(L.DROPPED | L.PLANTED);
+      } else if (this.loopsIn(from).length > 0 || this.loopsIn(to).length > 0) {
+        let turns = this.turnsMoved.get(from);
+        if (!turns) this.turnsMoved.set(from, (turns = this.looped({ to: this.seenThrough(to), from: this.seenThrough(from), text: [], depth: 0 })));
+        if (turns.length > 0 && turns.every((t) => t.item && this.partsOf(t.to, new Set()).size === 0)) {
+          for (const t of turns) if (t.from) this.label(t.to, this.fileLabels(t.from, 0) & wanted);
+          return;
+        }
+      }
+    }
     const mask = this.fileLabels(from, (from as Marked).m ?? 0) & wanted;
     this.label(to, mask);
     this.noteSaving({ from, to, mask: 0 });
@@ -3787,10 +3876,13 @@ class Flow {
           return filled === path || [...given.values()].includes(filled) ? filled : Object.assign({ ...filled }, { m: 0 });
         };
         const [source, target] = [fill(from), fill(to)];
-        if (source !== from || target !== to) this.moved(source, target, L.DROPPED | L.PLANTED | L.FETCHED, depth + 1);
+        if (source !== from || target !== to) this.moved(source, target, wanted & (L.DROPPED | L.PLANTED | L.FETCHED), depth + 1);
       }
     }
   }
+
+  private readonly turnsMoved = new Map<Expr, Filling[]>();
+  private readonly movedOn = new Map<Expr, Map<Filling, Filling>>();
 
   private noteSaving(saving: { from?: Expr; to: Expr; mask: number }): void {
     if (this.partsOf(saving.to, this.partsOf(saving.from, new Set())).size === 0) return;
@@ -3816,7 +3908,7 @@ class Flow {
         const text = filling.text.flatMap(({ x, woven }) => (woven ? [] : this.givenParts(x, all)));
         const to = this.outline(filling.to, all);
         const root = filling.to.k === "name" ? filling.to.b : undefined;
-        const back = root !== undefined && this.namesBack.has(root);
+        const back = this.backs.has(filling) || (root !== undefined && this.namesBack.has(root));
         if (text.length > 0 && (back || to.some((p) => p !== HOLE))) say(name, { to, mask: 0, text, ...(back ? { back } : {}), ...(each ? { each: { of: each.of, how: each.how } } : {}) });
       }
     };
@@ -4152,7 +4244,7 @@ function simplePattern(re: string | undefined): string | undefined {
 
 /** One spelling per file. An unknown part in front is taken to be the same directory each time. */
 function fileKey(path: string): string | undefined {
-  let key = path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
+  let key = path.replaceAll("\\", "/").replace(/(^|[^:/])\/{2,}/g, "$1/").replace(/^(\.\/)+/, "");
   // As short as this, a name says something only with the place in front.
   if (/^[\w-]{1,2}$/.test(key)) key = `./${key}`;
   return key.length >= 3 && key.length < 1000 && /[\w.-]$/.test(key) && !/^[\u0001\u0002]+$/.test(key) ? key : undefined;
