@@ -148,7 +148,7 @@ class Lowering {
         const p: Expr[] = [];
         const init = node.initializer;
         if (init) p.push(...(ts.isVariableDeclarationList(init) ? this.declarations(init) : [this.expr(init)]));
-        if (node.condition) p.push(this.expr(node.condition));
+        if (node.condition) p.push(...this.counts(node.condition, at), this.expr(node.condition));
         if (node.incrementor) p.push(this.expr(node.incrementor));
         p.push(this.statement(node.statement));
         return p;
@@ -267,7 +267,8 @@ class Lowering {
         extra.push(this.func(undefined, [], () => this.statements(m.body.statements), this.at(m)));
       }
     }
-    const obj: Expr = { k: "obj", p, at };
+    const bases = extra.slice(0, (node.heritageClauses ?? []).filter((h) => h.token === ts.SyntaxKind.ExtendsKeyword).length);
+    const obj: Expr = { k: "obj", p, at, ...(bases.length > 0 ? { bases } : {}) };
     return extra.length > 0 ? { k: "many", p: [{ k: "drop", p: extra, at }, obj], at } : obj;
   }
 
@@ -275,6 +276,14 @@ class Lowering {
     if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) || ts.isPrivateIdentifier(name)) return name.text;
     if (ts.isComputedPropertyName(name) && ts.isStringLiteralLike(name.expression)) return name.expression.text;
     return null;
+  }
+
+  /** `for (let i = 0; i < list.length; i++)` goes through the places of the list. */
+  private counts(test: ts.Expression, at: number): Expr[] {
+    if (!ts.isBinaryExpression(test) || !ts.isIdentifier(test.left) || test.operatorToken.kind !== ts.SyntaxKind.LessThanToken) return [];
+    const list = test.right;
+    if (!ts.isPropertyAccessExpression(list) || list.name.text !== "length" || !ts.isIdentifier(list.expression)) return [];
+    return [{ k: "each", t: { k: "name", v: test.left.text, at }, v: this.expr(list.expression), keys: true, count: true, at }];
   }
 
   /** The left-hand side of an assignment. */
@@ -404,6 +413,7 @@ class Lowering {
       return { k: "drop", p: [this.expr(node.expression)], at };
     }
     if (ts.isMetaProperty(node)) return { k: "name", v: "import.meta", at };
+    if (node.kind === ts.SyntaxKind.SuperKeyword) return { k: "name", v: "super", at };
     if (node.kind === ts.SyntaxKind.ThisKeyword) return { k: "name", v: "this", at };
     if (ts.isJsxElement(node) || ts.isJsxFragment(node) || ts.isJsxSelfClosingElement(node)) return this.jsx(node, at);
     return NOTHING;

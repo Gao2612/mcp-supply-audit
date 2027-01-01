@@ -1,6 +1,7 @@
 import { readShell } from "./code/shell.js";
 import { hostOf, isCollector, isPublicIp } from "./code/places.js";
 import { packageJson } from "./install.js";
+import { withoutLogins } from "./logins.js";
 import { POPULAR_NPM, POPULAR_PYPI } from "./popular.js";
 import { Hit } from "./rules.js";
 import { Ecosystem, Level, PackageTree, RegistryFacts } from "./types.js";
@@ -171,7 +172,7 @@ export function dependencyHits(tree: PackageTree): Hit[] {
           level: "notice",
           title: "Dependency comes from a Git repository",
           at,
-          message: `"${name}" is installed from ${spec.slice(0, 120)}.`,
+          message: `"${name}" is installed from ${withoutLogins(spec.slice(0, 5000)).slice(0, 120)}.`,
           why: "It skips the registry, and unless a full commit id is given, what you get can change.",
           mayBeFine: "Common for forks that wait for an upstream fix."
         });

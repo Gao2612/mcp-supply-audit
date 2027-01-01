@@ -12,7 +12,7 @@ import { split } from "./shapes/split.js";
 function wrong([name, , want]: Shape, findings: Finding[], unread: UnreadFile[]): string[] {
   const scored = findings.filter((f) => f.level !== "notice");
   const [rule, level] = want.split(":");
-  const right = want === "clean" ? scored.length === 0 && unread.length === 0 : scored.some((f) => f.rule === rule && LEVEL_RANK[f.level] >= LEVEL_RANK[level as Level]);
+  const right = want === "clean" ? scored.length === 0 && unread.length === 0 : !unread.some((u) => u.reason === "timeout") && scored.some((f) => f.rule === rule && LEVEL_RANK[f.level] >= LEVEL_RANK[level as Level]);
   return right ? [] : [`${name}, wanted ${want}, got ${scored.map((f) => `${f.rule}:${f.level} ${f.title}`).join("; ") || "nothing"}${unread.length > 0 ? ` and unread ${unread[0].reason}` : ""}`];
 }
 

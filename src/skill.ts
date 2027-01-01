@@ -1,5 +1,6 @@
 import { readShell } from "./code/shell.js";
 import { packageJson } from "./install.js";
+import { withoutLogins } from "./logins.js";
 import { POPULAR_SKILLS } from "./popular.js";
 import { Hit } from "./rules.js";
 import { Level, PackageTree, RegistryFacts } from "./types.js";
@@ -96,7 +97,7 @@ export function skillHits(tree: PackageTree, facts: RegistryFacts | undefined, n
     add(
       fetches ? "critical" : strong ? "high" : "notice",
       "Skill runs code by itself at install time",
-      `Installing this skill runs: ${hook.command.slice(0, 300)}`,
+      `Installing this skill runs: ${withoutLogins(hook.command).slice(0, 300)}`,
       "A skill only needs instructions and scripts the agent runs on purpose. Code that executes during installation, before anyone has read the skill, is how fake skills deliver a stealer.",
       fetches
         ? "A skill wrapping a native tool may fetch its binary this way. Check the address, whether a checksum is verified, and whether the same step is documented in the skill itself."

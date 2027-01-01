@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { auditTarget, TOOL_VERSION } from "./audit.js";
+import { withoutLogins } from "./logins.js";
 import { formatConsole, formatJson } from "./report.js";
 import { RULES } from "./rules.js";
 import { runSelfTest } from "./selftest.js";
@@ -103,7 +104,7 @@ main().then(
     process.exitCode = code;
   },
   (err: unknown) => {
-    console.error(`mcp-supply-audit: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`mcp-supply-audit: ${withoutLogins(err instanceof Error ? err.message : String(err))}`);
     process.exitCode = 2;
   }
 );

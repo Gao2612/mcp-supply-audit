@@ -19,6 +19,7 @@ class Lower:
             self.starts.append(self.starts[-1] + len(line.encode("utf-16-le", "surrogatepass")) // 2 + 1)
         self.frames = []
         self.disguised = None
+        self.made, self.keep = set(), []
 
     def at(self, node):
         line = getattr(node, "lineno", 1)
@@ -60,7 +61,25 @@ class Lower:
         fn = {"k": "func", "name": name, "params": params, "vars": list(names), "body": out, "at": at}
         if args is not None and args.vararg:
             fn["rest"] = len(args.posonlyargs + args.args)
+        if args is not None and args.kwarg:
+            fn["options"] = len(params) - 1
         return fn
+
+    def constructor(self, n):
+        """The __init__ that @dataclass, @attr.s and NamedTuple make out of the fields of a class."""
+        names = [d.func if isinstance(d, ast.Call) else d for d in n.decorator_list] + n.bases
+        names = [d.attr if isinstance(d, ast.Attribute) else getattr(d, "id", None) for d in names]
+        if not {"dataclass", "NamedTuple", "attrs", "define", "frozen", "s"}.intersection(names) or any(getattr(m, "name", None) == "__init__" for m in n.body):
+            return []
+        fields = [m for m in n.body if isinstance(m, ast.AnnAssign) and isinstance(m.target, ast.Name)][:200]
+        every = [ast.arg(arg=m.target.id, lineno=m.lineno, col_offset=m.col_offset) for m in fields]
+        # These names stand nowhere in the file, so how they are spelled there says nothing.
+        name = lambda id, m: ast.copy_location(ast.Name(id=id, ctx=ast.Load()), m.target)
+        body = [ast.copy_location(ast.Assign(targets=[ast.copy_location(ast.Attribute(value=name("self", m), attr=m.target.id, ctx=ast.Store()), m)], value=name(m.target.id, m)), m) for m in fields]
+        self.made.update(id(x) for m in body for x in ast.walk(m))
+        self.keep.extend(body)
+        args = ast.arguments(posonlyargs=[], args=[ast.arg(arg="self", lineno=n.lineno, col_offset=n.col_offset)] + every, vararg=None, kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[])
+        return [ast.copy_location(ast.FunctionDef(name="__init__", args=args, body=body, decorator_list=[], returns=None, type_comment=None), n)] if fields else []
 
     def target(self, n):
         at = self.at(n)
@@ -157,7 +176,7 @@ class Lower:
         if isinstance(n, ast.ClassDef):
             self.declare(n.name)
             props, rest = [], [self.e(b) for b in n.bases]
-            for m in n.body:
+            for m in n.body + self.constructor(n):
                 if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     fn = self.func(None, m.args, m.body, self.at(m))
                     static = any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in m.decorator_list)
@@ -165,12 +184,14 @@ class Lower:
                         fn["self"] = fn["params"].pop(0)["v"]
                         if "rest" in fn:
                             fn["rest"] -= 1
+                        if "options" in fn:
+                            fn["options"] -= 1
                     props.append([m.name, fn])
                 elif isinstance(m, ast.Assign) and len(m.targets) == 1 and isinstance(m.targets[0], ast.Name):
                     props.append([m.targets[0].id, self.e(m.value)])
                 else:
                     rest.append(self.s(m))
-            return {"k": "many", "p": rest + [{"k": "set", "t": {"k": "name", "v": n.name, "at": at}, "v": {"k": "obj", "p": props, "at": at}, "at": at}], "at": at}
+            return {"k": "many", "p": rest + [{"k": "set", "t": {"k": "name", "v": n.name, "at": at}, "v": {"k": "obj", "p": props, "bases": [self.e(b) for b in n.bases], "at": at}, "at": at}], "at": at}
         if isinstance(n, ast.Import):
             p = []
             for a in n.names:
@@ -220,7 +241,7 @@ class Lower:
 
     def letters(self, name, n, at):
         # Python reads fullwidth and "mathematical" letters as the plain ones, so exec can be spelled without the word showing up.
-        if self.disguised is None and len(name) >= 3 and name.isascii():
+        if self.disguised is None and id(n) not in self.made and len(name) >= 3 and name.isascii():
             line = self.lines[n.lineno - 1]
             if not line.isascii() and line.encode("utf-8", "surrogatepass")[n.col_offset:n.end_col_offset].decode("utf-8", "ignore") != name:
                 self.disguised = {"name": name, "at": at}
@@ -279,7 +300,10 @@ class Lower:
             text = self.formatted(n)
             if text is not None:
                 return {"k": "cat", "p": text, "at": at}
-            return {"k": "call", "f": self.e(n.func), "a": [self.e(a) for a in n.args], "kw": [[k.arg, self.e(k.value)] for k in n.keywords], "at": at}
+            out = {"k": "call", "f": self.e(n.func), "a": [self.e(a) for a in n.args], "kw": [[k.arg, self.e(k.value)] for k in n.keywords], "at": at}
+            if n.args and isinstance(n.args[0], ast.Starred):
+                out["spread"] = True
+            return out
         if isinstance(n, ast.JoinedStr):
             return {"k": "cat", "p": [self.e(v.value if isinstance(v, ast.FormattedValue) else v) for v in n.values], "at": at}
         if isinstance(n, ast.BinOp):
