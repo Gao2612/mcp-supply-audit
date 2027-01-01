@@ -110,7 +110,7 @@ There is no release yet, so the example follows `main`. Pin a commit if you use 
 
 ## Tried on real packages
 
-On 31 December 2026 the rules were run over 635 popular packages (403 from npm, 232 from PyPI), some 240,000 code files. 609 lost no points. The other 26:
+On 1 January 2027 the rules were run over 635 popular packages (403 from npm, 232 from PyPI), some 240,000 code files. 610 lost no points. The other 25:
 
 | Package | Score | Why |
 | --- | --- | --- |
@@ -124,7 +124,6 @@ On 31 December 2026 the rules were run over 635 popular packages (403 from npm, 
 | `pre-commit` | 85 | downloads the installer of Rust and runs it, for hooks written in Rust |
 | `ansible-core` | 85 | its `apt` module downloads a `.deb` from an address you give it, and installs it |
 | `firebase-tools` | 85 | downloads a build tool and runs it |
-| `litellm` | 85 | **a false alarm**: hands the agent it starts a settings file with a downloaded list of models |
 | `psutil` | 85 | a developer script in the source archive downloads `get-pip.py` and runs it |
 | `nuitka` | 55 | downloads a toolchain and runs it; `setup.py` imports that code, so it counts as install time |
 | `browser-use`, `open-interpreter` | 55 | run code they receive: a local REPL worker, and profiles loaded from a web address |
@@ -135,9 +134,9 @@ On 31 December 2026 the rules were run over 635 popular packages (403 from npm, 
 | `sphinx` | 55 | **a false alarm**: a test in the source archive loads its own fixtures over HTTP and evaluates them |
 | `pdm`, `poetry` | 55 | an old setuptools wheel among their test files, whose `easy_install` downloads packages and runs their `setup.py` |
 
-Apart from `sphinx` and `litellm`, they do what the report says, and mean no harm by it. `sphinx` stays on the list on purpose: a relative address looks harmless, but a `<base>` element or another file of the package can point it anywhere. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 225 packages that had not been used before, the first run gave six false alarms, three of them critical. Five are fixed. 92 of the 635 hold compiled or otherwise unreadable files, some of them in test archives, so without `--accept-unread` they get no grade.
+Apart from `sphinx`, they do what the report says, and mean no harm by it. `sphinx` stays on the list on purpose: a relative address looks harmless, but a `<base>` element or another file of the package can point it anywhere. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 225 packages that had not been used before, the first run gave six false alarms, three of them critical. Five are fixed. 92 of the 635 hold compiled or otherwise unreadable files, some of them in test archives, so without `--accept-unread` they get no grade.
 
-The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 825 ways, with 285 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
+The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 922 ways, with 317 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
 
 ## Development
 
