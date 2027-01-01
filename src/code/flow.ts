@@ -2155,7 +2155,7 @@ class Flow {
 
   /** Follows data into the file it is saved as. */
   private trackDrops(e: CallExpr, c: string, method: string, on: number, masks: number[]): void {
-    this.writing = c === "os.write" || (WRITE[this.lang].test(c) && !/\)\.write_|copyfileobj$/.test(c)) ? e.a[1] : method === "pipe" && e.f.k === "attr" ? e.f.o : e.a[0];
+    this.writing = c === "os.write" || /^fs\.writev?(Sync)?$/.test(c) || (WRITE[this.lang].test(c) && !/\)\.write_|copyfileobj$/.test(c)) ? e.a[1] : method === "pipe" && e.f.k === "attr" ? e.f.o : e.a[0];
     this.saves(e, c, method, on, masks);
     this.writing = undefined;
   }
@@ -2192,6 +2192,7 @@ class Flow {
       // Packing a file into an archive makes the archive as secret as the file.
       else if (out?.a[0] && /^(zipfile\.ZipFile|tarfile\.open)$/.test(by)) this.label(out.a[0], masks.some((m) => m & (L.CRED_PATH | L.CRED | L.DUMP)) ? L.CRED_PATH : 0);
     }
+    this.savesByHandle(e, c, method, masks);
     if (c === "shutil.make_archive" && masks.some((m) => m & L.CRED_PATH) && e.a[0]) {
       this.label(e.a[0], L.CRED_PATH);
       for (const t of this.texts(e.a[0])) for (const end of [".zip", ".tar", ".tar.gz"]) this.storeAt(t + end, L.CRED_PATH);
@@ -2209,6 +2210,33 @@ class Flow {
       }
     }
   }
+
+  /** `fs.writeSync(fs.openSync(path, "w"), text)`, `handle.writeFile(text)` and `print(text, file=f)`. */
+  private savesByHandle(e: CallExpr, c: string, method: string, masks: number[]): void {
+    if (this.lang === "py") {
+      const file = c === "print" ? e.kw?.find(([key]) => key === "file")?.[1] : undefined;
+      if (!file || !e.a[0]) return;
+      const content = masks.reduce((a, b) => a | b, 0);
+      this.writing = e.a.length === 1 ? e.a[0] : { k: "many", p: e.a, at: e.at };
+      this.keepIn(file, content, true);
+      const out = this.resolveCall(file);
+      if (out?.a[0] && this.writesTo(out, this.canon(out.f) ?? "")) this.keep(out.a[0], content);
+      return;
+    }
+    const opened = e.a[1] && /^fs\.open$/.test(c) ? e.a[e.a.length - 1] : undefined;
+    for (const fn of opened ? this.localFunctions(opened) : []) if (fn.paramBindings?.[1] && !this.openedAs.has(fn.paramBindings[1])) {
+      this.openedAs.set(fn.paramBindings[1], e.a[0]);
+      this.changed = true;
+    }
+    const byNumber = /^fs\.(writev?|writeFile|appendFile)(Sync)?$/.test(c);
+    const handle = byNumber ? e.a[0] : /^(writev?|writeFile|appendFile)$/.test(method) && e.f.k === "attr" ? e.f.o : undefined;
+    if (!handle) return;
+    const out = this.resolveCall(handle);
+    const path = out && /^fs\.open(Sync)?$/.test(this.canon(out.f) ?? "") ? out.a[0] : handle.k === "name" && handle.b ? this.openedAs.get(handle.b) : undefined;
+    if (path) this.keep(path, masks[byNumber ? 1 : 0] ?? 0);
+  }
+  /** The path behind the number that `fs.open` calls back with. */
+  private readonly openedAs = new Map<Binding, Expr>();
 
   private savesByCommand(e: CallExpr): void {
     for (const { saves, moves } of this.fileUses(e)) {
@@ -3065,10 +3093,13 @@ class Flow {
     return this.cut([...out.values()]);
   }
 
+  /** Only the parameters are looked at again for each call, so the rest of a long text can stand together. */
   private cut(text: Piece[]): Piece[] {
     if (text.length <= MAX_PIECES) return text;
-    this.gaveUp = true;
-    return text.slice(0, MAX_PIECES);
+    const open = text.filter(({ x }) => paramOf(x));
+    const of = (woven: boolean): Piece => ({ x: { k: "many", p: text.filter((t) => t.woven === woven && !paramOf(t.x)).map(({ x }) => x), at: 0 }, woven });
+    if (open.length > MAX_PIECES) this.gaveUp = true;
+    return [...open.slice(0, MAX_PIECES), of(false), of(true)];
   }
 
   private textFor(text: Piece[], given: Map<Binding, Expr>): Piece[] {
@@ -3093,6 +3124,7 @@ class Flow {
       for (const m of this.propMasks.get(e.b)?.values() ?? []) mask |= m;
       return mask;
     }
+    if (e.k === "many" && e.at === 0) return e.p.reduce((all, p) => all | this.labelsIn(p), 0);
     return e.k === "attr" ? this.fromElsewhere(this.canon(e)) | this.member(this.labelsIn(e.o), e.p) : ((e as Marked).m ?? 0);
   }
 
