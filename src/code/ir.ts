@@ -15,7 +15,7 @@ export type Expr =
   /** String building: `+`, templates, f-strings, `%`. */
   | { k: "cat"; p: Expr[]; at: number }
   /** An object, a dict, or the body of a class. */
-  | { k: "obj"; p: [string | null, Expr][]; at: number }
+  | { k: "obj"; p: [string | null, Expr][]; bases?: Expr[]; at: number }
   /**
    * Any of these values: lists, conditionals, `||`. `xor` marks `a ^ b`. `spread` has the places of `...a` in a list.
    * `cut` marks a part of one list, `a[1:]`, with where it starts and ends.
@@ -27,7 +27,7 @@ export type Expr =
   | { k: "block"; vars: string[]; p: Expr[]; at: number }
   | { k: "set"; t: Target; v: Expr; at: number }
   /** `for (t of v)` / `for t in v`. `keys` for JavaScript's `for in`. */
-  | { k: "each"; t: Target; v: Expr; keys?: boolean; at: number }
+  | { k: "each"; t: Target; v: Expr; keys?: boolean; count?: boolean; at: number }
   /** `yields`: hands the value out and gets it back, as `yield` does in code that was `await` before it was compiled down. */
   | { k: "ret"; v: Expr; yields?: boolean; at: number }
   | { k: "try"; body: Expr; param?: Target; handler: Expr; at: number };
@@ -68,6 +68,8 @@ export interface FuncExpr {
   self?: string | null;
   /** The place of the parameter that takes all arguments from there on. */
   rest?: number;
+  /** The place of Python's `**options`, which takes all arguments with other names. */
+  options?: number;
   /** Filled in when names are bound. */
   paramBindings?: Binding[];
   /** Labels of whatever the function returns. */
@@ -95,6 +97,14 @@ export interface Binding {
   props?: Map<string, Expr[]>;
   /** A parameter that takes all arguments from its place on. */
   rest?: boolean;
+  /** The function that this is a parameter of. */
+  owner?: FuncExpr;
+  /** For the variable of a loop, and the parameter of a function that `forEach` gets: the list it takes its values from. */
+  loop?: { of: Expr; keys?: boolean };
+  /** What is put into it later, in a list or under a name: `files.push(x)` and `files["a.sh"] = x`. */
+  added?: [Expr | undefined, Expr][];
+  /** JavaScript's `arguments`. */
+  all?: boolean;
   /** Methods added from outside the constructor: `A.prototype.go = ...`. */
   methods?: [string, Expr][];
 }
