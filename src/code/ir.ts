@@ -74,6 +74,8 @@ export interface FuncExpr {
   paramBindings?: Binding[];
   /** Labels of whatever the function returns. */
   ret?: number;
+  /** The same without the files of which each call says what is in them. */
+  plainRet?: number;
   /** On a whole Python file: the first name written in letters that only look like the plain ones. */
   disguised?: { name: string; at: number };
 }
@@ -97,6 +99,8 @@ export interface Binding {
   props?: Map<string, Expr[]>;
   /** A parameter that takes all arguments from its place on. */
   rest?: boolean;
+  /** Labels of all its properties together. */
+  inside?: number;
   /** The function that this is a parameter of. */
   owner?: FuncExpr;
   /** For the variable of a loop, and the parameter of a function that `forEach` gets: the list it takes its values from. */

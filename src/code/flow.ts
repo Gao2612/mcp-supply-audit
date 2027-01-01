@@ -154,6 +154,14 @@ interface Callee {
   named: [string, Expr][];
 }
 
+/** What is known of a call stays the same from pass to pass: its arguments, and the calls that follow from it in `each(save, path, text)`. */
+interface Followed {
+  given: Map<Binding, Expr>;
+  /** How many calls in that function have been looked at. */
+  seen: number;
+  on: CallExpr[];
+}
+
 /** `fs.writeFile(to, text)` in a function that is given the text. */
 interface Filling {
   /** Where the text stands before it is moved there. */
@@ -214,7 +222,7 @@ const WRITE: Record<Lang, RegExp> = {
 const LOOKS_UP = /^(socket\.get(hostbyname|addrinfo)|dns\.(promises\.)?lookup)$/;
 const COPY = /^(fs\.(copyFile|copyFileSync|cp|cpSync)|shutil\.(copy|copy2|copyfile))$/;
 /** Programs that look at a file, or sign it, and do not run it. */
-const INSPECTS = /^(?!.*--plugin)(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum)\s[^;&|<>`$\n]*$/;
+const INSPECTS = /^(?!.*--plugin)(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|readelf|objdump|nm|strip|install_name_tool|shasum|sha256sum|md5sum|restorecon)\s[^;&|<>`$\n]*$/;
 /** The same file under another name afterwards. */
 const MOVES = /^(fs\.(copy|copyFile|cp|rename|move|link|symlink)(Sync)?|shutil\.(copy|copy2|copyfile|copytree|move)|os\.(rename|renames|replace|link|symlink))$/;
 const REQUIRES: Record<Lang, RegExp> = {
@@ -296,7 +304,7 @@ interface Scope {
 }
 
 /** Labels seen last on a node, kept outside the tree types to keep those plain. */
-type Marked = { m?: number; c?: string | null; pm?: Map<string, number>; /** Does not change from pass to pass. */ fixed?: { constant?: string | null; path?: number; imported?: boolean; elsewhere?: boolean; functions?: FuncExpr[] } };
+type Marked = { m?: number; c?: string | null; /** What a call calls, when that is no function that is known. */ idle?: Expr; /** The same call without `call`, `apply` and `bind`. `of` tells a copy of this call apart. */ plain?: { of: CallExpr; is: CallExpr }; callees?: { of: Expr; is: Callee[] }; pm?: Map<string, number>; /** Does not change from pass to pass. */ fixed?: { constant?: string | null; path?: number; imported?: boolean; elsewhere?: boolean; functions?: FuncExpr[] } };
 
 /** Labels worth following from one file into another. */
 export const TRAVELS = L.ENV | L.DUMP | L.CRED | L.LOGIN | L.SECRET | L.PAYLOAD | L.DECODED | L.BLOB | L.NUMBERS | L.REMOTE | L.KEYED | L.DROPPED | L.PLANTED | L.BODY;
@@ -318,7 +326,6 @@ class Flow {
   private readonly logins = new Set<string>();
   /** Labels of files by path, for paths that are written out more than once. */
   private readonly stored = new Map<string, number>();
-  private readonly plainCalls = new Map<CallExpr, CallExpr>();
   private readonly alsoCalls = new Map<CallExpr, CallExpr>();
   private readonly instances = new Map<Binding, Binding>();
   private readonly modules = new Set<string>();
@@ -1004,6 +1011,8 @@ class Flow {
     const receiver = e.f.k === "attr" ? e.f.o : undefined;
     const c = this.canon(e.f) ?? "";
     if (/(^|\.)path\.(join|resolve)$/.test(c) || c === "pathlib.Path") return this.combine(e.a, "/", depth);
+    // `shutil.which("sh")` is that program.
+    if (/^which(Sync)?$/.test(method) && e.a[0]) return this.texts(e.a[0], depth + 1);
     if (method === "join") {
       const list = this.lang === "py" ? e.a[0] : receiver;
       const glue = this.lang === "py" ? receiver : e.a[0];
@@ -1110,14 +1119,13 @@ class Flow {
     const before = props.get(p) ?? 0;
     if ((before | mask) !== before) {
       props.set(p, before | mask);
+      b.inside = (b.inside ?? 0) | (mask & ~L.ENV);
       this.changed = true;
     }
   }
 
   private whole(b: Binding): number {
-    let mask = b.mask;
-    for (const m of this.propMasks.get(b)?.values() ?? []) mask |= m & ~L.ENV;
-    return mask;
+    return b.mask | (b.inside ?? 0);
   }
 
   /** Marks the variable that an expression reads from. */
@@ -1299,7 +1307,7 @@ class Flow {
       case "ret": {
         const mask = this.visit(e.v) | (this.stored.size > 0 && this.buildsPath(e.v) ? this.fileLabels(e.v, 0) & (L.DROPPED | L.PLANTED) : 0);
         const fn = this.returns[this.returns.length - 1];
-        this.plainRet.set(fn, (this.plainRet.get(fn) ?? 0) | this.saidByCalls(e.v, fn, mask));
+        fn.plainRet = (fn.plainRet ?? 0) | this.saidByCalls(e.v, fn, mask);
         if (e.v.k === "name" && e.v.b) this.namesBack.add(e.v.b);
         this.handedBack.set(fn, (this.handedBack.get(fn) ?? new Set()).add(e.v));
         if (((fn.ret as number) | mask) !== fn.ret) {
@@ -1389,8 +1397,8 @@ class Flow {
 
   /** `f.call(x, a)`, `Reflect.apply(f, x, [a])` and Python's `map(f, [a])` all call `f(a)`. */
   private plain(e: CallExpr): CallExpr {
-    const known = this.plainCalls.get(e);
-    if (known) return known;
+    const known = (e as Marked).plain;
+    if (known?.of === e) return known.is;
     const list = (x: Expr | undefined) => (x ? (this.listItems(x) ?? [x]) : []);
     const matters = (f: Expr) => {
       const c = this.canon(f) ?? "";
@@ -1413,7 +1421,7 @@ class Flow {
       else if (partial?.a[0] && this.canon(partial.f) === "functools.partial" && matters(partial.a[0])) out = { ...e, f: partial.a[0], a: [...partial.a.slice(1), ...e.a], kw: [...(partial.kw ?? []), ...(e.kw ?? [])] };
       else if (this.canon(e.f) === "map" && e.a[1] && (EVAL.py.test(this.canon(e.a[0]) ?? "") || EXEC.py.test(this.canon(e.a[0]) ?? ""))) out = { k: "call", f: e.a[0], a: list(e.a[1]), at: e.at };
     }
-    if (out !== e) this.plainCalls.set(e, out);
+    (e as Marked).plain = { of: e, is: out };
     return out;
   }
 
@@ -1460,6 +1468,14 @@ class Flow {
     return x ? (this.listItems(x) ?? []) : [];
   }
 
+  /** Asked for every call in every pass, and most names come up many times. */
+  private runsFile(c: string): typeof RUNS_FILE {
+    let known = this.fileRunners.get(c);
+    if (!known) this.fileRunners.set(c, (known = RUNS_FILE.filter(([how]) => how.test(c))));
+    return known;
+  }
+  private readonly fileRunners = new Map<string, typeof RUNS_FILE>();
+
   private call(e: CallExpr): number {
     const direct = this.plain(e);
     if (direct !== e) {
@@ -1490,8 +1506,8 @@ class Flow {
       const over = masks.map((m, i) => (m & TRAVELS) | (this.downloads ? this.scriptIn(e.a[i]) : 0) | (this.handsOver[c]?.[i] ?? 0));
       if (over.some((m) => m !== 0)) this.handsOver[c] = over;
     }
-    for (const [how, i] of RUNS_FILE) {
-      if (!how.test(c) || !e.a[i]) continue;
+    for (const [, i] of this.runsFile(c)) {
+      if (!e.a[i]) continue;
       const file = this.fileLabels(e.a[i], masks[i]) | this.givenFile(e.a[i]);
       if (this.constant(e.a[i]) === undefined) this.loadsByName = true;
       if (file & (L.DROPPED | L.PLANTED | L.REMOTE | L.FETCHED)) this.emit({ kind: "load", at: e.at, mask: file | (file & L.FETCHED ? L.DROPPED : 0) });
@@ -1546,9 +1562,9 @@ class Flow {
             this.handed({ ...call, a: whole ? [this.gathered(call, i)] : [command, ...rest] }, whole ? !b.rest : rest[0] !== undefined && this.listItems(rest[0]) !== undefined);
           }
         });
-        result |= (this.saysAll(e) ? this.plainRet.get(fn) : fn.ret) ?? 0;
+        result |= (fn.plainRet !== fn.ret && this.saysAll(e) ? fn.plainRet : fn.ret) ?? 0;
       }
-      result |= this.cameBack.get(e) ?? 0;
+      if (this.cameBack.size > 0) result |= this.cameBack.get(e) ?? 0;
       if (e.f.k !== "func" && e.isNew) result |= every & ~HANDLES;
     } else {
       result = this.outcome(e, c, method, on, masks, every) | saved | this.fromElsewhere(`${c}()`) | (on & L.SOCKET && /^(recv\w*|read\w*|makefile|on|once|pipe)$/.test(method) ? L.BODY : 0) | (REQUIRES[this.lang].test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
@@ -2155,6 +2171,14 @@ class Flow {
   private readonly shellSigns = once(readShell);
   private readonly filesIn = once(filesIn);
 
+  /** Whether a command only looks at files. `cmd` can stand for several commands, and then all of them have to. */
+  private onlyInspects(e: CallExpr, texts: string[]): boolean {
+    const b = e.a[0]?.k === "name" && !e.a[0].b?.param ? e.a[0].b : undefined;
+    const lists = b && !b.added && b.values.length > 1 && b.values.length < 6 ? b.values.map((v) => this.listItems(v)) : [];
+    const each = lists.length > 0 && lists.every((l) => l !== undefined) ? lists.flatMap((l) => this.combine(l ?? [], " ", 0)) : texts;
+    return each.length > 0 && each.every((t) => INSPECTS.test(t));
+  }
+
   private execSink(e: CallExpr, c: string, every: number, masks: number[]): void {
     const texts = this.commandTexts(e);
     const signs = new Map<string, ShellSign>();
@@ -2169,7 +2193,7 @@ class Flow {
       if (carried & L.LISTED && runsScripts) carried |= L.DROPPED;
       carried |= this.namedFiles(runsScripts ? texts : texts.map((t) => t.replace(DATA_WORD, " ")));
     } else carried |= this.namedFiles(texts);
-    if (texts.length > 0 && texts.every((t) => INSPECTS.test(t))) carried &= ~(L.DROPPED | L.PLANTED);
+    if (carried & (L.DROPPED | L.PLANTED) && this.onlyInspects(e, texts)) carried &= ~(L.DROPPED | L.PLANTED);
     // Only what main reported before can be explained away. A command that runs a fetched file does not only look at it.
     this.callers = new Set();
     const look = carried & L.DROPPED ? this.looksAt(e, c, texts) : undefined;
@@ -3211,13 +3235,19 @@ class Flow {
     return fillings;
   }
 
+  private readonly followedFrom = new Map<CallExpr, Map<Callee, Followed>>();
+
   /** Follows what a call hands over into the functions that it reaches. */
   private fillCall(e: CallExpr, depth = 0): void {
-    if (this.fillings.size === 0 && !this.links?.saves && !this.reporting) {
+    const isIdle = (e as Marked).idle === e.f;
+    if (!isIdle && this.fillings.size === 0 && !this.links?.saves && !this.reporting) {
       if (e.f.k === "name" || e.f.k === "attr") this.noteHandedOn(e);
       return;
     }
-    for (const callee of this.calleesOf(e.f)) {
+    if (isIdle) return;
+    const callees = this.calleesOf(e.f);
+    if (callees.length === 0) (e as Marked).idle = e.f;
+    for (const callee of callees) {
       const { fn, elsewhere } = callee;
       if (elsewhere) {
         const c = this.canon(elsewhere);
@@ -3229,19 +3259,33 @@ class Flow {
       const calls = this.handsOnTo.get(fn);
       if (!fillings && !calls) continue;
       if (this.overfull.has(fn)) this.gaveUp = true;
-      const given = this.givenBy(e, callee);
+      const known = this.followedFrom.get(e) ?? new Map<Callee, Followed>();
+      this.followedFrom.set(e, known);
+      const state = known.get(callee) ?? { given: this.givenBy(e, callee), seen: 0, on: [] };
+      known.set(callee, state);
+      const { given } = state;
       for (const of of fillings ?? []) {
         const filled = this.fillingsBy(e, of, () => ({ to: this.seenThrough(this.pathFor(of.to, given)), text: this.textFor(of.text, given), depth: of.depth + 1, loops: this.loopsFor(of, given) })).reduce((all, f) => all | this.fill(f), 0);
         if (filled && this.backs.has(of)) this.cameBack.set(e, (this.cameBack.get(e) ?? 0) | filled);
       }
       // `each(save, path, text)`, where `each` calls what it gets.
-      if (depth < 4) for (const call of calls ?? []) {
-        if (this.tooLong()) break;
+      if (depth >= 4 || !calls) continue;
+      for (; state.seen < calls.length && !this.tooLong(); state.seen++) {
+        const call = calls[state.seen];
         const f = this.seenThrough(this.filledWithin(call.f, given));
-        if (f === call.f) continue;
-        const made = () => this.derived(e, call, () => ({ ...call, f, a: call.a.map((a) => this.pathFor(a, given)), ...(call.kw ? { kw: call.kw.map(([key, v]): [string | null, Expr] => [key, this.pathFor(v, given)]) } : {}), at: e.at }));
-        if (openIn(f).some((b) => b.param)) this.noteHandedOn(made());
-        else if (this.calleesOf(f).some((to) => to.elsewhere || (to.fn && (this.fillings.has(to.fn) || this.handsOnTo.has(to.fn))))) this.fillCall(made(), depth + 1);
+        const later = openIn(f).some((b) => b.param);
+        if (f === call.f || (!later && this.calleesOf(f).length === 0)) continue;
+        const next: CallExpr = { ...call, f, a: call.a.map((a) => this.pathFor(a, given)), ...(call.kw ? { kw: call.kw.map(([key, v]): [string | null, Expr] => [key, this.pathFor(v, given)]) } : {}), at: e.at };
+        const times = (this.handedOn.get(call) ?? 0) + 1;
+        if (!later) state.on.push(next);
+        else if (times < MAX_HANDED_ON) {
+          // From here on it is a call of the function that stands around this one.
+          this.handedOn.set(next, times);
+          this.noteHandedOn(next);
+        }
+      }
+      for (const next of state.on) {
+        if (this.calleesOf(next.f).some((to) => to.elsewhere || (to.fn && (this.fillings.has(to.fn) || this.handsOnTo.has(to.fn))))) this.fillCall(next, depth + 1);
       }
     }
     this.noteHandedOn(e);
@@ -3281,6 +3325,8 @@ class Flow {
   /** Calls of a parameter, as in `done(path, text)`, by the function that gets it. */
   private readonly handsOnTo = new Map<FuncExpr, CallExpr[]>();
   private readonly seenCalls = new Set<CallExpr>();
+  /** Through how many functions a callback has come. */
+  private readonly handedOn = new Map<CallExpr, number>();
 
   private noteHandedOn(e: CallExpr): void {
     if (this.seenCalls.has(e) || e.a.length === 0) return;
@@ -3300,16 +3346,14 @@ class Flow {
 
   // ---- Ways to reach a function --------------------------------------------
 
-  private readonly callees = new Map<Expr, Callee[]>();
-
   /** The functions behind `save`, `new File(path).save`, `save(path)`, `save.bind(null, path)` and `promisify(save)`. */
   private calleesOf(f: Expr, depth = 0): Callee[] {
     if (depth > 5 || f.k === "str" || f.k === "num") return [];
-    const known = this.callees.get(f);
-    if (known) return known;
-    this.callees.set(f, []);
+    const known = (f as Marked).callees;
+    if (known?.of === f) return known.is;
+    (f as Marked).callees = { of: f, is: [] };
     const found = this.findCallees(f, depth).slice(0, 20);
-    this.callees.set(f, found);
+    (f as Marked).callees = { of: f, is: found };
     return found;
   }
 
@@ -3642,18 +3686,17 @@ class Flow {
   private readonly backs = new Set<Filling>();
   private readonly cameBack = new Map<CallExpr, number>();
 
-  /** What a function returns, without the files of which each call says what is in them. */
-  private readonly plainRet = new Map<FuncExpr, number>();
-
   /** `save(name, text)` that returns the path: what is in the file is up to each call. */
   private saidByCalls(x: Expr, fn: FuncExpr, mask: number): number {
     let from = x;
     for (let i = 0; i < 5 && from.k === "name" && from.b && !from.b.param && from.b.values.length === 1 && from.b.values[0].k !== "drop"; i++) from = from.b.values[0];
+    const made = from.k === "call" ? this.madeBy.get(from) : undefined;
+    if (!made && !this.fillings.has(fn)) return mask;
     const rest = mask & ~(L.DROPPED | L.PLANTED);
-    const told = [...(from.k === "call" ? (this.madeBy.get(from) ?? []) : [])].flatMap(([of, made]) => (this.backs.has(of as Filling) ? made : []));
+    const told = [...(made ?? [])].flatMap(([of, made]) => (this.backs.has(of as Filling) ? made : []));
     if (told.length > 0 && from.k === "call") {
       for (const f of told) this.backs.add(f);
-      return this.localFunctions(from.f).reduce((all, to) => all | (this.plainRet.get(to) ?? 0), rest | this.looseIn(told));
+      return this.localFunctions(from.f).reduce((all, to) => all | (to.plainRet ?? 0), rest | this.looseIn(told));
     }
     const own = this.toldOf(x, [fn]);
     for (const f of own) this.backs.add(f);

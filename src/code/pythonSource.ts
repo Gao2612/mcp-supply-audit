@@ -19,6 +19,7 @@ class Lower:
             self.starts.append(self.starts[-1] + len(line.encode("utf-16-le", "surrogatepass")) // 2 + 1)
         self.frames = []
         self.disguised = None
+        self.made, self.keep = set(), []
 
     def at(self, node):
         line = getattr(node, "lineno", 1)
@@ -72,7 +73,11 @@ class Lower:
             return []
         fields = [m for m in n.body if isinstance(m, ast.AnnAssign) and isinstance(m.target, ast.Name)][:200]
         every = [ast.arg(arg=m.target.id, lineno=m.lineno, col_offset=m.col_offset) for m in fields]
-        body = [ast.copy_location(ast.Assign(targets=[ast.copy_location(ast.Attribute(value=ast.copy_location(ast.Name(id="self", ctx=ast.Load()), m), attr=m.target.id, ctx=ast.Store()), m)], value=ast.copy_location(ast.Name(id=m.target.id, ctx=ast.Load()), m)), m) for m in fields]
+        # These names stand nowhere in the file, so how they are spelled there says nothing.
+        name = lambda id, m: ast.copy_location(ast.Name(id=id, ctx=ast.Load()), m.target)
+        body = [ast.copy_location(ast.Assign(targets=[ast.copy_location(ast.Attribute(value=name("self", m), attr=m.target.id, ctx=ast.Store()), m)], value=name(m.target.id, m)), m) for m in fields]
+        self.made.update(id(x) for m in body for x in ast.walk(m))
+        self.keep.extend(body)
         args = ast.arguments(posonlyargs=[], args=[ast.arg(arg="self", lineno=n.lineno, col_offset=n.col_offset)] + every, vararg=None, kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[])
         return [ast.copy_location(ast.FunctionDef(name="__init__", args=args, body=body, decorator_list=[], returns=None, type_comment=None), n)] if fields else []
 
@@ -236,7 +241,7 @@ class Lower:
 
     def letters(self, name, n, at):
         # Python reads fullwidth and "mathematical" letters as the plain ones, so exec can be spelled without the word showing up.
-        if self.disguised is None and len(name) >= 3 and name.isascii():
+        if self.disguised is None and id(n) not in self.made and len(name) >= 3 and name.isascii():
             line = self.lines[n.lineno - 1]
             if not line.isascii() and line.encode("utf-8", "surrogatepass")[n.col_offset:n.end_col_offset].decode("utf-8", "ignore") != name:
                 self.disguised = {"name": name, "at": at}
