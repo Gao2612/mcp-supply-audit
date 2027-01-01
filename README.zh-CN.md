@@ -52,6 +52,14 @@ mcp-supply-audit npm:some-server --fail-on high  # 达到这个级别时退出�
 mcp-supply-audit . --exclude test/fixtures       # 跳过某个路径，报告里会写明
 ```
 
+想留着常用，可以装一次：
+
+```bash
+npm install -g github:Gao2612/mcp-supply-audit
+```
+
+更新时先运行 `npm rm -g mcp-supply-audit`，再重新安装。npm 12 默认不从 Git 安装，要加上 `--allow-git=root`。
+
 不写前缀时按 npm 查，可以用 `--ecosystem pypi` 改。需要 Node.js 20 或更新版本；读 Python 代码还需要 Python 3.8 或更新版本。在代理后面使用时，Node.js 22.21 或更新版本设置 `NODE_USE_ENV_PROXY=1` 后会走代理。
 
 多数包几秒就能扫完。只要机器的核心和内存够用，会同时分析最多四个文件。如果包里有好几个几 MB 大的打包文件，仍可能要一分钟左右。
@@ -87,7 +95,7 @@ mcp-supply-audit . --exclude test/fixtures       # 跳过某个路径，报告�
 
 ## 在真实的包上试过
 
-2026 年 12 月 31 日，用这些规则扫了 635 个常用包（npm 403 个，PyPI 232 个），约 24 万个代码文件。609 个没有扣分。另外 26 个：
+2027 年 1 月 1 日，用这些规则扫了 635 个常用包（npm 403 个，PyPI 232 个），约 24 万个代码文件。610 个没有扣分。另外 25 个：
 
 | 包 | 得分 | 原因 |
 | --- | --- | --- |
@@ -101,7 +109,6 @@ mcp-supply-audit . --exclude test/fixtures       # 跳过某个路径，报告�
 | `pre-commit` | 85 | 遇到用 Rust 写的钩子时，会下载 Rust 的官方安装程序并运行 |
 | `ansible-core` | 85 | 它的 `apt` 模块会从你给的网址下载 `.deb` 并安装 |
 | `firebase-tools` | 85 | 会下载一个构建工具并运行 |
-| `litellm` | 85 | **误报**：启动编程助手时，会交给它一份设置文件，里面是下载来的模型列表 |
 | `psutil` | 85 | 源码包里的一个开发脚本会下载 `get-pip.py` 并运行 |
 | `nuitka` | 55 | 会下载工具链并运行；`setup.py` 引用了这段代码，所以按安装时运行来算 |
 | `browser-use`、`open-interpreter` | 55 | 会运行收到的代码：本机 REPL 进程发来的，以及从网址加载的配置 |
@@ -112,9 +119,9 @@ mcp-supply-audit . --exclude test/fixtures       # 跳过某个路径，报告�
 | `sphinx` | 55 | **误报**：源码包里的一个测试会通过 HTTP 读取自带的测试数据并执行 |
 | `pdm`、`poetry` | 55 | 测试文件里有旧版 setuptools 的 whl，其中的 `easy_install` 会下载别的包并运行它的 `setup.py` |
 
-除了 `sphinx` 和 `litellm`，其他几个确实做了报告里说的事，但并无恶意。`sphinx` 是有意保留的：相对地址看着无害，但一个 `<base>` 元素或包里的另一个文件就能把它指到别处。规则是边扫其中很多包边调的，所以换一批包误报会更多：在 225 个之前没用过的包上，第一次跑出 6 个误报，其中 3 个是 critical，现在修好了 5 个。另外，635 个里有 92 个含有编译好的或读不了的文件（有些在测试用的压缩包里），不加 `--accept-unread` 时不给评分。
+除了 `sphinx`，其他几个确实做了报告里说的事，但并无恶意。`sphinx` 是有意保留的：相对地址看着无害，但一个 `<base>` 元素或包里的另一个文件就能把它指到别处。规则是边扫其中很多包边调的，所以换一批包误报会更多：在 225 个之前没用过的包上，第一次跑出 6 个误报，其中 3 个是 critical，现在修好了 5 个。另外，635 个里有 92 个含有编译好的或读不了的文件（有些在测试用的压缩包里），不加 `--accept-unread` 时不给评分。
 
-规则还没有在真实的恶意包上测过。恶意的一侧靠样本，以及按公开分析文章重写的 11 起真实事件的测试，从 `eslint-scope`（2018）到 Shai-Hulud（2025）和 LiteLLM（2026）。此外，[`tests/shapes/`](tests/shapes) 把常见的攻击写成了 825 种写法，旁边配了 285 个不该扣分的日常程序。这些都是只读不运行的无害文本。
+规则还没有在真实的恶意包上测过。恶意的一侧靠样本，以及按公开分析文章重写的 11 起真实事件的测试，从 `eslint-scope`（2018）到 Shai-Hulud（2025）和 LiteLLM（2026）。此外，[`tests/shapes/`](tests/shapes) 把常见的攻击写成了 922 种写法，旁边配了 317 个不该扣分的日常程序。这些都是只读不运行的无害文本。
 
 ## 开发
 
