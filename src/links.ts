@@ -185,6 +185,10 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
   };
   // `run(fetch())` in a file of its own, between the one that fetches and the one that runs.
   for (const [name, { flow }] of files) if (flow.modules.some((m) => all.target(name, m)?.file !== name && takesCode(all.target(name, m)?.file ?? "", 0))) near.add(name);
+  // `save(path, text)` in a file of its own: what it gets to save matters once something here can run it.
+  const fetches = [...files.values()].some(({ flow }) => flow.networkCalls > 0) && near.size > 0;
+  const savesText = (name: string | undefined) => Object.values(files.get(name ?? "")?.flow.saves ?? {}).some((list) => list.some((s) => s.text));
+  if (fetches) for (const [name, { flow }] of files) if (flow.modules.some((m) => savesText(all.target(name, m)?.file))) near.add(name);
   const dropped = byName<number>();
   for (const [name, { flow }] of files) if (!TESTS.test(name)) for (const [to, mask] of Object.entries(flow.drops)) dropped[to] = (dropped[to] ?? 0) | mask;
   const badFiles = new Map<LinkedFile, boolean>();
@@ -245,7 +249,7 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
       if (fills) (of(name).fills ??= byName())[callee] = fills;
       // Which files are moved only matters where some come from elsewhere.
       const downloads = flow.networkCalls > 0 || Object.keys(flow.drops).length > 0 || links.get(name)?.drops !== undefined;
-      const saves = Object.hasOwn(by.saves, at.member) ? by.saves[at.member].filter(({ from }) => !from || downloads) : [];
+      const saves = Object.hasOwn(by.saves, at.member) ? by.saves[at.member].filter(({ from, text }) => (!from && !text) || downloads || (text && fetches && flow.passesOn.includes(callee)) || (text && Object.values(links.get(name)?.imports ?? {}).some((m) => m & (L.REMOTE | L.PAYLOAD)))) : [];
       if (saves.length > 0) (of(name).saves ??= byName())[callee] = saves;
       const gives = pick(by.gives, (m) => {
         if (m & L.FETCHED) return startsPrograms(name) ? m : 0;
@@ -299,6 +303,9 @@ const IMPORTS = /^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)
 
 const MOVES_FILES = /\bos\.(rename|renames|replace|link|symlink)\b|\bshutil\.(copy\w*|move)\b|\.rename\(|\bfrom[ \t]+(os|shutil)[ \t]+import\b/;
 
+/** Python that fills a file, as `open(path, "w").write(text)` does. */
+export const WRITES_FILES = /\.write(lines|_text|_bytes)?\(|\bcopyfileobj\b|\bprint\([^\n]*\bfile[ \t]*=/;
+
 /**
  * Python files that do nothing by themselves are not analyzed. Some of them hand
  * on what they get from a file that does: `from .net import fetch`.
@@ -339,6 +346,9 @@ export function goBetweens(tree: PackageTree, files: Map<string, LinkedFile>, id
   }
   // Last, because the number of files that are read this way is limited.
   const users = [...targets].filter(([, to]) => movers.some((name) => to.has(name))).map(([name]) => name);
-  for (const name of new Set([...movers, ...users])) if (!telling.has(name)) out.push(name);
+  // `def save(path, text)` is of use to a file that is read anyway.
+  const writers = new Set(downloads ? [...idle].filter(([, source]) => WRITES_FILES.test(source)).map(([name]) => name) : []);
+  const filled = writers.size === 0 ? [] : [...[...files].filter(([, { lang }]) => lang === "py").flatMap(([name, file]) => file.flow.modules.map((m) => targetOf(tree, name, file, m)?.file)), ...[...out, ...users].flatMap((name) => [...(targets.get(name) ?? [])])].filter((name) => name !== undefined && writers.has(name));
+  for (const name of new Set([...movers, ...users, ...(filled as string[])])) if (!telling.has(name)) out.push(name);
   return out;
 }

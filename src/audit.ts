@@ -6,7 +6,7 @@ import { FlowResult, L, Links } from "./code/flow.js";
 import { readShell } from "./code/shell.js";
 import { hidingCodec, readText } from "./code/text.js";
 import { entryFiles, installSurface, loadedFiles, packageJson, Reached } from "./install.js";
-import { goBetweens, LEAKS, LinkedFile, linksBetween } from "./links.js";
+import { goBetweens, LEAKS, LinkedFile, linksBetween, WRITES_FILES } from "./links.js";
 import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
 import { inside, newBudget } from "./package/inside.js";
 import { Loaded, loadTarget } from "./package/load.js";
@@ -385,7 +385,7 @@ class TreeAudit {
   /** `outer` is set for code that sits inside another file, so that lines point at the place it is written. */
   private async code(lang: "js" | "py", path: string, source: string, context: CodeContext, outer: { source: string; at: number } | undefined, depth: number, guess = false): Promise<void> {
     if (!worthParsing(lang, source)) {
-      if (!outer && /^[ \t]*(from|import)[ \t]/m.test(source)) this.idle.set(path, { source, context });
+      if (!outer && (/^[ \t]*(from|import)[ \t]/m.test(source) || (lang === "py" && WRITES_FILES.test(source)))) this.idle.set(path, { source, context });
       return;
     }
     const result = await this.analyze(lang, path, source);

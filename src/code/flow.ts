@@ -1,4 +1,4 @@
-import { Binding, CallExpr, Expr, FuncExpr, NameExpr, Target } from "./ir.js";
+import { Binding, CallExpr, Expr, FuncExpr, NameExpr, NOTHING, Target } from "./ir.js";
 import { credentialKind, HOSTED_CLIENT, isPublicIp, loginKind, MENTIONS_CREDENTIALS, SECRET_ENV, urlsIn } from "./places.js";
 import { FileUse, filesIn, FIRST_MARK, isGitHook, Look, lookOf, lookOfLine, MARKS, mayBeHook } from "./commands.js";
 import { Names } from "./find.js";
@@ -127,6 +127,21 @@ export interface Saving {
   from?: PathPart[];
   to: PathPart[];
   mask: number;
+  /** The parameters whose text ends up in the file, for `save(path, text)`. */
+  text?: Given[];
+  /** The function returns that path. */
+  back?: boolean;
+}
+
+/** A part of a text. `woven` into code that is written here, a download is only a name or a number. */
+type Piece = { x: Expr; woven: boolean };
+
+/** `fs.writeFile(to, text)` in a function that is given the text. */
+interface Filling {
+  to: Expr;
+  text: Piece[];
+  /** How many calls it is away from there. */
+  depth: number;
 }
 
 export type Lang = "js" | "py";
@@ -984,7 +999,12 @@ class Flow {
   // ---- Labels --------------------------------------------------------------
 
   /** `noted`: what the call hands over is known, so that a command can be looked at for each call by itself. */
-  private add(b: Binding, mask: number, noted = false): void {
+  private add(b: Binding, mask: number, noted = false, here = false): void {
+    const loose = this.loose.get(b) ?? 0;
+    if (!here && b.param && (loose | mask) !== loose) {
+      this.loose.set(b, loose | mask);
+      this.changed = true;
+    }
     if (mask & L.DROPPED && !noted && b.param && !this.unclear.has(b)) {
       this.unclear.add(b);
       this.changed = true;
@@ -995,6 +1015,8 @@ class Flow {
     }
   }
 
+  /** Labels of parameters that did not come from a call in this file, where each call says itself what it hands over. */
+  private readonly loose = new Map<Binding, number>();
   /** Parameters that hold a downloaded file which did not come from a call that is known. */
   private readonly unclear = new Set<Binding>();
 
@@ -1075,6 +1097,8 @@ class Flow {
     this.returns.pop();
   }
   private readonly returns: FuncExpr[] = [];
+  /** Variables that a function returns. */
+  private readonly handedBack = new Map<FuncExpr, Set<Binding>>();
 
   private visit(e: Expr): number {
     const mask = this.visitNode(e);
@@ -1164,6 +1188,7 @@ class Flow {
         // Walking the environment object means every value gets read.
         if (mask & L.ENV) mask = (mask & ~L.ENV) | L.KEY;
         this.assign(e.t, { k: "drop", p: [], at: e.at }, mask & ~HANDLES);
+        if (e.t.k === "name" && e.t.b && !this.takenOut.has(e.t.b)) this.takenOut.set(e.t.b, e.v);
         if (e.t.k === "name" && e.t.b && this.asked.has(e.t.b)) this.giveEach(e.t.b, e.v);
         if (e.t.k === "name" && e.t.b && this.parts.has(e.t.b)) this.noteEach(e.t.b, e.v);
         return 0;
@@ -1171,6 +1196,7 @@ class Flow {
       case "ret": {
         const mask = this.visit(e.v) | (this.stored.size > 0 && this.buildsPath(e.v) ? this.fileLabels(e.v, 0) & (L.DROPPED | L.PLANTED) : 0);
         const fn = this.returns[this.returns.length - 1];
+        if (e.v.k === "name" && e.v.b) for (const f of this.returns) this.handedBack.set(f, (this.handedBack.get(f) ?? new Set()).add(e.v.b));
         if (((fn.ret as number) | mask) !== fn.ret) {
           fn.ret = (fn.ret as number) | mask;
           this.changed = true;
@@ -1360,7 +1386,7 @@ class Flow {
       if (this.constant(e.a[i]) === undefined) this.loadsByName = true;
       if (file & (L.DROPPED | L.PLANTED | L.REMOTE | L.FETCHED)) this.emit({ kind: "load", at: e.at, mask: file | (file & L.FETCHED ? L.DROPPED : 0) });
     }
-    if (e.a.length + named.length > 0 && c !== "" && this.isElsewhere(e.f)) this.toOthers(e, c);
+    const saved = e.a.length + named.length > 0 && c !== "" && this.isElsewhere(e.f) ? this.toOthers(e, c) : 0;
     const also = this.later(e, c, method);
     const handedBack = also ? this.call(also) & ~HANDLES : 0;
 
@@ -1384,10 +1410,13 @@ class Flow {
         // What `run(*args, **options)` hands over is not told apart here.
         if (spread) for (const b of fn.paramBindings ?? []) this.unclear.add(b);
         if (this.parts.size > 0 || this.handsOn.size > 0) this.noteCall(e, fn);
+        for (const filling of this.fillings.get(fn) ?? []) this.fillFor(e, fn, filling);
+        if (this.overfull.has(fn)) this.gaveUp = true;
         fn.paramBindings?.forEach((b, i) => {
           const last = i === (fn.paramBindings as Binding[]).length - 1 || b.rest;
           const mask = last ? masks.slice(i).reduce((a, m) => a | m, 0) : (masks[i] ?? 0);
-          this.add(b, mask, !b.rest && (e.a[i] ?? e.kw?.find(([key]) => key === b.id)) !== undefined && !e.spread);
+          const isKnown = !b.rest && (e.a[i] ?? e.kw?.find(([key]) => key === b.id)) !== undefined && !e.spread;
+          this.add(b, mask, isKnown, isKnown);
           // A callback handed to a local function receives whatever that function calls it with.
           const given = e.a[i] ?? e.kw?.find(([key]) => key === b.id)?.[1];
           if (given) for (const cb of this.localFunctions(given)) {
@@ -1411,7 +1440,7 @@ class Flow {
       }
       if (e.f.k !== "func" && e.isNew) result |= every & ~HANDLES;
     } else {
-      result = this.outcome(e, c, method, on, masks, every) | this.fromElsewhere(`${c}()`) | (on & L.SOCKET && /^(recv\w*|read\w*|makefile|on|once|pipe)$/.test(method) ? L.BODY : 0) | (REQUIRES[this.lang].test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
+      result = this.outcome(e, c, method, on, masks, every) | saved | this.fromElsewhere(`${c}()`) | (on & L.SOCKET && /^(recv\w*|read\w*|makefile|on|once|pipe)$/.test(method) ? L.BODY : 0) | (REQUIRES[this.lang].test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
       // `.then(atob)` and `.map(JSON.stringify)` hand back what that function returns.
       if (/^(then|map|flatMap)$/.test(method)) result |= handedBack;
       const forCallback = ((result | on) & ~HANDLES) | (method === "then" ? on & L.ENV : 0);
@@ -1454,7 +1483,8 @@ class Flow {
   private readonly scripts = new Map<Binding, Set<number>>();
 
   /** A function of another file may save to the path it gets here, call back with what it fetched, or run the command it is handed. */
-  private toOthers(e: CallExpr, c: string): void {
+  private toOthers(e: CallExpr, c: string): number {
+    let back = 0;
     if (this.reporting && this.callsOut.size < 3000) {
       this.callsOut.add(c);
       if (e.a.some((a) => this.commandOf(a, 0))) this.passesOn.add(c);
@@ -1463,9 +1493,14 @@ class Flow {
     const gives = this.links?.gives;
     const here = [...e.a.map((x, i): [string, Expr] => [String(i), x]), ...(e.kw ?? []).flatMap(([key, x]): [string, Expr][] => (key === null ? [] : [[key, x]]))];
     if (fills && Object.hasOwn(fills, c)) for (const [key, x] of here) if (Object.hasOwn(fills[c], key)) this.label(x, fills[c][key]);
-    for (const { from, to, mask } of this.links?.saves && Object.hasOwn(this.links.saves, c) ? this.links.saves[c] : []) {
+    for (const saving of this.links?.saves && Object.hasOwn(this.links.saves, c) ? this.links.saves[c] : []) {
+      const { from, to, mask, text } = saving;
       const [source, target] = [from && this.drawn(e, from), this.drawn(e, to)];
-      if (target && source) this.moved(source, target, L.DROPPED | L.PLANTED | L.FETCHED);
+      if (text) {
+        const filled = this.fillingBy(e, saving, () => ({ to: target ?? NOTHING, text: this.cut(text.flatMap((t) => this.drawn(e, [t]) ?? []).flatMap((t) => this.textIn(t))), depth: 0 }));
+        const mask = this.fill(filled);
+        if (saving.back) back |= mask;
+      } else if (target && source) this.moved(source, target, L.DROPPED | L.PLANTED | L.FETCHED);
       else if (target && !from) this.label(target, mask);
     }
     if (gives && Object.hasOwn(gives, c)) for (const [key, x] of here) {
@@ -1486,6 +1521,7 @@ class Flow {
       if (!Object.hasOwn(runs[c], key)) return;
       this.handed({ ...e, a: runs[c][key] & WHOLE && i < e.a.length ? [this.gathered(e, i)] : [x, ...e.a.slice(i + 1)] }, true);
     });
+    return back;
   }
 
   /** The arguments from one on, as the list that a rest parameter makes of them. */
@@ -2119,7 +2155,7 @@ class Flow {
 
   /** Follows data into the file it is saved as. */
   private trackDrops(e: CallExpr, c: string, method: string, on: number, masks: number[]): void {
-    this.writing = c === "os.write" || (WRITE[this.lang].test(c) && !/\)\.write_/.test(c)) ? e.a[1] : e.a[0];
+    this.writing = c === "os.write" || (WRITE[this.lang].test(c) && !/\)\.write_|copyfileobj$/.test(c)) ? e.a[1] : method === "pipe" && e.f.k === "attr" ? e.f.o : e.a[0];
     this.saves(e, c, method, on, masks);
     this.writing = undefined;
   }
@@ -2909,7 +2945,155 @@ class Flow {
   /** What a file becomes when this content is written to it. */
   private keep(path: Expr, content: number): void {
     this.noteContent(path);
+    if (this.writing && !this.filled.has(path)) {
+      this.filled.add(path);
+      this.noteFilling({ to: path, text: this.textIn(this.writing), depth: 0 });
+    }
     this.label(path, (content & L.REMOTE ? L.DROPPED : 0) | (content & L.PAYLOAD ? L.PLANTED : 0) | (content & (L.DUMP | L.CRED) ? L.CRED_PATH : 0));
+  }
+
+  // ---- `save(path, text)` --------------------------------------------------
+
+  /** What the functions of this file write to files when they are given the text. Each call then says what it is. */
+  private readonly fillings = new Map<FuncExpr, Filling[]>();
+  private readonly filled = new Set<Expr>();
+  private readonly fillingsBy = new Map<CallExpr, Map<object, Filling>>();
+
+  private fillingsMade = 0;
+  /** Functions that fill more files than are followed. That only matters where they are called. */
+  private readonly overfull = new Set<FuncExpr>();
+
+  private noteFilling(filling: Filling): void {
+    if (filling.depth > MAX_HANDED_ON) return;
+    const given = new Set(filling.text.map(({ x }) => paramOf(x)).filter((b) => b !== undefined));
+    if (given.size === 0) return;
+    for (const fn of new Set(this.returns)) {
+      if (!fn.paramBindings?.some((b) => given.has(b))) continue;
+      const known = this.fillings.get(fn) ?? [];
+      if (known.length >= MAX_FILLINGS) {
+        this.overfull.add(fn);
+        continue;
+      }
+      this.fillings.set(fn, [...known, filling]);
+      this.changed = true;
+    }
+  }
+
+  /** The same filling of the same call has to come out as the same one in every pass. */
+  private fillingBy(e: CallExpr, of: object, make: () => Filling): Filling {
+    const known = this.fillingsBy.get(e) ?? new Map<object, Filling>();
+    this.fillingsBy.set(e, known);
+    let filling = known.get(of);
+    if (!filling) {
+      if ((this.fillingsMade += 1) > MAX_JOINED) this.gaveUp = true;
+      if (this.fillingsMade > MAX_JOINED) return { to: NOTHING, text: [], depth: MAX_HANDED_ON };
+      known.set(of, (filling = make()));
+      this.noteFilling(filling);
+    }
+    return filling;
+  }
+
+  private fillFor(e: CallExpr, fn: FuncExpr, of: Filling): void {
+    this.fill(this.fillingBy(e, of, () => {
+      const call = this.oneByOne(e);
+      const given = new Map<Binding, Expr>();
+      fn.paramBindings?.forEach((b, i) => {
+        const x = b.rest && call.a[i] && !(call.spread && i === 0) ? this.gathered(call, i) : (call.a[i] ?? call.kw?.find(([key]) => key === b.id)?.[1]);
+        if (x) given.set(b, x);
+      });
+      const to = [...given].reduce((path, [b, x]) => this.put(path, b, x, 0), of.to);
+      return { to, text: this.textFor(of.text, given), depth: of.depth + 1 };
+    }));
+  }
+
+  /** What the file holds after a call of which the text is known. */
+  private fill({ to, text }: Filling): number {
+    const content = text.reduce((all, { x, woven }) => all | (this.labelsIn(x) & (woven ? ~(L.DECODED | L.REMOTE | L.BODY) : ~0)), 0);
+    const mask = (content & L.REMOTE ? L.DROPPED : 0) | (content & L.PAYLOAD ? L.PLANTED : 0);
+    if (mask === 0) return 0;
+    const before = this.writing;
+    this.writing = text.length === 1 ? text[0].x : undefined;
+    this.label(to, mask);
+    this.writing = before;
+    return mask;
+  }
+
+  /** What a loop runs over, by its variable. */
+  private readonly takenOut = new Map<Binding, Expr>();
+
+  /**
+   * What a text is made of, without the steps on the way that keep what it says: `text` for `Buffer.from(text.trim())`.
+   * Anything that no parameter is part of stays as it is.
+   */
+  private textIn(e: Expr, woven = false): Piece[] {
+    const out = new Map<unknown, Piece>();
+    let steps = 0;
+    const walk = (e: Expr, woven: boolean, depth: number): Piece[] => {
+      if ((steps += 1) > TEXT_STEPS) this.gaveUp = true;
+      if (steps > TEXT_STEPS || depth > 12) return [];
+      const same: Piece[] = [{ x: e, woven }];
+      const through = (of: Expr | undefined): Piece[] => {
+        const parts = of ? walk(of, woven, depth + 1) : [];
+        return parts.some(({ x }) => paramOf(x)) ? parts : same;
+      };
+      switch (e.k) {
+        case "name":
+          if (!e.b || e.b.global || e.b.param) return same;
+          return e.b.values.length === 1 && e.b.values[0].k !== "drop" ? (extendsItself(e.b.values[0], e.b) ? same : through(e.b.values[0])) : through(this.takenOut.get(e.b));
+        case "attr":
+          return walk(e.o, woven, depth + 1).flatMap(({ x }) => (paramOf(x) ? [{ x: x === e.o ? e : ({ ...e, o: x } as Expr), woven }] : same));
+        case "cat":
+        case "many": {
+          // Code that is mostly written here is not one that was downloaded.
+          const own = woven || (e.k === "cat" && this.weaves(e.p));
+          return e.p.flatMap((p) => walk(p, own, depth + 1));
+        }
+        case "call": {
+          const c = this.canon(e.f) ?? "";
+          if (/^(Buffer(\.from)?|String|str|bytes|bytearray|JSON\.(stringify|parse)|json\.(dumps|loads)|TextEncoder\(\)\.encode|io\.(BytesIO|StringIO)|Uint8Array)$/.test(c)) return through(e.a[0]);
+          return e.f.k === "attr" && (CARRIES.has(e.f.p) || e.f.p.startsWith("iter_")) ? through(e.f.o) : same;
+        }
+        default:
+          return same;
+      }
+    };
+    for (const piece of walk(e, woven, 0)) {
+      const b = paramOf(piece.x);
+      const key = b && piece.x.k === "name" ? b : piece.x;
+      if (!out.get(key) || !piece.woven) out.set(key, piece);
+    }
+    return this.cut([...out.values()]);
+  }
+
+  private cut(text: Piece[]): Piece[] {
+    if (text.length <= MAX_PIECES) return text;
+    this.gaveUp = true;
+    return text.slice(0, MAX_PIECES);
+  }
+
+  private textFor(text: Piece[], given: Map<Binding, Expr>): Piece[] {
+    return this.cut(text.flatMap((piece) => {
+      const filled = (e: Expr): Expr | undefined => {
+        if (e.k === "name") return e.b && given.get(e.b);
+        if (e.k !== "attr") return undefined;
+        const o = filled(e.o);
+        const object = o?.k === "name" && o.b?.values.length === 1 ? o.b.values[0] : o;
+        return o && ((object?.k === "obj" ? object.p.find(([key]) => key === e.p)?.[1] : undefined) ?? { ...e, o });
+      };
+      const x = filled(piece.x);
+      return x ? this.textIn(x, piece.woven) : [piece];
+    }));
+  }
+
+  /** Labels of a text in one call. What other calls hand to the same function does not count. */
+  private labelsIn(e: Expr): number {
+    if (e.k === "name") {
+      if (!e.b?.param) return this.name(e);
+      let mask = this.loose.get(e.b) ?? 0;
+      for (const m of this.propMasks.get(e.b)?.values() ?? []) mask |= m;
+      return mask;
+    }
+    return e.k === "attr" ? this.fromElsewhere(this.canon(e)) | this.member(this.labelsIn(e.o), e.p) : ((e as Marked).m ?? 0);
   }
 
   private label(path: Expr, mask: number): void {
@@ -2976,6 +3160,20 @@ class Flow {
   /** The same for the functions that other files can call. */
   private saving(functions: Map<string, FuncExpr[]>): Record<string, Saving[]> {
     const out = byName<Saving[]>();
+    const say = (name: string, saving: Saving) => {
+      const known = (out[name] ??= []);
+      if (known.length < 20 && !known.some((k) => JSON.stringify(k) === JSON.stringify(saving))) known.push(saving);
+    };
+    if (this.fillings.size > 0) for (const [name, list] of functions) for (const fn of list) {
+      const given = new Map((fn.paramBindings ?? []).map((b, i): [Binding, Given] => [b, [i, b.id]]));
+      for (const filling of this.fillings.get(fn) ?? []) {
+        const text = filling.text.flatMap(({ x, woven }) => (woven ? [] : this.givenParts(x, given)));
+        const to = this.outline(filling.to, given);
+        const root = filling.to.k === "name" ? filling.to.b : undefined;
+        const back = root !== undefined && this.handedBack.get(fn)?.has(root);
+        if (text.length > 0 && (back || to.some((p) => p !== HOLE))) say(name, { to, mask: 0, text, ...(back ? { back } : {}) });
+      }
+    }
     if (this.savings.length === 0) return out;
     const owners = new Map<Binding, [string, FuncExpr][]>();
     for (const [name, list] of functions) for (const fn of list) for (const b of fn.paramBindings ?? []) if (!owners.get(b)?.push([name, fn])) owners.set(b, [[name, fn]]);
@@ -2988,12 +3186,16 @@ class Flow {
         const isGiven = (p: PathPart) => typeof p !== "string";
         // Where only the target is a parameter as it is, that is said already.
         if (source ? !target.concat(source).some(isGiven) || !source.some((p) => p !== HOLE) : !target.some(isGiven) || (target.length === 1 && target[0].length === 2)) continue;
-        const known = (out[name] ??= []);
-        const saving = { ...(source ? { from: source } : {}), to: target, mask };
-        if (known.length < 20 && !known.some((k) => JSON.stringify(k) === JSON.stringify(saving))) known.push(saving);
+        say(name, { ...(source ? { from: source } : {}), to: target, mask });
       }
     }
     return out;
+  }
+
+  /** `options.text` with the place of `options`. */
+  private givenParts(e: Expr, given: Map<Binding, Given>): Given[] {
+    if (e.k === "name") return e.b && given.has(e.b) ? [given.get(e.b) as Given] : [];
+    return e.k === "attr" ? this.givenParts(e.o, given).map((g) => [...g, e.p]) : [];
   }
 
   /** A path as fixed text and the parameters of one function: `path.join(dir, name + ".sh")`. */
@@ -3245,6 +3447,12 @@ function listedMethods(list: Expr): [string, Expr][] {
 }
 
 /** `c += x`, lowered to `c = c + x`. */
+/** The parameter that something is or is taken out of: `options` for `options.text`. */
+function paramOf(e: Expr): Binding | undefined {
+  while (e.k === "attr") e = e.o;
+  return e.k === "name" && e.b?.param ? e.b : undefined;
+}
+
 function extendsItself(v: Expr, b: Binding): boolean {
   return v.k === "cat" && v.p[0]?.k === "name" && v.p[0].b === b;
 }
@@ -3277,6 +3485,10 @@ const COMMAND = 1;
 const WHOLE = 2;
 const MAX_JOINED = 100_000;
 const MAX_SAVINGS = 5000;
+/** How far a text is followed through functions that hand it on, and how many files one function fills. */
+const MAX_HANDED_ON = 5;
+const MAX_FILLINGS = 300;
+const MAX_PIECES = 200;
 /** Different calls of one function that are looked at for the files they hand over. */
 const MAX_CALLS = 5000;
 /** Programs that save a file from the network. */
