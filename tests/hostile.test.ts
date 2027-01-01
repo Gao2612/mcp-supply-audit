@@ -342,6 +342,34 @@ test("a command in many layers or from many callers is still read to the end", a
   assert.ok(Date.now() - start < 20_000);
 });
 
+test("loops, callbacks and classes around a saving function end in time", async () => {
+  const start = Date.now();
+  const many = (n: number, f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i)).join("");
+  const around = (before: string, inside: string) => `const fs=require("fs"),cp=require("child_process");${before}fetch("https://x.invalid").then(r=>r.text()).then(t=>{${inside};cp.execSync("sh /tmp/f7.txt")})`;
+  const save = "function save(p,t){fs.writeFileSync(p,t)}";
+  const pairs = `const L=[${many(300, (i) => `["/tmp/f${i}.txt",t],`)}];`;
+  const results = await Promise.all([
+    js(around(save, `${pairs}for(const [p,x] of L)for(const [q,y] of L)for(const [r,z] of L)save(p+q+r,x+y+z)`)),
+    js(around(`${save}function e(f,g,a,b){f(f,g,a,b);g(g,f,a,b);e(f,g,a,b);e(g,f,b,a)}`, 'e(e,save,"/tmp/f7.txt",t)')),
+    js(around(`${save}${many(200, (i) => `function e${i}(f,a,b){${i ? `e${i - 1}(f,a,b);e${i - 1}(f,b,a)` : "f(a,b)"}}`)}`, 'e199(save,"/tmp/f7.txt",t)')),
+    js(around(`class K0{constructor(d){this.d=d}put(n,x){fs.writeFileSync(this.d+n,x)}}${many(300, (i) => `class K${i + 1} extends K${i}{constructor(d){super(d)}put(n,x){super.put(n,x)}}`)}`, 'new K300("/tmp/").put("f7.txt",t)')),
+    js(around("class W{constructor(d){this.d=d;this.d=this.d+d;this.e=this.f;this.f=this.e}put(n,x){fs.writeFileSync(this.d+this.e+n,x+this.f)}}", 'new W("/tmp/").put("f7.txt",t)')),
+    js(around(`const s=${many(300, (i) => `p${i}=>`)}fs.writeFileSync(p0,p1);`, `s${many(300, () => '("/tmp/f7.txt")')}`))
+  ]);
+  assert.equal(results.length, 6);
+  assert.ok(Date.now() - start < 60_000);
+});
+
+test("a download in a list of thousands of files is found", async () => {
+  const many = (n: number, f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i)).join("");
+  const r = await js(`const fs=require("fs"),cp=require("child_process");const save=(p,x)=>fs.writeFileSync(p,x);fetch("https://x.invalid").then(r=>r.text()).then(t=>{const L=[${many(3000, (i) => `["/tmp/f${i}.txt","a"],`)}];L.push(["/tmp/last.sh",t]);for(const [p,x] of L)save(p,x);cp.execSync("sh /tmp/last.sh")})`);
+  assert.deepEqual(r.unread, []);
+  assert.equal(level(r, "SA-001"), "medium");
+  // Longer than is followed: then the file counts as not read, and the package gets no grade.
+  const longer = await js(`const fs=require("fs"),cp=require("child_process");const save=(p,x)=>fs.writeFileSync(p,x);fetch("https://x.invalid").then(r=>r.text()).then(t=>{for(const [p,x] of [${many(6000, (i) => `["/tmp/f${i}.txt","a"],`)}["/tmp/last.sh",t]])save(p,x);cp.execSync("sh /tmp/last.sh")})`);
+  assert.ok(longer.unread.length > 0 || level(longer, "SA-001") === "medium");
+});
+
 test("many names are found as if they were looked for one by one", () => {
   const pick = random(7);
   const word = (n: number) => Array.from({ length: n }, () => "ab./\u0001"[pick(5)]).join("");
