@@ -52,6 +52,8 @@ mcp-supply-audit npm:some-server --fail-on high  # 达到这个级别时退出�
 mcp-supply-audit . --exclude test/fixtures       # 跳过某个路径，报告里会写明
 ```
 
+网址里的用户名、密码和令牌不会出现在报告里，可以放心转发。
+
 想留着常用，可以装一次：
 
 ```bash
@@ -73,7 +75,7 @@ npm install -g github:Gao2612/mcp-supply-audit
     fail-on: "high"
 ```
 
-目前还没有正式版本，所以示例跟的是 `main`。真要用在流水线里，请固定到某个 commit。
+示例跟的是 `main`。真要用在流水线里，请固定到某个正式版本或 commit。
 
 ## 和另外两个仓库的分工
 
@@ -121,7 +123,7 @@ npm install -g github:Gao2612/mcp-supply-audit
 
 除了 `sphinx`，其他几个确实做了报告里说的事，但并无恶意。`sphinx` 是有意保留的：相对地址看着无害，但一个 `<base>` 元素或包里的另一个文件就能把它指到别处。规则是边扫其中很多包边调的，所以换一批包误报会更多：在 225 个之前没用过的包上，第一次跑出 6 个误报，其中 3 个是 critical，现在修好了 5 个。另外，635 个里有 92 个含有编译好的或读不了的文件（有些在测试用的压缩包里），不加 `--accept-unread` 时不给评分。
 
-规则还没有在真实的恶意包上测过。恶意的一侧靠样本，以及按公开分析文章重写的 11 起真实事件的测试，从 `eslint-scope`（2018）到 Shai-Hulud（2025）和 LiteLLM（2026）。此外，[`tests/shapes/`](tests/shapes) 把常见的攻击写成了 922 种写法，旁边配了 317 个不该扣分的日常程序。这些都是只读不运行的无害文本。
+规则还没有在真实的恶意包上测过。恶意的一侧靠样本，以及按公开分析文章重写的 11 起真实事件的测试，从 `eslint-scope`（2018）到 Shai-Hulud（2025）和 LiteLLM（2026）。此外，[`tests/shapes/`](tests/shapes) 把常见的攻击写成了 1113 种写法，旁边配了 392 个不该扣分的日常程序。这些都是只读不运行的无害文本。
 
 ## 开发
 

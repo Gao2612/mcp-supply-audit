@@ -67,6 +67,8 @@ mcp-supply-audit npm:some-server --fail-on high  # exit code 1 if it is reached
 mcp-supply-audit . --exclude test/fixtures       # leave a path out; the report says so
 ```
 
+User names, passwords and tokens in web addresses are left out of every report, so it can be passed on.
+
 To keep it at hand, install it once:
 
 ```bash
@@ -88,7 +90,7 @@ Most packages take a few seconds. Up to four files are analyzed at the same time
     fail-on: "high"
 ```
 
-There is no release yet, so the example follows `main`. Pin a commit if you use it in earnest.
+The example follows `main`. Pin a release or a commit if you use it in earnest.
 
 ## How it fits with its sister projects
 
@@ -136,7 +138,7 @@ On 1 January 2027 the rules were run over 635 popular packages (403 from npm, 23
 
 Apart from `sphinx`, they do what the report says, and mean no harm by it. `sphinx` stays on the list on purpose: a relative address looks harmless, but a `<base>` element or another file of the package can point it anywhere. The rules were adjusted while running them on many of these packages, so expect more false alarms elsewhere: on 225 packages that had not been used before, the first run gave six false alarms, three of them critical. Five are fixed. 92 of the 635 hold compiled or otherwise unreadable files, some of them in test archives, so without `--accept-unread` they get no grade.
 
-The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 922 ways, with 317 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
+The rules have not been measured against live malware. The hostile side is covered by the samples and by tests rebuilt from write-ups of eleven real incidents, from `eslint-scope` (2018) to Shai-Hulud (2025) and LiteLLM (2026). On top of that, [`tests/shapes/`](tests/shapes) writes common attacks in 1,113 ways, with 392 everyday programs beside them that must lose no points. All of it is inert text that is only read, never run.
 
 ## Development
 
