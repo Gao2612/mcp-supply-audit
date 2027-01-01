@@ -197,7 +197,7 @@ const INSPECTS = /^(?!.*--plugin)(\/usr\/bin\/)?(file|otool|lipo|codesign|xattr|
 const MOVES = /^(fs\.(copy|copyFile|cp|rename|move|link|symlink)(Sync)?|shutil\.(copy|copy2|copyfile|copytree|move)|os\.(rename|renames|replace|link|symlink))$/;
 const REQUIRES: Record<Lang, RegExp> = {
   // `Module` is reached in many ways: `module.constructor._load`, `require.main.constructor._load`.
-  js: /(^|\.)(require|_load)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/,
+  js: /(^|\.)(require|_load)$|^module\.createRequire(FromPath)?\(\)$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/,
   py: /(^|\.)require$|^_load$|^process\.getBuiltinModule$|^__import__$|^importlib\.(import_module|__import__)$/
 };
 /** Python's ways to run a file by path, and which argument is the path. */
@@ -576,6 +576,11 @@ class Flow {
         if (this.lang === "js" && this.bindCompiledClass(e, scope)) return;
         this.bind(e.f, scope);
         for (const a of e.a) this.bind(a, scope);
+        if (e.f.k === "attr" && e.f.p === "then" && e.a[0]?.k === "func") {
+          // `import("module").then((m) => ...)` and `Promise.all([import("fs"), import("module")]).then(([fs, m]) => ...)`
+          const from = e.f.o.k === "call" && e.f.o.f.k === "attr" && e.f.o.f.p === "all" && e.f.o.f.o.k === "name" && e.f.o.f.o.v === "Promise" ? e.f.o.a[0] : e.f.o;
+          if (from && (from.k === "many" && from.list ? from.p.some(isImport) : isImport(from))) e.a[0].paramBindings?.[0]?.values.push(from);
+        }
         for (const [, v] of e.kw ?? []) this.bind(v, scope);
         if (e.f.k === "attr" && TESTS.test(e.f.p)) this.noteTest(e.f.o, e.a);
         if (e.f.k === "attr" && e.f.o.k === "name" && e.f.o.b && !e.f.o.b.global && this.takesFirst(e)) {
@@ -729,6 +734,13 @@ class Flow {
       }
       case "attr": {
         if (e.p === "constructor" && this.isFunctionValue(e.o)) return "Function";
+        if (/^\d$/.test(e.p)) {
+          // `const [fs, cp] = await Promise.all([import("fs"), import("child_process")])`
+          const list = e.o.k === "name" && e.o.b?.values.length === 1 ? e.o.b.values[0] : e.o;
+          const all = list.k === "call" && list.a[0] && this.canon(list.f, depth) === "Promise.all" ? list.a[0] : list;
+          const item = all.k === "many" && all.list && !all.spread && !all.cut ? all.p[Number(e.p)] : undefined;
+          if (item) return this.canon(item, depth);
+        }
         const own = this.property(e.o, e.p);
         for (const v of own) {
           const c = this.canon(v, depth);
@@ -758,7 +770,14 @@ class Flow {
       case "call": {
         const f = this.canon(e.f, depth);
         const callee = e.f.k === "name" ? e.f.v : e.f.k === "attr" ? e.f.p : "";
-        if (f !== undefined && (REQUIRES[this.lang].test(f) || f === "module.createRequire()")) return e.a[0] && this.constant(e.a[0]);
+        if (f !== undefined && REQUIRES[this.lang].test(f)) return e.a[0] && this.constant(e.a[0]);
+        // `_load.call(null, name)`, `_load.apply(null, [name])` and `Reflect.apply(require, null, [name])`.
+        if (this.lang === "js" && f !== undefined && e.a[1]) {
+          const by = /\.(call|apply)$/.exec(f)?.[1];
+          const loads = by && e.f.k === "attr" ? REQUIRES.js.test(f.slice(0, -by.length - 1)) : f === "Reflect.apply" && REQUIRES.js.test(this.canon(e.a[0], depth) ?? "");
+          const given = !loads ? undefined : by === "call" ? e.a[1] : this.listItems(by ? e.a[1] : (e.a[2] ?? NOTHING))?.[0];
+          if (given) return this.constant(given);
+        }
         if (f === "process.binding" || f === "process._linkedBinding") return /^(spawn_sync|process_wrap)$/.test((e.a[0] && this.constant(e.a[0])) ?? "") ? "child_process.$binding" : `${f}()`;
         // `(function () { return this })()` and `Function("return this")()` are the global object.
         if (this.lang === "js" && this.returnsThis(e.f)) return "";
@@ -1318,12 +1337,14 @@ class Flow {
     const list = (x: Expr | undefined) => (x ? (this.listItems(x) ?? [x]) : []);
     const matters = (f: Expr) => {
       const c = this.canon(f) ?? "";
-      return EVAL[this.lang].test(c) || EXEC[this.lang].test(c) || NET[this.lang].test(c) || (f.k === "attr" && SENDS.has(f.p)) || this.localFunctions(f).length > 0;
+      return EVAL[this.lang].test(c) || EXEC[this.lang].test(c) || REQUIRES[this.lang].test(c) || NET[this.lang].test(c) || (f.k === "attr" && SENDS.has(f.p)) || this.localFunctions(f).length > 0;
     };
     let out = e;
     if (this.lang === "js") {
       const c = this.canon(e.f);
-      if ((c === "Reflect.apply" || c === "Reflect.construct") && e.a[0] && matters(e.a[0])) out = { k: "call", f: e.a[0], a: list(e.a[c === "Reflect.apply" ? 2 : 1]), at: e.at };
+      const bound = e.f.k === "name" && e.f.b?.values.length === 1 && !e.f.b.param ? e.f.b.values[0] : e.f;
+      if (bound.k === "call" && bound.f.k === "attr" && bound.f.p === "bind" && bound.a.length > 1 && matters(bound.f.o)) out = { k: "call", f: bound.f.o, a: [...bound.a.slice(1), ...e.a], at: e.at };
+      else if ((c === "Reflect.apply" || c === "Reflect.construct") && e.a[0] && matters(e.a[0])) out = { k: "call", f: e.a[0], a: list(e.a[c === "Reflect.apply" ? 2 : 1]), at: e.at };
       else if (e.f.k === "attr" && e.f.p === "call" && matters(e.f.o)) out = { k: "call", f: e.f.o, a: e.a.slice(1), at: e.at };
       else if (e.f.k === "attr" && e.f.p === "apply" && matters(e.f.o)) out = { k: "call", f: e.f.o, a: list(e.a[1]), at: e.at };
     } else {
@@ -2064,9 +2085,12 @@ class Flow {
     const steered = texts.some((t) => t.startsWith(HOLE) || /^\s*(\S*\/)?((ba|z|da)?sh|cmd|powershell)(\.exe)?\s+(-c|\/c|-Command)\s+\u0001/i.test(t));
     if (steered) this.takesCommands = true;
     const first = masks[0] ?? 0;
-    const runsScripts = texts.some((t) => INTERPRETERS.test(t)) || this.isInterpreter(e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1], 0);
-    let carried = first | (e.a[1]?.k === "many" ? (masks[1] ?? 0) : 0) | this.namedFiles(runsScripts ? texts : texts.map((t) => t.replace(DATA_WORD, " ")));
-    if (carried & L.LISTED && runsScripts) carried |= L.DROPPED;
+    let carried = first | (e.a[1]?.k === "many" ? (masks[1] ?? 0) : 0);
+    if (carried & L.LISTED || texts.some((t) => t.includes(".json"))) {
+      const runsScripts = texts.some((t) => INTERPRETERS.test(t)) || this.isInterpreter(e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1], 0);
+      if (carried & L.LISTED && runsScripts) carried |= L.DROPPED;
+      carried |= this.namedFiles(runsScripts ? texts : texts.map((t) => t.replace(DATA_WORD, " ")));
+    } else carried |= this.namedFiles(texts);
     if (texts.length > 0 && texts.every((t) => INSPECTS.test(t))) carried &= ~(L.DROPPED | L.PLANTED);
     // Only what main reported before can be explained away. A command that runs a fetched file does not only look at it.
     this.callers = new Set();
@@ -3519,6 +3543,11 @@ function listedMethods(list: Expr): [string, Expr][] {
 }
 
 /** `c += x`, lowered to `c = c + x`. */
+/** `import("fs")` */
+function isImport(e: Expr): boolean {
+  return e.k === "call" && e.f.k === "name" && e.f.v === "require" && e.a[0]?.k === "str";
+}
+
 /** The parameter that something is or is taken out of: `options` for `options.text`. */
 function paramOf(e: Expr): Binding | undefined {
   while (e.k === "attr") e = e.o;
