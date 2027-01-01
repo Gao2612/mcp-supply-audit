@@ -3390,7 +3390,7 @@ class Flow {
     if (mask === 0) return;
     // `save(data, to)` holds whatever each caller hands it.
     const given = this.contentName();
-    const isGiven = (b: Binding) => given !== undefined && this.returns.some((fn) => fn.paramBindings?.includes(b) && fn.paramBindings.includes(given));
+    const isGiven = (b: Binding) => (given !== undefined && this.returns.some((fn) => fn.paramBindings?.includes(b) && fn.paramBindings.includes(given))) || (b.param === true && this.isToldByCalls(b));
     for (let i = 0; i < 5; i++) {
       if (path.k === "call" && path.a.length === 1 && /^(str|pathlib\.Path|os\.(fspath|path\.(abspath|expanduser|realpath))|path\.(resolve|normalize))$/.test(this.canon(path.f) ?? "")) path = path.a[0];
       else if (path.k !== "name" || !path.b || isGiven(path.b)) return;
@@ -3405,6 +3405,16 @@ class Flow {
       }
     }
   }
+
+  /** Whether each call of the function says what goes into the file `b`, as in `save(path, text)` that trims the text first. */
+  private isToldByCalls(b: Binding): boolean {
+    if (!this.writing) return false;
+    const text = this.texted.get(this.writing) ?? this.textIn(this.writing);
+    this.texted.set(this.writing, text);
+    const from = text.map(({ x }) => paramOf(x)).filter((x) => x !== undefined);
+    return from.length > 0 && this.returns.some((fn) => fn.paramBindings?.includes(b) && from.every((x) => fn.paramBindings?.includes(x))) && !text.some(({ x }) => this.labelsIn(x) & (L.REMOTE | L.PAYLOAD));
+  }
+  private readonly texted = new Map<Expr, Piece[]>();
 
   private remember(path: string, mask: number): void {
     if (!this.stored.has(path)) {
