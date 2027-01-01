@@ -45,7 +45,9 @@ export const L = {
   /** With REMOTE: something that was sent, and not just an address that was looked up or whether a port answered. */
   BODY: 1 << 24,
   /** A file that a command line saved from the network. Only commands that run it count, since most of what `curl -o` saves is data. */
-  FETCHED: 1 << 25
+  FETCHED: 1 << 25,
+  /** A word such as `model_catalog_json=/tmp/models.json`, with a file from the network. A program reads that file, unless it runs scripts. */
+  LISTED: 1 << 26
 } as const;
 
 /** Labels that describe a live object and do not survive being passed through a function. */
@@ -209,6 +211,11 @@ const CODECS = /^(rot_?13|hex(_codec)?|base64(_codec)?|zlib(_codec)?|bz2(_codec)
 const TESTS = /^(startsWith|endsWith|startswith|endswith|includes|match|fullmatch|test|has|indexOf|search)$/;
 /** Text that is probably a program of its own. */
 const LOOKS_LIKE_CODE = /\b(exec|eval|Function|os\.system|subprocess\.\w+|execSync|spawn|__import__)\s*\(/;
+/** An option for a list of data. Settings can name commands to run, so they are none. */
+const DATA_OPTION = /^(--?)?(?![\w.-]*(mcp|hook|plugin|command|script))(?:[a-z][a-z\d_.-]{0,60}[_.-])?(json|catalog|schema|models)=["']?$/;
+const DATA_WORD = /(?<!\S)["']?(--?)?(?![\w.-]*(mcp|hook|plugin|command|script))(?:[a-z][a-z\d_.-]{0,60}[_.-])?(json|catalog|schema|models)=["']{0,2}[^\s"';&|<>()$`]{1,500}\.json["']{0,2}(?!\S)/g;
+/** Programs that run the scripts they are given, or start another one. */
+const INTERPRETERS = /(^|[\s/\\"'(;&|])((ba|z|da|k|fi)?sh|cmd|powershell|pwsh|python[\d.]*|pypy\d*|node|nodejs|deno|bun|tsx|ts-node|perl|ruby|php|lua|env|sudo|xargs|npx|npm|pnpm|yarn|uvx?|pipx?|eval|exec|source|\.)(\.exe)?["']?(\s|$)/i;
 const ARCHIVES = /^(adm-zip|archiver|jszip|zipfile|tarfile|tar)\b/;
 const DECODE: Record<Lang, RegExp> = {
   js: /^(atob|unescape|zlib\.(gunzip|gunzipSync|unzip|unzipSync|inflate|inflateSync|inflateRaw|inflateRawSync|brotliDecompress|brotliDecompressSync)|crypto\.createDecipher(iv)?(\(\)\.(update|final))?|js-base64\.(decode|Base64\.decode)|crypto-js\.(\w+\.)?decrypt)$/,
@@ -1078,6 +1085,25 @@ class Flow {
     return own.replace(/function|return|async|await|use strict|=>|[^\w$.]/g, "").length >= 6;
   }
 
+  /** `"model_catalog_json=" + path`: the option says that the file is a list of data, and so does the name of the file. */
+  private namesData([option, path, ...rest]: Expr[]): boolean {
+    if (!path || !DATA_OPTION.test(this.constant(option) ?? "") || !rest.every((p) => /^["']$/.test(this.constant(p) ?? ""))) return false;
+    return this.isNamedJson(path, 0);
+  }
+
+  /** Every way this path can come out ends in `.json`, also when a function of this file puts it together. */
+  private isNamedJson(path: Expr, depth: number): boolean {
+    if (depth > 8) return false;
+    if (path.k === "call" && path.a.length === 1 && /^(json\.dumps|JSON\.stringify|str|String|os\.fspath|pathlib\.Path)$/.test(this.canon(path.f) ?? "")) return this.isNamedJson(path.a[0], depth + 1);
+    if (path.k === "name" && path.b && !path.b.global && !path.b.param && path.b.values.length > 0 && path.b.values.length <= 8) return path.b.values.every((v) => this.isNamedJson(v, depth + 1));
+    const made = path.k === "call" ? this.localFunctions(path.f) : [];
+    if (made.length > 0) return made.every((fn) => {
+      const back = this.handedBack.get(fn);
+      return back !== undefined && back.size <= 8 && [...back].every((x) => this.isNamedJson(x, depth + 1));
+    });
+    return this.texts(path).every((t) => /[^/\\]\.json$/i.test(t));
+  }
+
   private member(mask: number, p: string | undefined): number {
     if (p !== undefined && NO_VALUE_PROPS.has(p)) return 0;
     if (mask & L.ENV || (mask & L.KEYED && p !== undefined && !/^\d+$/.test(p))) {
@@ -1097,8 +1123,9 @@ class Flow {
     this.returns.pop();
   }
   private readonly returns: FuncExpr[] = [];
-  /** Variables that a function returns. */
-  private readonly handedBack = new Map<FuncExpr, Set<Binding>>();
+  /** What a function returns. */
+  private readonly handedBack = new Map<FuncExpr, Set<Expr>>();
+  private readonly namesBack = new Set<Binding>();
 
   private visit(e: Expr): number {
     const mask = this.visitNode(e);
@@ -1144,6 +1171,7 @@ class Flow {
         if (mask & L.ENV) mask = (mask & ~L.ENV) | L.DUMP;
         // Code generators work a name or a number from outside into code they write themselves.
         if (!(mask & L.PAYLOAD) && this.weaves(e.p)) mask &= ~(L.DECODED | L.REMOTE | L.BODY);
+        if (mask & L.DROPPED && this.namesData(e.p)) mask = (mask & ~L.DROPPED) | L.LISTED;
         return (mask & ~(HANDLES | L.KEYED)) | this.pathLabels(e);
       }
       case "obj": {
@@ -1196,7 +1224,8 @@ class Flow {
       case "ret": {
         const mask = this.visit(e.v) | (this.stored.size > 0 && this.buildsPath(e.v) ? this.fileLabels(e.v, 0) & (L.DROPPED | L.PLANTED) : 0);
         const fn = this.returns[this.returns.length - 1];
-        if (e.v.k === "name" && e.v.b) for (const f of this.returns) this.handedBack.set(f, (this.handedBack.get(f) ?? new Set()).add(e.v.b));
+        if (e.v.k === "name" && e.v.b) this.namesBack.add(e.v.b);
+        this.handedBack.set(fn, (this.handedBack.get(fn) ?? new Set()).add(e.v));
         if (((fn.ret as number) | mask) !== fn.ret) {
           fn.ret = (fn.ret as number) | mask;
           this.changed = true;
@@ -1722,6 +1751,15 @@ class Flow {
   }
 
   /** The command line, whether it is one string or a program and a list of arguments. */
+  /** Whether the program is one that runs scripts, in any of the calls that hand it over. */
+  private isInterpreter(command: Expr | undefined, depth: number): boolean {
+    const program = command && (this.listItems(command)?.[0] ?? command);
+    if (!program || depth > 4) return false;
+    if (/^(sys\.executable|process\.(execPath|argv0))$/.test(this.canon(program) ?? "") || this.texts(program).some((t) => INTERPRETERS.test(t))) return true;
+    const b = this.commandOf(program, 0);
+    return b !== undefined && [...(this.given.get(b)?.values() ?? [])].some((x) => this.isInterpreter(x, depth + 1));
+  }
+
   private commandTexts(e: CallExpr): string[] {
     let first: Expr | undefined = e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1];
     // Node's internal binding takes one object that holds the arguments.
@@ -2026,7 +2064,9 @@ class Flow {
     const steered = texts.some((t) => t.startsWith(HOLE) || /^\s*(\S*\/)?((ba|z|da)?sh|cmd|powershell)(\.exe)?\s+(-c|\/c|-Command)\s+\u0001/i.test(t));
     if (steered) this.takesCommands = true;
     const first = masks[0] ?? 0;
-    let carried = first | (e.a[1]?.k === "many" ? (masks[1] ?? 0) : 0) | this.namedFiles(texts);
+    const runsScripts = texts.some((t) => INTERPRETERS.test(t)) || this.isInterpreter(e.a[0] ?? e.kw?.find(([key]) => key === "args")?.[1], 0);
+    let carried = first | (e.a[1]?.k === "many" ? (masks[1] ?? 0) : 0) | this.namedFiles(runsScripts ? texts : texts.map((t) => t.replace(DATA_WORD, " ")));
+    if (carried & L.LISTED && runsScripts) carried |= L.DROPPED;
     if (texts.length > 0 && texts.every((t) => INSPECTS.test(t))) carried &= ~(L.DROPPED | L.PLANTED);
     // Only what main reported before can be explained away. A command that runs a fetched file does not only look at it.
     this.callers = new Set();
@@ -3202,7 +3242,7 @@ class Flow {
         const text = filling.text.flatMap(({ x, woven }) => (woven ? [] : this.givenParts(x, given)));
         const to = this.outline(filling.to, given);
         const root = filling.to.k === "name" ? filling.to.b : undefined;
-        const back = root !== undefined && this.handedBack.get(fn)?.has(root);
+        const back = root !== undefined && this.namesBack.has(root);
         if (text.length > 0 && (back || to.some((p) => p !== HOLE))) say(name, { to, mask: 0, text, ...(back ? { back } : {}) });
       }
     }
