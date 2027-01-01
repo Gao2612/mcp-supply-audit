@@ -10,6 +10,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "scripts/prepare.mjs",
     "action.yml",
     "README.md",
     "README.zh-CN.md",
@@ -18,7 +19,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "prepare": "npm run build",
+    "prepare": "node scripts/prepare.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
     "self-test": "npm run build && node dist/cli.js --self-test"
@@ -50,6 +51,9 @@
   "dependencies": {
     "typescript": "^5.7.0"
   },
+  "bundleDependencies": [
+    "typescript"
+  ],
   "devDependencies": {
     "@types/node": "^22.0.0"
   }
