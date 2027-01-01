@@ -3,6 +3,7 @@ import { BUNDLE_SIZE, FlowEvent, FlowResult, L } from "./code/flow.js";
 import { hostOf, isBinaryHost, isCollector, isHomeOf, isKnownInstaller, isLoginHome, isModuleCdn, isPublicIp } from "./code/places.js";
 import { badDestination, readShell, ShellSign } from "./code/shell.js";
 import { TextSign } from "./code/text.js";
+import { withoutLogins } from "./logins.js";
 import { Level, RuleId } from "./types.js";
 
 export interface RuleInfo {
@@ -160,7 +161,7 @@ export function shellHits(signs: ShellSign[], at: number, where: "install" | "co
           "SA-001",
           weigh(isBinaryHost(s.url) && !/^http:/i.test(s.url) ? "medium" : "high", "notice", "notice"),
           "Installs a package from a plain web address",
-          `Installs ${s.url.slice(0, 200)}, ${during}.`,
+          `Installs ${withoutLogins(s.url).slice(0, 200)}, ${during}.`,
           "That package skips the registry, can change at any time, and runs its own install scripts.",
           "Teams sometimes install a patched build this way."
         );
@@ -304,7 +305,7 @@ export function flowHits(flow: FlowResult, context: CodeContext): Hit[] {
             level: install ? "high" : usual ? "notice" : "medium",
             title: "Loads code from a web address",
             at: e.at,
-            message: `Imports ${e.url.slice(0, 200)}${when ? `, ${when}` : ""}.`,
+            message: `Imports ${withoutLogins(e.url).slice(0, 200)}${when ? `, ${when}` : ""}.`,
             why: "The code that runs is not in the package, and whoever holds that address can change it.",
             mayBeFine: "Web pages load modules from public CDNs like this."
           });

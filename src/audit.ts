@@ -7,6 +7,7 @@ import { readShell } from "./code/shell.js";
 import { hidingCodec, readText } from "./code/text.js";
 import { entryFiles, installSurface, loadedFiles, packageJson, Reached } from "./install.js";
 import { goBetweens, LEAKS, LinkedFile, linksBetween, WRITES_FILES } from "./links.js";
+import { pieceOf, withoutLogins } from "./logins.js";
 import { dependencyHits, metadataHits, registryConfigHits } from "./metadata.js";
 import { inside, newBudget } from "./package/inside.js";
 import { Loaded, loadTarget } from "./package/load.js";
@@ -106,16 +107,16 @@ export async function audit(loaded: Loaded, options: AuditOptions = {}): Promise
   return {
     tool: "mcp-supply-audit",
     toolVersion: TOOL_VERSION,
-    target: loaded.target,
+    target: withoutLogins(loaded.target),
     ecosystem,
     name: identity.name,
     version: identity.version,
-    sources: loaded.trees.map((t) => t.source),
+    sources: loaded.trees.map((t) => withoutLogins(t.source)),
     timestamp: new Date(options.now ?? Date.now()).toISOString(),
     summary: summarize(merged, filesRead, graded),
     findings: merged,
     unread: unread.map((u) => ({ ...u, file: printable(u.file) })),
-    notes
+    notes: notes.map(withoutLogins)
   };
 }
 
@@ -190,7 +191,7 @@ class TreeAudit {
           level: "notice",
           title: "Runs a command at install time",
           at: c.at,
-          message: `The ${c.hook} script runs: ${c.command.slice(0, 300)}`,
+          message: `The ${c.hook} script runs: ${withoutLogins(c.command).slice(0, 300)}`,
           why: "Install-time code runs with your full rights before you have looked at anything.",
           mayBeFine: "Packages with a native part usually need one. You can install with --ignore-scripts and see whether it still works."
         });
@@ -524,7 +525,7 @@ export function locate(hit: Hit, file: string, source: string): Finding {
   const column = at - start;
   const from = Math.max(0, column - 60);
   const text = source.slice(start, end < 0 ? undefined : end);
-  const shown = text.slice(from, from + 220).replace(/\s+/g, " ").trim();
+  const shown = pieceOf(text, from, from + 220).replace(/\s+/g, " ").trim();
   return { ...rest, file, line, column: column + 1, snippet: `${from > 0 ? "…" : ""}${shown}${from + 220 < text.length ? "…" : ""}` };
 }
 
@@ -554,7 +555,7 @@ function merge(findings: Finding[]): Finding[] {
     const key = `${f.rule}|${f.title}|${f.level}|${f.file}|${f.line === 0 ? f.message : ""}`;
     const first = kept.get(key);
     if (first) first.repeats = (first.repeats ?? 0) + 1;
-    else kept.set(key, { ...f, file: printable(f.file), message: printable(f.message), snippet: printable(f.snippet) });
+    else kept.set(key, { ...f, file: printable(f.file), message: printable(withoutLogins(f.message)), snippet: printable(f.snippet) });
   }
   return [...kept.values()].sort((a, b) => LEVEL_RANK[b.level] - LEVEL_RANK[a.level] || a.rule.localeCompare(b.rule) || a.file.localeCompare(b.file) || a.line - b.line);
 }
