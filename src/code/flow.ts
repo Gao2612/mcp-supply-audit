@@ -1066,6 +1066,12 @@ class Flow {
     const receiver = e.f.k === "attr" ? e.f.o : undefined;
     const c = this.canon(e.f) ?? "";
     if (/(^|\.)path\.(join|resolve)$/.test(c) || c === "pathlib.Path") return this.combine(e.a, "/", depth);
+    if (this.lang === "js" && e.a[0]) {
+      // `new URL("./a.mjs", import.meta.url)` and `new URL("file:///tmp/a.mjs")`
+      const besides = e.a[1] && /^import\.meta\.(url|filename)$|^__filename$/.test(this.canon(e.a[1]) ?? "");
+      const given = /^(url\.)?(URL|fileURLToPath|pathToFileURL)$/.test(c) ? this.texts(e.a[0], depth + 1).map((t) => t.replace(/^file:\/\//, "")) : undefined;
+      if (given && (!/URL$/.test(c) || c === "url.pathToFileURL" || besides || given.every((t) => t.startsWith("/")))) return given;
+    }
     // `shutil.which("sh")` is that program.
     if (/^which(Sync)?$/.test(method) && e.a[0]) return this.texts(e.a[0], depth + 1);
     if (method === "join") {
@@ -2154,6 +2160,8 @@ class Flow {
     this.checkDisguise(e.a[0], name, "module");
     const all = this.texts(e.a[0]);
     let file = this.fileLabels(e.a[0], mask) | this.givenFile(e.a[0]);
+    // `require("./a")` finds `a.js`.
+    if (this.lang === "js" && this.stored.size > 0) for (const t of all) if (/^[./]/.test(t) && !/\.\w{1,4}$/.test(t)) for (const end of [".js", ".cjs", ".mjs", ".node", "/index.js"]) file |= this.stored.get(fileKey(t + end) ?? "") ?? 0;
     // `import_module(f"acme.plugins.{name}")` stays inside its own package.
     if (name === undefined && !all.every((t) => /^[\w.@][\w.@/-]*[./]/.test(t))) this.loadsByName = true;
     if (file & (L.DROPPED | L.PLANTED | L.REMOTE | L.FETCHED)) this.emit({ kind: "load", at: e.at, mask: file | (file & L.FETCHED ? L.DROPPED : 0) });
@@ -4233,7 +4241,7 @@ class Flow {
     // The name of the file is still what the caller said.
     this.mark(path, mask, true);
     this.noteWritten(path, mask & (L.DROPPED | L.PLANTED));
-    const texts = this.texts(path);
+    const texts = [...this.texts(path), ...this.besideThis(path)];
     for (const t of texts) this.storeAt(t, mask);
     this.noteHook(texts, mask, path.at);
     if (mask & (L.DROPPED | L.PLANTED | L.FETCHED)) for (const [each, at] of this.inCalls(path)) {
@@ -4241,6 +4249,15 @@ class Flow {
       this.noteHook(each, mask, at);
     }
     if (mask & (L.DROPPED | L.PLANTED)) this.noteSaving({ to: path, mask: mask & (L.DROPPED | L.PLANTED) });
+  }
+
+  /** `path.join(__dirname, "a.mjs")` is what `import("./a.mjs")` loads. */
+  private besideThis(path: Expr): string[] {
+    if (this.lang !== "js") return [];
+    const e = this.seenThrough(path);
+    const parts = e.k === "cat" ? e.p : e.k === "call" && this.joinsPath(e) ? e.a : [];
+    if (parts.length < 2 || !/^(__dirname|import\.meta\.dirname)$/.test(this.canon(parts[0]) ?? "")) return [];
+    return this.combine(parts.slice(1), e.k === "cat" ? "" : "/", 0).map((t) => `./${t.replace(/^\/+/, "")}`);
   }
 
   /** A file is the same one under its new name. In `mv(from, to)` around `fs.rename(from, to)`, that goes for the files of each call. */
