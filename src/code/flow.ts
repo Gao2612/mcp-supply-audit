@@ -1613,7 +1613,7 @@ class Flow {
         fn.paramBindings?.forEach((b, i) => {
           const last = i === (fn.paramBindings as Binding[]).length - 1 || b.rest;
           const mask = last ? masks.slice(i).reduce((a, m) => a | m, 0) : (masks[i] ?? 0);
-          const isKnown = !b.rest && (e.a[i] ?? e.kw?.find(([key]) => key === b.id)) !== undefined && !e.spread;
+          const isKnown = (e.a[i] ?? (b.rest ? undefined : e.kw?.find(([key]) => key === b.id))) !== undefined && !spread;
           this.add(b, mask, isKnown, isKnown);
           // A callback handed to a local function receives whatever that function calls it with.
           const given = e.a[i] ?? e.kw?.find(([key]) => key === b.id)?.[1];
@@ -4437,7 +4437,7 @@ class Flow {
   private readonly drawings = new Map<CallExpr, Map<PathPart[], Expr | undefined>>();
 
   /** What a path made of parameters is in each call: `save(dir, name)` around `path.join(dir, name)`, and `save({ to })`. */
-  private inCalls(path: Expr, depth = 0): [string[], number][] {
+  private inCalls(path: Expr, depth = 0, text = this.writing && this.textOf(this.writing)): [string[], number][] {
     // A plain parameter gets its label where the function is called.
     if (depth > 3 || (depth === 0 && path.k === "name" && path.b && path.b.values.length === 0)) return [];
     const parts = this.partsOf(path, new Set());
@@ -4451,6 +4451,8 @@ class Flow {
       }
       for (const given of this.calls.get(b)?.values() ?? []) {
         if (seen.has(given) || this.isOwnText(content, given) || this.tooLong()) continue;
+        const said = text && this.textFor(text, given);
+        if (said && text && this.isOwn(said, text)) continue;
         seen.add(given);
         if ((this.joined += 1) >= MAX_JOINED) {
           this.gaveUp = true;
@@ -4458,7 +4460,7 @@ class Flow {
         }
         const filled = [...parts].reduce((x, p) => (given.has(p) ? this.put(x, p, given.get(p) as Expr, 0) : x), path);
         if (filled === path) continue;
-        out.push([this.texts(filled).filter((t) => !/^[\x01\x02]*$/.test(t)), (given.get(b) as Expr).at], ...this.inCalls(filled, depth + 1));
+        out.push([this.texts(filled).filter((t) => !/^[\x01\x02]*$/.test(t)), (given.get(b) as Expr).at], ...this.inCalls(filled, depth + 1, said));
       }
     }
     return out;
@@ -4485,6 +4487,14 @@ class Flow {
   private isOwnText(b: Binding | undefined, given: Map<Binding, Expr>): boolean {
     const x = b && given.get(b);
     return x !== undefined && this.constant(x) !== undefined;
+  }
+
+  /** The same for a text that takes some finding, as in `save(...all)` around `write(all[0], all[1])`: what it is in this call, and what stands there. */
+  private isOwn(said: Piece[], text: Piece[]): boolean {
+    if (said.length === text.length && said.every((p, i) => p === text[i])) return false;
+    // `all[1] = downloaded` in the function
+    if (text.some(({ x }) => openIn(x).some((b) => b.added !== undefined || b.values.length > 0))) return false;
+    return !said.some(({ x }) => openIn(x).length > 0 || this.labelsIn(x) & (L.REMOTE | L.PAYLOAD));
   }
 
   private textOf(writing: Expr): Piece[] {
