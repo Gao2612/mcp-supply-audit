@@ -30,10 +30,10 @@ class Lowering {
     const frame: FunctionFrame = { vars: [] };
     this.frames.push(frame);
     this.blocks.push(frame.vars);
-    const targets = params.map((p) => this.pattern(p.name, frame.vars));
-    const defaults: Expr[] = [];
+    const [targets, defaults] = this.withAsides(() => params.map((p) => this.pattern(p.name, frame.vars)));
     params.forEach((p, i) => {
       if (p.initializer) defaults.push({ k: "set", t: targets[i], v: this.expr(p.initializer), at: this.at(p) });
+      defaults.push(...this.decorators(p));
     });
     const lowered = [...defaults, ...body()];
     this.blocks.pop();
@@ -50,6 +50,30 @@ class Lowering {
     return { k: "block", vars, p, at };
   }
 
+  /** What a pattern works out besides taking values apart: the names in brackets and the values after `=`. */
+  private asides: Expr[] = [];
+
+  private withAsides<T>(make: () => T): [T, Expr[]] {
+    const before = this.asides;
+    this.asides = [];
+    const made = make();
+    const found = this.asides;
+    this.asides = before;
+    return [made, found];
+  }
+
+  /** `a = v` in a pattern. */
+  private spare(t: Target, v: ts.Expression): void {
+    const value = this.expr(v);
+    this.asides.push(t.k === "pat" ? { k: "drop", p: [value], at: value.at } : { k: "set", t, v: value, spare: true, at: value.at });
+  }
+
+  /** A part of a pattern with its name: fixed, or worked out as in `{ [name]: x }`. */
+  private part(name: ts.PropertyName, t: Target): [string | null, Target, Expr?] {
+    const by = this.computed(name);
+    return by ? [null, t, by] : [this.key(name), t];
+  }
+
   /** Lowers a binding name and declares every name in it. */
   private pattern(name: ts.BindingName, into: string[]): Target {
     if (ts.isIdentifier(name)) {
@@ -57,17 +81,14 @@ class Lowering {
       return { k: "name", v: name.text, at: this.at(name) };
     }
     const at = this.at(name);
-    const parts: [string | null, Target][] = [];
+    const parts: [string | null, Target, Expr?][] = [];
     name.elements.forEach((el, i) => {
       if (ts.isOmittedExpression(el)) return;
-      let key: string | null = null;
-      if (ts.isObjectBindingPattern(name) && !el.dotDotDotToken) {
-        const prop = el.propertyName ?? el.name;
-        key = ts.isIdentifier(prop) || ts.isStringLiteralLike(prop) ? prop.text : null;
-      } else if (ts.isArrayBindingPattern(name) && !el.dotDotDotToken) {
-        key = String(i);
-      }
-      parts.push([key, this.pattern(el.name, into)]);
+      const t = this.pattern(el.name, into);
+      if (el.dotDotDotToken) parts.push([null, t]);
+      else if (ts.isArrayBindingPattern(name)) parts.push([String(i), t]);
+      else parts.push(this.part(el.propertyName ?? (el.name as ts.Identifier), t));
+      if (el.initializer) this.spare(t, el.initializer);
     });
     return { k: "pat", p: parts, at };
   }
@@ -105,9 +126,9 @@ class Lowering {
 
   private declarations(list: ts.VariableDeclarationList): Expr[] {
     const into = list.flags & ts.NodeFlags.BlockScoped ? this.scope : this.frame;
-    return list.declarations.map((d) => {
-      const t = this.pattern(d.name, into);
-      return d.initializer ? { k: "set", t, v: this.expr(d.initializer), at: this.at(d) } : NOTHING;
+    return list.declarations.flatMap((d): Expr[] => {
+      const [t, asides] = this.withAsides(() => this.pattern(d.name, into));
+      return [d.initializer ? { k: "set", t, v: this.expr(d.initializer), at: this.at(d) } : NOTHING, ...asides];
     });
   }
 
@@ -158,14 +179,9 @@ class Lowering {
       return this.block(at, () => {
         const v = this.expr(node.expression);
         const init = node.initializer;
-        let t: Target;
-        if (ts.isVariableDeclarationList(init)) {
-          if (!init.declarations[0]) return [v, this.statement(node.statement)];
-          t = this.pattern(init.declarations[0].name, init.flags & ts.NodeFlags.BlockScoped ? this.scope : this.frame);
-        } else {
-          t = this.target(init);
-        }
-        return [{ k: "each", t, v, keys: ts.isForInStatement(node), at }, this.statement(node.statement)];
+        if (ts.isVariableDeclarationList(init) && !init.declarations[0]) return [v, this.statement(node.statement)];
+        const [t, asides] = this.withAsides(() => (ts.isVariableDeclarationList(init) ? this.pattern(init.declarations[0].name, init.flags & ts.NodeFlags.BlockScoped ? this.scope : this.frame) : this.target(init)));
+        return [{ k: "each", t, v, keys: ts.isForInStatement(node), at }, ...asides, this.statement(node.statement)];
       });
     }
     if (ts.isWhileStatement(node) || ts.isDoStatement(node)) {
@@ -177,8 +193,10 @@ class Lowering {
       let param: Target | undefined;
       const handler = clause
         ? this.block(at, () => {
-            if (clause.variableDeclaration) param = this.pattern(clause.variableDeclaration.name, this.scope);
-            const inner = this.statements(clause.block.statements);
+            const declared = clause.variableDeclaration;
+            const [t, asides] = this.withAsides(() => declared && this.pattern(declared.name, this.scope));
+            param = t;
+            const inner = [...asides, ...this.statements(clause.block.statements)];
             return param ? [{ k: "each", t: param, v: { k: "name", v: "%caught", at }, at }, ...inner] : inner;
           })
         : NOTHING;
@@ -194,7 +212,8 @@ class Lowering {
         ])
       ]);
     }
-    if (ts.isLabeledStatement(node) || ts.isWithStatement(node)) return this.statement(node.statement);
+    if (ts.isLabeledStatement(node)) return this.statement(node.statement);
+    if (ts.isWithStatement(node)) return { k: "drop", p: [this.expr(node.expression), this.statement(node.statement)], at };
     if (ts.isThrowStatement(node)) return { k: "drop", p: [this.expr(node.expression)], at };
     if (ts.isImportDeclaration(node)) return this.importDeclaration(node, at);
     if (ts.isImportEqualsDeclaration(node)) {
@@ -217,10 +236,11 @@ class Lowering {
         return this.exports(el.name.text, from === undefined ? { k: "name", v: name, at } : name === "default" ? mod : { k: "attr", o: mod, p: name, at });
       }), at };
     }
-    if (ts.isModuleDeclaration(node) && node.body && ts.isModuleBlock(node.body)) {
+    if (ts.isModuleDeclaration(node) && node.body) {
       const body = node.body;
-      return this.block(at, () => this.statements(body.statements));
+      return ts.isModuleBlock(body) ? this.block(at, () => this.statements(body.statements)) : ts.isModuleDeclaration(body) ? this.statement(body) : NOTHING;
     }
+    if (ts.isEnumDeclaration(node)) return { k: "drop", p: node.members.flatMap((m) => (m.initializer ? [this.expr(m.initializer)] : [])), at };
     return NOTHING;
   }
 
@@ -249,20 +269,25 @@ class Lowering {
 
   private classBody(node: ts.ClassLikeDeclaration): Expr {
     const at = this.at(node);
-    const p: [string | null, Expr][] = [];
+    const p: [string | null, Expr, Expr?][] = [];
     const extra: Expr[] = [];
     for (const h of node.heritageClauses ?? []) {
       if (h.token === ts.SyntaxKind.ExtendsKeyword) for (const t of h.types) extra.push(this.expr(t.expression));
     }
+    extra.push(...this.decorators(node));
     for (const m of node.members) {
       const key = m.name ? this.key(m.name) : null;
+      const by = m.name && this.computed(m.name);
+      const named = (v: Expr): [string | null, Expr, Expr?] => (by ? [key, v, by] : [key, v]);
+      extra.push(...this.decorators(m));
       if (ts.isConstructorDeclaration(m) || ts.isMethodDeclaration(m) || ts.isAccessor(m)) {
         if (!m.body) continue;
         const body = m.body;
         const fn = this.func(key ?? undefined, m.parameters, () => this.statements(body.statements), this.at(m));
-        p.push([ts.isConstructorDeclaration(m) ? "constructor" : key, fn]);
-      } else if (ts.isPropertyDeclaration(m) && m.initializer) {
-        p.push([key, this.expr(m.initializer)]);
+        p.push(ts.isConstructorDeclaration(m) ? ["constructor", fn] : named(fn));
+      } else if (ts.isPropertyDeclaration(m)) {
+        if (m.initializer) p.push(named(this.expr(m.initializer)));
+        else if (by) extra.push(by);
       } else if (ts.isClassStaticBlockDeclaration(m)) {
         extra.push(this.func(undefined, [], () => this.statements(m.body.statements), this.at(m)));
       }
@@ -278,6 +303,16 @@ class Lowering {
     return null;
   }
 
+  /** A name that is worked out when the code runs: `[name]` in `{ [name]: value }`. */
+  private computed(name: ts.PropertyName): Expr | undefined {
+    return ts.isComputedPropertyName(name) && this.key(name) === null ? this.expr(name.expression) : undefined;
+  }
+
+  private decorators(node: ts.Node): Expr[] {
+    const found = ts.canHaveDecorators(node) ? ts.getDecorators(node) : undefined;
+    return (found ?? []).map((d) => this.expr(d.expression));
+  }
+
   /** `for (let i = 0; i < list.length; i++)` goes through the places of the list. */
   private counts(test: ts.Expression, at: number): Expr[] {
     if (!ts.isBinaryExpression(test) || !ts.isIdentifier(test.left) || test.operatorToken.kind !== ts.SyntaxKind.LessThanToken) return [];
@@ -291,10 +326,13 @@ class Lowering {
     const at = this.at(node);
     if (ts.isParenthesizedExpression(node)) return this.target(node.expression);
     if (ts.isObjectLiteralExpression(node)) {
-      const p: [string | null, Target][] = [];
+      const p: [string | null, Target, Expr?][] = [];
       for (const prop of node.properties) {
-        if (ts.isShorthandPropertyAssignment(prop)) p.push([prop.name.text, { k: "name", v: prop.name.text, at }]);
-        else if (ts.isPropertyAssignment(prop)) p.push([this.key(prop.name), this.target(this.withoutDefault(prop.initializer))]);
+        if (ts.isShorthandPropertyAssignment(prop)) {
+          const t: Target = { k: "name", v: prop.name.text, at };
+          p.push([prop.name.text, t]);
+          if (prop.objectAssignmentInitializer) this.spare(t, prop.objectAssignmentInitializer);
+        } else if (ts.isPropertyAssignment(prop)) p.push(this.part(prop.name, this.targetOrSpare(prop.initializer)));
         else if (ts.isSpreadAssignment(prop)) p.push([null, this.target(prop.expression)]);
       }
       return { k: "pat", p, at };
@@ -304,15 +342,19 @@ class Lowering {
       node.elements.forEach((el, i) => {
         if (ts.isOmittedExpression(el)) return;
         if (ts.isSpreadElement(el)) p.push([null, this.target(el.expression)]);
-        else p.push([String(i), this.target(this.withoutDefault(el))]);
+        else p.push([String(i), this.targetOrSpare(el)]);
       });
       return { k: "pat", p, at };
     }
     return this.expr(node);
   }
 
-  private withoutDefault(node: ts.Expression): ts.Expression {
-    return ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken ? node.left : node;
+  /** `x` and `x = v` in the pattern of an assignment. */
+  private targetOrSpare(node: ts.Expression): Target {
+    if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return this.target(node);
+    const t = this.target(node.left);
+    this.spare(t, node.right);
+    return t;
   }
 
   private args(list: readonly ts.Expression[] | undefined): Expr[] {
@@ -379,14 +421,16 @@ class Lowering {
     }
     if (ts.isClassExpression(node)) return this.classBody(node);
     if (ts.isObjectLiteralExpression(node)) {
-      const p: [string | null, Expr][] = [];
+      const p: [string | null, Expr, Expr?][] = [];
       for (const prop of node.properties) {
-        if (ts.isPropertyAssignment(prop)) p.push([this.key(prop.name), this.expr(prop.initializer)]);
+        const by = prop.name && this.computed(prop.name);
+        const named = (v: Expr): [string | null, Expr, Expr?] => (by ? [null, v, by] : [prop.name ? this.key(prop.name) : null, v]);
+        if (ts.isPropertyAssignment(prop)) p.push(named(this.expr(prop.initializer)));
         else if (ts.isShorthandPropertyAssignment(prop)) p.push([prop.name.text, { k: "name", v: prop.name.text, at: this.at(prop) }]);
         else if (ts.isSpreadAssignment(prop)) p.push([null, this.expr(prop.expression)]);
         else if (prop.body) {
           const body = prop.body;
-          p.push([this.key(prop.name), this.func(this.key(prop.name) ?? undefined, prop.parameters, () => this.statements(body.statements), this.at(prop))]);
+          p.push(named(this.func(this.key(prop.name) ?? undefined, prop.parameters, () => this.statements(body.statements), this.at(prop))));
         }
       }
       return { k: "obj", p, at };
@@ -467,7 +511,8 @@ class Lowering {
     const attributes = (list: ts.JsxAttributes) => {
       for (const a of list.properties) {
         if (ts.isJsxSpreadAttribute(a)) p.push(this.expr(a.expression));
-        else if (a.initializer && ts.isJsxExpression(a.initializer) && a.initializer.expression) p.push(this.expr(a.initializer.expression));
+        else if (a.initializer && ts.isJsxExpression(a.initializer)) p.push(...(a.initializer.expression ? [this.expr(a.initializer.expression)] : []));
+        else if (a.initializer && !ts.isStringLiteral(a.initializer)) p.push(this.jsx(a.initializer, at));
       }
     };
     if (ts.isJsxSelfClosingElement(node)) attributes(node.attributes);
@@ -481,7 +526,9 @@ class Lowering {
     const op = node.operatorToken.kind;
     const S = ts.SyntaxKind;
     if (op === S.EqualsToken || op === S.BarBarEqualsToken || op === S.QuestionQuestionEqualsToken || op === S.AmpersandAmpersandEqualsToken) {
-      return { k: "set", t: this.target(node.left), v: this.expr(node.right), at };
+      const [t, asides] = this.withAsides(() => this.target(node.left));
+      const set: Expr = { k: "set", t, v: this.expr(node.right), at };
+      return asides.length > 0 ? { k: "many", p: [{ k: "drop", p: asides, at }, set], at } : set;
     }
     if (op === S.PlusEqualsToken) {
       const left = this.expr(node.left);

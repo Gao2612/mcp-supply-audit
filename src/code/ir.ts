@@ -14,8 +14,8 @@ export type Expr =
   | CallExpr
   /** String building: `+`, templates, f-strings, `%`. */
   | { k: "cat"; p: Expr[]; at: number }
-  /** An object, a dict, or the body of a class. */
-  | { k: "obj"; p: [string | null, Expr][]; bases?: Expr[]; at: number }
+  /** An object, a dict, or the body of a class. A name that is worked out, as in `{ [path]: text }`, comes third. */
+  | { k: "obj"; p: [string | null, Expr, Expr?][]; bases?: Expr[]; at: number }
   /**
    * Any of these values: lists, conditionals, `||`. `xor` marks `a ^ b`. `spread` has the places of `...a` in a list.
    * `cut` marks a part of one list, `a[1:]`, with where it starts and ends.
@@ -25,7 +25,8 @@ export type Expr =
   | { k: "drop"; p: Expr[]; re?: string; at: number }
   | FuncExpr
   | { k: "block"; vars: string[]; p: Expr[]; at: number }
-  | { k: "set"; t: Target; v: Expr; at: number }
+  /** `spare`: the value that counts where there is no other, as in `const { a = v } = b`. */
+  | { k: "set"; t: Target; v: Expr; spare?: boolean; at: number }
   /** `for (t of v)` / `for t in v`. `keys` for JavaScript's `for in`. */
   | { k: "each"; t: Target; v: Expr; keys?: boolean; count?: boolean; at: number }
   /** `yields`: hands the value out and gets it back, as `yield` does in code that was `await` before it was compiled down. */
@@ -81,7 +82,7 @@ export interface FuncExpr {
 }
 
 /** Something that can be assigned to. */
-export type Target = Expr | { k: "pat"; p: [string | null, Target][]; at: number };
+export type Target = Expr | { k: "pat"; p: [string | null, Target, Expr?][]; at: number };
 
 export interface Binding {
   id: string;
@@ -92,6 +93,8 @@ export interface Binding {
   taken?: number;
   mask: number;
   values: Expr[];
+  /** What it is when nothing else is given, as in `const { a = v } = b`. */
+  spare?: Expr[];
   /** Compared with a name or a pattern somewhere, so it stands for chosen items and not for all of them. */
   tested?: boolean;
   /** For `v` in `[k, v]`: the binding of `k`. */

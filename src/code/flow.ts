@@ -571,8 +571,11 @@ class Flow {
       this.recordValue(target, from);
       return [{ k: "set", t: target, v: from, at: target.at }];
     }
+    // `const { [name]: {} } = x` still works out the name.
+    if (target.p.length === 0) return [{ k: "drop", p: [from], at: target.at }];
     const [first, second] = target.p.map(([, t]) => t);
-    const parts = target.p.flatMap(([key, t]) => this.unpack(t, key === null ? (from.k === "name" ? { ...from, after: target.p.length - 1 } : from) : { k: "attr", o: from, p: key, at: target.at }, scope));
+    for (const [, , by] of target.p) if (by) this.bind(by, scope);
+    const parts = target.p.flatMap(([key, t, by]) => this.unpack(t, by ? { k: "index", o: from, i: by, at: target.at } : key === null ? (from.k === "name" ? { ...from, after: target.p.length - 1 } : from) : { k: "attr", o: from, p: key, at: target.at }, scope));
     if (target.p.length === 2 && first.k === "name" && second.k === "name" && second.b && target.p[0][0] === "0") second.b.key = first.b;
     return parts;
   }
@@ -651,6 +654,7 @@ class Flow {
         return;
       case "obj": {
         for (const b of e.bases ?? []) this.bind(b, scope);
+        for (const [, , by] of e.p) if (by) this.bind(by, scope);
         if (!e.p.some(([, v]) => v.k === "func")) {
           for (const [, v] of e.p) this.bind(v, scope);
           return;
@@ -685,7 +689,9 @@ class Flow {
         }
         this.bind(e.t, scope);
         if (e.k === "each" && e.t.k === "name" && e.t.b && !e.t.b.loop) e.t.b.loop = { of: e.v, keys: e.keys };
-        if (e.k === "set") this.recordValue(e.t, e.v);
+        if (e.k === "set" && e.spare) {
+          if (e.t.k === "name" && e.t.b && (e.t.b.spare ??= []).length < 6) e.t.b.spare.push(e.v);
+        } else if (e.k === "set") this.recordValue(e.t, e.v);
         return;
       }
       case "ret":
@@ -723,7 +729,7 @@ class Flow {
   }
 
   /** The methods of a class, in any of the forms that compilers write a class in. */
-  private membersOf(e: Expr, depth = 0): [string | null, Expr][] {
+  private membersOf(e: Expr, depth = 0): [string | null, Expr, Expr?][] {
     if (depth > 6) return [];
     if (e.k === "obj") return e.p;
     if (e.k === "name") return [...(e.b?.methods ?? []), ...(e.b?.values ?? []).flatMap((v) => this.membersOf(v, depth + 1))];
@@ -964,7 +970,7 @@ class Flow {
         return this.combine(e.p, "", depth);
       case "name": {
         const b = e.b;
-        if (!b || b.global || b.values.length === 0) return hole();
+        if (!b || b.global || (b.values.length === 0 && !b.spare)) return hole();
         // `c = "cu"; c += "rl"; c += url` is one text, written down in steps.
         const steps = b.values.filter((v) => extendsItself(v, b));
         const start = b.values.filter((v) => !extendsItself(v, b));
@@ -972,7 +978,7 @@ class Flow {
         if (b.values.length > 4) return hole();
         // `s = s + x` grows by an unknown amount, so its text is unknown.
         const grows = b.values.some((v) => (v.k === "name" && v.b === b) || (v.k === "cat" && v.p.some((p) => p.k === "name" && p.b === b)));
-        return grows ? hole() : b.values.flatMap((v) => this.texts(v, depth + 1)).slice(0, 8);
+        return grows ? hole() : [...b.values, ...(b.spare ?? [])].flatMap((v) => this.texts(v, depth + 1)).slice(0, 8);
       }
       case "attr": {
         const own = this.property(e.o, e.p);
@@ -1158,6 +1164,9 @@ class Flow {
       this.visit(t.o);
       this.visit(t.i);
       this.mark(t.o, (mask & ~HANDLES) | (mask & L.DUMP && this.constant(t.i) === undefined ? L.KEYED : 0));
+    } else if (t.k === "many") {
+      // `list[start():] = x`
+      this.visit(t);
     }
   }
 
@@ -1178,7 +1187,7 @@ class Flow {
   private isNamedJson(path: Expr, depth: number): boolean {
     if (depth > 8) return false;
     if (path.k === "call" && path.a.length === 1 && /^(json\.dumps|JSON\.stringify|str|String|os\.fspath|pathlib\.Path)$/.test(this.canon(path.f) ?? "")) return this.isNamedJson(path.a[0], depth + 1);
-    if (path.k === "name" && path.b && !path.b.global && !path.b.param && path.b.values.length > 0 && path.b.values.length <= 8) return path.b.values.every((v) => this.isNamedJson(v, depth + 1));
+    if (path.k === "name" && path.b && !path.b.global && !path.b.param && path.b.values.length > 0 && path.b.values.length <= 8) return [...path.b.values, ...(path.b.spare ?? [])].every((v) => this.isNamedJson(v, depth + 1));
     const made = path.k === "call" ? this.localFunctions(path.f) : [];
     if (made.length > 0) return made.every((fn) => {
       const back = this.handedBack.get(fn);
@@ -1260,8 +1269,9 @@ class Flow {
       case "obj": {
         const pm = new Map<string, number>();
         let mask = 0;
-        for (const [key, v] of e.p) {
+        for (const [key, v, by] of e.p) {
           let m = this.visit(v);
+          if (by) this.visit(by);
           if (key === null && m & L.DUMP) m |= L.KEYED;
           mask |= m;
           const slot = key ?? "";
