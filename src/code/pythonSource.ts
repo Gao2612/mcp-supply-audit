@@ -18,6 +18,8 @@ class Lower:
         for line in self.lines:
             self.starts.append(self.starts[-1] + len(line.encode("utf-16-le", "surrogatepass")) // 2 + 1)
         self.frames = []
+        # Loops around the current place, for each function around it.
+        self.loops = []
         self.disguised = None
         self.made, self.keep = set(), []
 
@@ -44,6 +46,7 @@ class Lower:
             if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
                 stack.extend(ast.iter_child_nodes(n))
         self.frames.append(({}, outer))
+        self.loops.append(0)
         params, defaults = [], []
         if args is not None:
             every = args.posonlyargs + args.args
@@ -58,6 +61,7 @@ class Lower:
                     defaults.append({"k": "set", "t": t, "v": self.e(d), "at": at})
         out = defaults + [self.s(n) for n in body]
         names, _ = self.frames.pop()
+        self.loops.pop()
         fn = {"k": "func", "name": name, "params": params, "vars": list(names), "body": out, "at": at}
         if args is not None and args.vararg:
             fn["rest"] = len(args.posonlyargs + args.args)
@@ -151,8 +155,28 @@ class Lower:
             parts.append(self.e(values[name]))
         return parts
 
+    def acts(self, *nodes):
+        """What is worked out at these places besides plain names and values, which say nothing there."""
+        return [self.e(n) for n in nodes if n is not None and any(isinstance(x, (ast.Call, ast.Subscript, ast.BinOp, ast.Await, ast.NamedExpr)) for x in ast.walk(n))]
+
+    def noted(self, args):
+        """The annotations of a function, which Python works out when it defines the function."""
+        every = args.posonlyargs + args.args + args.kwonlyargs + [a for a in (args.vararg, args.kwarg) if a]
+        return [a.annotation for a in every]
+
+    def rest(self, n):
+        """Whatever a node that has no form of its own here is made of."""
+        p = [self.e(c) if isinstance(c, ast.expr) else self.s(c) for c in ast.iter_child_nodes(n) if isinstance(c, (ast.expr, ast.stmt))]
+        return {"k": "drop", "p": p, "at": self.at(n)} if p else NOTHING
+
     def body(self, nodes, at):
         return [self.s(n) for n in nodes]
+
+    def turning(self, nodes, at):
+        self.loops[-1] += 1
+        out = [self.e(n) if isinstance(n, ast.expr) else self.s(n) for n in nodes]
+        self.loops[-1] -= 1
+        return out
 
     def s(self, n):
         at = self.at(n)
@@ -162,7 +186,9 @@ class Lower:
             v = self.e(n.value)
             return {"k": "many", "p": [{"k": "set", "t": self.target(t), "v": v, "at": at} for t in n.targets], "at": at}
         if isinstance(n, ast.AnnAssign):
-            return {"k": "set", "t": self.target(n.target), "v": self.e(n.value), "at": at} if n.value else NOTHING
+            noted = self.acts(n.annotation)
+            out = {"k": "set", "t": self.target(n.target), "v": self.e(n.value), "at": at} if n.value else NOTHING
+            return {"k": "many", "p": noted + [out], "at": at} if noted else out
         if isinstance(n, ast.AugAssign):
             t = self.target(n.target)
             return {"k": "set", "t": t, "v": {"k": "cat", "p": [t, self.e(n.value)], "at": at}, "at": at}
@@ -172,10 +198,10 @@ class Lower:
             self.declare(n.name)
             fn = self.func(n.name, n.args, n.body, at)
             out = {"k": "set", "t": {"k": "name", "v": n.name, "at": at}, "v": fn, "at": at}
-            return {"k": "many", "p": [self.e(d) for d in n.decorator_list] + [out], "at": at}
+            return {"k": "many", "p": [self.e(d) for d in n.decorator_list] + self.acts(n.returns, *self.noted(n.args)) + [out], "at": at}
         if isinstance(n, ast.ClassDef):
             self.declare(n.name)
-            props, rest = [], [self.e(b) for b in n.bases]
+            props, rest = [], [self.e(b) for b in n.bases + [k.value for k in n.keywords]] + self.acts(*n.decorator_list)
             for m in n.body + self.constructor(n):
                 if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     fn = self.func(None, m.args, m.body, self.at(m))
@@ -187,6 +213,7 @@ class Lower:
                         if "options" in fn:
                             fn["options"] -= 1
                     props.append([m.name, fn])
+                    rest += self.acts(*m.decorator_list, m.returns, *self.noted(m.args))
                 elif isinstance(m, ast.Assign) and len(m.targets) == 1 and isinstance(m.targets[0], ast.Name):
                     props.append([m.targets[0].id, self.e(m.value)])
                 else:
@@ -210,8 +237,10 @@ class Lower:
                 p.append({"k": "set", "t": {"k": "name", "v": name, "at": at}, "v": {"k": "mod", "v": mod + ("." if n.module else "") + a.name, "at": at}, "at": at})
             return {"k": "many", "p": p, "at": at}
         if isinstance(n, (ast.For, ast.AsyncFor)):
-            return {"k": "drop", "p": [{"k": "each", "t": self.target(n.target), "v": self.e(n.iter), "at": at}] + self.body(n.body, at) + self.body(n.orelse, at), "at": at}
-        if isinstance(n, (ast.While, ast.If)):
+            return {"k": "drop", "p": [{"k": "each", "t": self.target(n.target), "v": self.e(n.iter), "at": at}] + self.turning(n.body, at) + self.body(n.orelse, at), "at": at}
+        if isinstance(n, ast.While):
+            return {"k": "drop", "p": self.turning([n.test] + n.body, at) + self.body(n.orelse, at), "at": at}
+        if isinstance(n, ast.If):
             return {"k": "drop", "p": [self.e(n.test)] + self.body(n.body, at) + self.body(n.orelse, at), "at": at}
         if isinstance(n, (ast.With, ast.AsyncWith)):
             p = []
@@ -223,6 +252,7 @@ class Lower:
             body = {"k": "drop", "p": self.body(n.body, at), "at": at}
             rest = []
             for h in n.handlers:
+                rest += self.acts(h.type)
                 if h.name:
                     self.declare(h.name)
                 rest += self.body(h.body, at)
@@ -231,13 +261,14 @@ class Lower:
         if type(n).__name__ == "Match":
             p = [self.e(n.subject)]
             for c in n.cases:
+                p += [self.e(c.guard)] if c.guard else []
                 p += self.body(c.body, at)
             return {"k": "drop", "p": p, "at": at}
         if isinstance(n, ast.Raise):
-            return {"k": "drop", "p": [self.e(n.exc)], "at": at} if n.exc else NOTHING
+            return {"k": "drop", "p": [self.e(n.exc)] + self.acts(n.cause), "at": at} if n.exc else NOTHING
         if isinstance(n, ast.Assert):
-            return {"k": "drop", "p": [self.e(n.test)], "at": at}
-        return NOTHING
+            return {"k": "drop", "p": [self.e(n.test)] + self.acts(n.msg), "at": at}
+        return self.rest(n)
 
     def letters(self, name, n, at):
         # Python reads fullwidth and "mathematical" letters as the plain ones, so exec can be spelled without the word showing up.
@@ -290,7 +321,9 @@ class Lower:
                 step = n.slice.step
                 if isinstance(step, ast.UnaryOp) and isinstance(step.op, ast.USub):
                     return {"k": "call", "f": {"k": "attr", "o": self.e(n.value), "p": "reversed", "at": at}, "a": [], "at": at}
-                part = {"k": "many", "p": [self.e(n.value)], "at": at}
+                # The ends come first, so that the last part is still what the slice is taken from.
+                worked = self.acts(n.slice.lower, n.slice.upper, n.slice.step)
+                part = {"k": "many", "p": ([{"k": "drop", "p": worked, "at": at}] if worked else []) + [self.e(n.value)], "at": at}
                 ends = [0 if n.slice.lower is None else self.whole(n.slice.lower), None if n.slice.upper is None else self.whole(n.slice.upper)]
                 if step is None and ends[0] is not None and (n.slice.upper is None or ends[1] is not None):
                     part["cut"] = ends
@@ -303,9 +336,14 @@ class Lower:
             out = {"k": "call", "f": self.e(n.func), "a": [self.e(a) for a in n.args], "kw": [[k.arg, self.e(k.value)] for k in n.keywords], "at": at}
             if n.args and isinstance(n.args[0], ast.Starred):
                 out["spread"] = True
+            method = n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", "") if n.args else ""
+            if method in ("pop", "popleft", "popitem", "get", "get_nowait", "__next__", "next") and (self.loops[-1] or len(self.frames) > 1):
+                out["again"] = "loop" if self.loops[-1] else "function"
             return out
         if isinstance(n, ast.JoinedStr):
-            return {"k": "cat", "p": [self.e(v.value if isinstance(v, ast.FormattedValue) else v) for v in n.values], "at": at}
+            made = {"k": "cat", "p": [self.e(v.value if isinstance(v, ast.FormattedValue) else v) for v in n.values], "at": at}
+            worked = self.acts(*[v.format_spec for v in n.values if isinstance(v, ast.FormattedValue)])
+            return {"k": "many", "p": [{"k": "drop", "p": worked, "at": at}, made], "at": at} if worked else made
         if isinstance(n, ast.BinOp):
             text = self.filled(n) if isinstance(n.op, ast.Mod) else None
             if text is not None:
@@ -334,23 +372,26 @@ class Lower:
         if isinstance(n, ast.Dict):
             p = []
             for k, v in zip(n.keys, n.values):
-                p.append([k.value if isinstance(k, ast.Constant) and isinstance(k.value, str) else None, self.e(v)])
+                fixed = isinstance(k, ast.Constant) and isinstance(k.value, str)
+                p.append([k.value, self.e(v)] if fixed else [None, self.e(v)] if k is None else [None, self.e(v), self.e(k)])
             return {"k": "obj", "p": p, "at": at}
         if isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
             return self.comp(n, [n.elt])
         if isinstance(n, ast.DictComp):
             out = self.comp(n, [n.key])
-            out["p"][1] = {"k": "obj", "p": [[None, self.e(n.value)]], "at": at}
+            out["p"][1] = {"k": "obj", "p": [[None, self.e(n.value), out["p"][1]]], "at": at}
             return out
         if isinstance(n, ast.Lambda):
             return self.func(None, n.args, [ast.copy_location(ast.Return(n.body), n.body)], at)
         if isinstance(n, (ast.Await, ast.Starred)):
             return self.e(n.value)
         if isinstance(n, (ast.Yield, ast.YieldFrom)):
-            return {"k": "ret", "v": self.e(n.value), "at": at}
+            return {"k": "ret", "v": self.e(n.value), "turn": "one" if isinstance(n, ast.Yield) else "all", "at": at}
         if isinstance(n, ast.NamedExpr):
             return {"k": "set", "t": self.target(n.target), "v": self.e(n.value), "at": at}
         if isinstance(n, ast.UnaryOp):
+            if self.whole(n) is not None:
+                return {"k": "num", "v": self.whole(n), "at": at}
             return {"k": "drop", "p": [self.e(n.operand)], "at": at}
         if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], (ast.In, ast.NotIn)):
             return {"k": "call", "f": {"k": "attr", "o": self.e(n.comparators[0]), "p": "includes", "at": at}, "a": [self.e(n.left)], "at": at}
@@ -358,7 +399,7 @@ class Lower:
             return {"k": "call", "f": {"k": "attr", "o": self.e(n.comparators[0]), "p": "includes", "at": at}, "a": [self.e(n.left)], "at": at}
         if isinstance(n, ast.Compare):
             return {"k": "drop", "p": [self.e(n.left)] + [self.e(c) for c in n.comparators], "at": at}
-        return NOTHING
+        return self.rest(n)
 
 for line in sys.stdin:
     job = json.loads(line)

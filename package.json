@@ -1,6 +1,6 @@
 {
   "name": "mcp-supply-audit",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "Look inside an npm or PyPI package, or an MCP server, before you install it: static checks for install-time execution, obfuscated payloads, credential theft and self-propagation.",
   "type": "module",
   "bin": {
