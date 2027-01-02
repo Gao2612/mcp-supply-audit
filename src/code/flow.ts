@@ -293,8 +293,11 @@ const SHELL_NAME = /^(\/(usr\/)?bin\/)?((ba|z|da|k)?sh|cmd(\.exe)?|powershell(\.
 const PARTS = ["f", "o", "i", "a", "kw", "p", "bases", "t", "v", "body", "param", "handler"];
 /** In place of a part of a list or an object that is not known. */
 const OPEN: Expr = { k: "drop", p: [], at: -1 };
-const PUTS = /^(push|append|unshift|appendleft|put|put_nowait|extend|set|insert|update)$/;
+const PUTS = /^(push|append|unshift|appendleft|put|put_nowait|extend|set|add|insert|update|setdefault|__setitem__)$/;
 const TAKES = /^(shift|pop|splice|next|popleft|popitem|get|get_nowait|__next__)$/;
+/** Takes one value out of an object, a list or a queue. */
+const KEEPS = /^(get|pop|shift|popleft|get_nowait|at|setdefault|__getitem__)$/;
+const COMMAND_LIKE = /[|;&`]|\b(curl|wget|sh|bash|powershell|python|node)\b|:\/\//;
 const HOLE = "\u0001";
 const RANDOM_HOLE = "\u0002";
 const MAX_TEXT = 100_000;
@@ -611,6 +614,8 @@ class Flow {
   private recordValue(target: Target, value: Expr): void {
     const on = target.k === "attr" || target.k === "index" ? target.o : undefined;
     const slot = on && this.slotOf(on);
+    // `globalThis.command = "..."` is `command`.
+    if (this.lang === "js" && value.k !== "func" && target.k === "attr" && target.o.k === "name" && target.o.b?.global && /^(globalThis|global|window|self)$/.test(target.o.v)) this.recordValue({ k: "name", v: target.p, at: target.at, b: this.lookup(target.p, { vars: new Map(), parent: this.root }) }, value);
     if (slot) this.recordAdded(slot, target.k === "attr" ? { k: "str", v: target.p, at: target.at } : (target as { i: Expr }).i, value);
     if (target.k === "name" && target.b) {
       if (target.b.values.length < (extendsItself(value, target.b) ? 60 : 6)) target.b.values.push(value);
@@ -639,6 +644,18 @@ class Flow {
   private recordAdded(b: Binding, key: Expr | undefined, value: Expr): void {
     const added = (b.added ??= []);
     if (added.length < MAX_TURNS) added.push([key, value]);
+  }
+
+  /** What `unshift` and `insert(0, x)` put in front. */
+  private readonly atFront = new Set<Expr>();
+
+  /** `Reflect.set(o, "a", x)`, `Object.defineProperty(o, "a", { value: x })` and `setattr(o, "a", x)`. */
+  private recordSet(e: CallExpr): void {
+    const [o, key, x] = e.a;
+    if (!x || o.k !== "name" || !o.b || o.b.global) return;
+    const by = e.f.k === "name" ? e.f.v : e.f.k === "attr" && e.f.o.k === "name" ? `${e.f.o.v}.${e.f.p}` : "";
+    const value = by === "Object.defineProperty" ? (x.k === "obj" ? x.p.find(([k]) => k === "value" || k === "get")?.[1] : undefined) : by === (this.lang === "js" ? "Reflect.set" : "setattr") ? x : undefined;
+    if (value) this.recordAdded(o.b, key, value);
   }
 
   /** `files.push(...more)` and `files.extend(more)`. */
@@ -699,13 +716,16 @@ class Flow {
         for (const [, v] of e.kw ?? []) this.bind(v, scope);
         const on = e.f.k === "attr" && (PUTS.test(e.f.p) || TAKES.test(e.f.p)) ? this.slotOf(e.f.o) : undefined;
         if (on && e.f.k === "attr") {
+          if (/^(unshift|appendleft)$/.test(e.f.p) || (e.f.p === "insert" && e.a[1] && e.a[0].k === "num" && e.a[0].v === 0)) for (const a of e.f.p === "insert" ? e.a.slice(1) : e.a) this.atFront.add(a);
           if (/^(push|append|unshift)$/.test(e.f.p) || (this.lang === "py" && /^(appendleft|put|put_nowait)$/.test(e.f.p))) e.a.forEach((a, i) => (i === 0 && e.spread ? this.recordAll(on, a) : this.recordAdded(on, undefined, a)));
           else if (this.lang === "py" && e.f.p === "extend" && e.a[0]) this.recordAll(on, e.a[0]);
-          else if (this.lang === "js" && e.f.p === "set" && e.a[1]) this.recordAdded(on, e.a[0], e.a[1]);
+          else if (e.a[1] && (this.lang === "js" ? e.f.p === "set" : /^(setdefault|__setitem__)$/.test(e.f.p))) this.recordAdded(on, e.a[0], e.a[1]);
+          else if (e.f.p === "add" && e.a.length === 1) this.recordAdded(on, undefined, e.a[0]);
           else if (this.lang === "py" && e.f.p === "insert" && e.a[1]) this.recordAdded(on, undefined, e.a[1]);
           else if (this.lang === "py" && e.f.p === "update") this.recordMerged(on, [...e.a, ...(e.kw?.length ? [{ k: "obj", p: e.kw, at: e.at } as Expr] : [])]);
           if (TAKES.test(e.f.p) && (on.takes ??= []).length < 50) on.takes.push(e);
         }
+        this.recordSet(e);
         if (e.f.k === "attr" && e.f.p === "assign" && e.f.o.k === "name" && e.f.o.v === "Object" && e.a[0]?.k === "name" && e.a[0].b && !e.a[0].b.global) this.recordMerged(e.a[0].b, e.a.slice(1));
         if (e.f.k === "attr" && TESTS.test(e.f.p)) this.noteTest(e.f.o, e.a);
         if (e.f.k === "attr" && e.f.o.k === "name" && e.f.o.b && !e.f.o.b.global && this.takesFirst(e)) {
@@ -757,6 +777,7 @@ class Flow {
           return;
         }
         this.bind(e.t, scope);
+        if (this.lang === "py" && e.k === "set" && e.t.k === "index" && e.t.i.k === "str" && e.t.o.k === "call" && e.t.o.f.k === "name" && /^(globals|locals|vars)$/.test(e.t.o.f.v)) this.recordValue({ k: "name", v: e.t.i.v, at: e.at, b: this.lookup(e.t.i.v, scope) }, e.v);
         if (e.k === "each" && e.t.k === "name" && e.t.b && !e.t.b.loop) e.t.b.loop = { of: e.v, keys: e.keys };
         if (e.k === "set" && e.spare) {
           if (e.t.k === "name" && e.t.b && (e.t.b.spare ??= []).length < 6) e.t.b.spare.push(e.v);
@@ -894,6 +915,10 @@ class Flow {
         const item = key !== undefined && /^\d+$/.test(key) ? this.listItems(e.o)?.[Number(key)] : undefined;
         if (item) return this.canon(item, depth);
         const o = this.canon(e.o, depth);
+        if (key !== undefined && (o === undefined || /\(\)$/.test(o))) for (const v of this.keptBehind(e)) {
+          const c = this.canon(v, depth);
+          if (c !== undefined) return c;
+        }
         if (key === undefined || o === undefined) return undefined;
         return o === "" ? key : `${o}.${key}`;
       }
@@ -936,6 +961,11 @@ class Flow {
         }
         if ((UNWRAPS.test(callee) || /promisify/i.test(callee)) && e.a[0]) return this.canon(e.a[0], depth);
         if (callee === "bind" && e.f.k === "attr") return this.canon(e.f.o, depth);
+        // `tools.get("run")`
+        if (e.a[0] && e.f.k === "attr" && KEEPS.test(callee) && this.naming(e.a[0]) !== undefined) for (const v of this.keptBehind(e)) {
+          const c = this.canon(v, depth);
+          if (c !== undefined) return c;
+        }
         return f === undefined ? undefined : `${f}()`;
       }
       default:
@@ -1002,6 +1032,7 @@ class Flow {
       // Asked from inside another question, the answer may have been cut short.
       if (this.nested > 0) return known ? t[0] : undefined;
       fixed.constant = known ? t[0] : null;
+      fixed.name = telling(t);
     }
     return fixed.constant ?? undefined;
   }
@@ -1011,7 +1042,7 @@ class Flow {
     const name = this.constant(e);
     if (name !== undefined || e.k === "num" || e.k === "func" || e.k === "obj") return name;
     const fixed = ((e as Marked).fixed ??= {});
-    return (fixed.name ??= this.texts(e).map((t) => t.replace(HOLE_IN_WORD, "")).find((t) => TELLING_NAMES.test(t)) ?? null) ?? undefined;
+    return (fixed.name !== undefined ? fixed.name : (fixed.name = telling(this.texts(e)))) ?? undefined;
   }
 
   /** Every way the text can come out, with a marker where a part is not known. */
@@ -1039,6 +1070,7 @@ class Flow {
       this.nested--;
     }
   }
+  private readonly attrTexts = new Map<Binding, Map<string, string[]>>();
   private readonly cutShort = new Map<Expr, string[]>();
   private nested = 0;
   private stepsLeft = 0;
@@ -1057,7 +1089,7 @@ class Flow {
         return this.combine(e.p, "", depth);
       case "name": {
         const b = e.b;
-        if (!b || b.global || (b.values.length === 0 && !b.spare)) return hole();
+        if (!b || (b.values.length === 0 && !b.spare)) return hole();
         // `c = "cu"; c += "rl"; c += url` is one text, written down in steps.
         const steps = b.values.filter((v) => extendsItself(v, b));
         const start = b.values.filter((v) => !extendsItself(v, b));
@@ -1068,19 +1100,26 @@ class Flow {
         return grows ? hole() : [...b.values, ...(b.spare ?? [])].flatMap((v) => this.texts(v, depth + 1)).slice(0, 8);
       }
       case "attr": {
+        const b = e.o.k === "name" ? e.o.b : undefined;
+        const known = b && this.attrTexts.get(b)?.get(e.p);
+        if (known) return known;
         const own = this.property(e.o, e.p);
-        return own.length === 1 ? this.texts(own[0], depth + 1) : hole();
+        const found = own.length === 1 && own[0].k !== "func" ? this.texts(own[0], depth + 1) : (this.keptTexts(this.keptBehind(e), depth) ?? (this.lang === "py" && e.p === "value" && e.o.k === "attr" ? this.texts(e.o, depth + 1) : hole()));
+        if (b && depth < 8 && this.nested < 20 && this.stepsLeft > 0) this.attrTexts.set(b, (this.attrTexts.get(b) ?? new Map<string, string[]>()).set(e.p, found));
+        return found;
       }
       case "index": {
         const key = this.constant(e.i);
-        const item = key !== undefined && /^\d+$/.test(key) ? this.listItems(e.o)?.[Number(key)] : undefined;
+        const item = key !== undefined && /^\d+$/.test(key) ? (e.o.k === "many" && e.o.spread ? this.listWithMore(e.o) : this.listItems(e.o))?.[Number(key)] : undefined;
         if (item) return this.texts(item, depth + 1);
         // `"shell"[0]`
         const letter = key !== undefined && /^-?\d+$/.test(key) ? this.knownText(e.o, depth)?.at(Number(key)) : undefined;
-        return letter === undefined ? hole() : [letter];
+        return letter === undefined ? (this.keptTexts(this.keptBehind(e), depth) ?? hole()) : [letter];
       }
       case "many": {
         if (e.list) return hole();
+        const any = this.manyAsOne.get(e);
+        if (any) return this.keptTexts(any, depth) ?? hole();
         const made = this.partOf(e, depth);
         if (made !== undefined) return [made];
         const out = e.p.filter((p) => p.k !== "drop").flatMap((p) => this.texts(p, depth + 1));
@@ -1120,7 +1159,7 @@ class Flow {
     if (method === "join") {
       const list = this.lang === "py" ? e.a[0] : receiver;
       const glue = this.lang === "py" ? receiver : e.a[0];
-      const items = list && this.listItems(list);
+      const items = list && (this.listWithMore(list) ?? this.listItems(list));
       const between = glue ? this.constant(glue) : ",";
       // `new Array(3).join("a")` is `aa`.
       if (this.lang === "js" && list?.k === "call" && list.a.length === 1 && list.a[0].k === "num" && this.canon(list.f) === "Array" && between !== undefined && list.a[0].v <= 1000) return [between.repeat(Math.max(0, list.a[0].v - 1))];
@@ -1171,12 +1210,147 @@ class Flow {
     if (made !== undefined) return [made.slice(0, MAX_TEXT)];
     if (PASSES_TEXT.has(method)) return this.texts(receiver ?? e.a[0] ?? e, depth + 1);
     // `exec(decode("..."))`, where a function of this file puts the text together.
+    const kept = this.keptTexts(this.keptBehind(e), depth);
+    if (kept) return kept;
     const [fn, ...others] = this.localFunctions(e.f);
     if (!fn || others.length > 0) return undefined;
     const [out, ...also] = this.out(fn);
     if (!out || out.turn || also.length > 0) return undefined;
     return this.texts(this.withGiven(out.v, this.givenBy(e, { fn, given: new Map(), before: [], named: [] }), new Map(), 0), depth + 1);
   }
+
+  // ---- Texts that are kept in something ------------------------------------
+
+  /**
+   * What is ever put under this name, or anywhere if the name is not known: in an object, a `Map`, a list, a set or a queue.
+   * It may be replaced by the time it is taken out, so this is for what a value can be and not for what it is.
+   */
+  private keptIn(o: Expr, key?: Expr, depth = 0): Expr[] {
+    if (o.k === "str" || o.k === "num" || o.k === "mod" || o.k === "cat" || depth > 4) return [];
+    const own = this.keptHere(o, key);
+    if (own.length > 0 || o.k === "name") return own;
+    // `steps[platform].command`
+    const within = this.keptBehind(o, depth);
+    return within.length > 200 || this.tooLong(within.length) ? [] : within.flatMap((x) => this.keptIn(x, key, depth + 1)).slice(0, 2000);
+  }
+
+  /** The values behind `o.a`, `o[a]` and `o.get(a)`. */
+  private keptBehind(e: Expr, depth = 0): Expr[] {
+    if (e.k !== "index" && e.k !== "call" && e.k !== "attr") return [];
+    const known = this.keptFound.get(e);
+    if (known) return known;
+    const found = this.findKept(e, depth);
+    // Deep inside another question the answer may have been cut short.
+    if (depth === 0 && this.nested < 20 && (this.nested === 0 || this.stepsLeft > 0)) this.keptFound.set(e, found);
+    return found;
+  }
+  private readonly keptFound = new Map<Expr, Expr[]>();
+
+  private findKept(e: Expr, depth: number): Expr[] {
+    if (e.k === "index") return this.keptIn(e.o, e.i, depth + 1);
+    if (e.k === "call") return this.keptFor(e, depth + 1);
+    if (e.k !== "attr") return [];
+    const own = this.property(e.o, e.p);
+    return own.length > 0 ? own : this.keptIn(e.o, { k: "str", v: e.p, at: e.at }, depth + 1);
+  }
+
+  private keptHere(o: Expr, key: Expr | undefined): Expr[] {
+    if (o.k === "name" && (!o.b || (o.b.values.length === 0 && !o.b.added))) return [];
+    const name = key && this.constant(key);
+    const pairs = this.pairsOf(o);
+    if (pairs) {
+      const { named, unnamed, every, open } = this.byKey(pairs);
+      const own = name === undefined ? every : [...(named.get(name) ?? []), ...unnamed];
+      return open && own.length > 0 && name !== undefined ? [...own, NOTHING] : own;
+    }
+    const added = this.keptAt(o)?.added;
+    const put = added && name !== undefined ? (this.byKey(added).named.get(name) ?? []) : [];
+    if (put.length > 0 || (name !== undefined && !/^-?\d+$/.test(name))) return put;
+    const items = this.listWithMore(o) ?? (name === undefined && added ? this.byKey(added).every : undefined) ?? [];
+    const item = name === undefined ? undefined : items.at(Number(name));
+    return name === undefined ? items : item ? [item] : [];
+  }
+
+  private byKey(pairs: [Expr | undefined, Expr][]): { named: Map<string, Expr[]>; unnamed: Expr[]; every: Expr[]; open: boolean } {
+    let known = this.keyed.get(pairs);
+    if (!known) {
+      this.keyed.set(pairs, (known = { named: new Map(), unnamed: [], every: [], open: false }));
+      for (const [k, x] of pairs) {
+        const by = !k || k === OPEN ? undefined : k.k === "str" ? k.v : this.constant(k);
+        if (by === undefined) known.open = true;
+        if (k !== OPEN) known.every.push(x);
+        if (by !== undefined) known.named.set(by, [...(known.named.get(by) ?? []).slice(-100), x]);
+        else if (k !== OPEN) known.unnamed.push(x);
+      }
+    }
+    return known;
+  }
+  private readonly keyed = new Map<[Expr | undefined, Expr][], { named: Map<string, Expr[]>; unnamed: Expr[]; every: Expr[]; open: boolean }>();
+
+  /** What a call takes out of something: `commands.get("a")`, `commands.pop()`. */
+  private keptFor(e: CallExpr, depth = 0): Expr[] {
+    if (this.lang === "py" && e.a.length === 1 && /^(random|secrets)\.choice$/.test(this.canon(e.f) ?? "")) return this.keptIn(e.a[0], undefined, depth);
+    if (this.lang === "js" && this.canon(e.f) === "Reflect.get" && e.a[1]) return this.keptIn(e.a[0], e.a[1], depth);
+    if (this.lang === "py" && e.f.k === "name" && e.f.v === "getattr" && e.a[1]) return [...this.keptIn(e.a[0], e.a[1], depth), ...e.a.slice(2)];
+    if (e.f.k !== "attr" || e.a.length > 2 || !KEEPS.test(e.f.p)) return [];
+    const taken = TAKES.test(e.f.p) ? this.takenBy(e) : undefined;
+    if (taken && taken.k !== "obj" && !(taken.k === "name" && taken.b?.loop)) return [taken];
+    const kept = this.keptIn(e.f.o, e.f.p === "at" || e.f.p === "get" || this.lang === "py" ? e.a[0] : undefined, depth);
+    return e.a.length < 2 ? kept : kept.length < 5 ? [...kept, e.a[1]] : [this.anyOf(kept), e.a[1]];
+  }
+
+  /** One value for a long list of them, and the same one each time. */
+  private anyOf(values: Expr[]): Expr {
+    let one = this.allAsOne.get(values);
+    if (!one) {
+      this.allAsOne.set(values, (one = { k: "many", p: values, at: 0 }));
+      this.manyAsOne.set(one, values);
+    }
+    return one;
+  }
+  private readonly allAsOne = new Map<Expr[], Expr>();
+  private readonly manyAsOne = new Map<Expr, Expr[]>();
+
+  /** The texts of such values. Those that look like a command come first, as only a few are read. */
+  private keptTexts(values: Expr[], depth: number): string[] | undefined {
+    if (values.length === 0) return undefined;
+    // Many places take something out of the same long list.
+    const known = values.length > 4 ? this.textsOfMany.get(values) : undefined;
+    if (known) return known;
+    const found = this.findTexts(values, depth);
+    if (found && values.length > 4 && depth < 8 && this.nested < 20 && this.stepsLeft > 0) this.textsOfMany.set(values, found);
+    return found;
+  }
+  private readonly textsOfMany = new Map<Expr[], string[]>();
+
+  private findTexts(values: Expr[], depth: number): string[] | undefined {
+    const texts = new Set<string>();
+    for (const x of values.slice(0, MAX_ITEMS)) {
+      // `{ get command() { return "..." } }`
+      const from = x.k === "func" && x.params.length === 0 ? (this.out(x).length === 1 ? this.out(x)[0].v : undefined) : x;
+      if (from && from.k !== "func" && from.k !== "obj") for (const t of this.texts(from, depth + 1)) texts.add(t);
+    }
+    if (texts.size === 0) return undefined;
+    return texts.size <= 8 ? [...texts] : [...texts].sort((a, b) => Number(COMMAND_LIKE.test(b)) - Number(COMMAND_LIKE.test(a))).slice(0, 8);
+  }
+
+  /** The items of a list with what is put into it later. */
+  private listWithMore(list: Expr): Expr[] | undefined {
+    const added = this.keptAt(list)?.added;
+    if (!added && list.k === "many" && !list.spread) return this.listItems(list);
+    // `list = list.reverse()` is made of itself.
+    if (this.listing.has(list) || this.listing.size > 40) return undefined;
+    this.listing.add(list);
+    try {
+      const own = list.k === "name" ? list.b?.values[0] : list;
+      const grows = list.k === "name" && (list.b?.values.length ?? 0) > 1;
+      const items = (added || grows || (own?.k === "many" && own.spread) ? undefined : this.listItems(list)) ?? this.itemsOf({ of: list });
+      return items && items.length <= 5000 && !items.includes(OPEN) ? items : undefined;
+    } finally {
+      this.listing.delete(list);
+    }
+  }
+  private readonly listing = new Set<Expr>();
 
   /** An expression of a function with what a call gives it, for its text alone. */
   private withGiven(e: Expr, given: Map<Binding, Expr>, done: Map<Expr, Expr>, depth: number): Expr {
@@ -1305,7 +1479,7 @@ class Flow {
       return taken?.k === "many" ? taken.p : undefined;
     }
     if (e.k === "call" && e.f.k === "attr" && e.f.p === "reverse") {
-      const inner = this.listItems(e.f.o, depth + 1);
+      const inner = this.listWithMore(e.f.o) ?? this.listItems(e.f.o, depth + 1);
       return inner && [...inner].reverse();
     }
     if (this.lang === "py" && e.k === "call" && e.f.k === "attr" && e.f.p === "split" && e.a.length === 0 && !e.kw?.length) {
@@ -1599,7 +1773,7 @@ class Flow {
         let mask = own && e.o.k === "name" && e.o.b ? this.member(e.o.b.mask, name) | (own.get(name as string) ?? 0) : this.member(base, name);
         // `process.env[k]` in a loop over names: what counts is which names were listed.
         if (base & L.ENV && name === undefined) mask |= this.pickedBy(e.i, key);
-        return mask;
+        return this.ownPath(e, mask);
       }
       case "cat": {
         let mask = 0;
@@ -1923,7 +2097,7 @@ class Flow {
       if (this.cameBack.size > 0) result |= this.cameBack.get(e) ?? 0;
       if (e.f.k !== "func" && e.isNew) result |= every & ~HANDLES;
     } else {
-      result = this.outcome(e, c, method, on, masks, every) | saved | this.fromElsewhere(`${c}()`) | (on & L.SOCKET && /^(recv\w*|read\w*|makefile|on|once|pipe)$/.test(method) ? L.BODY : 0) | (REQUIRES[this.lang].test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
+      result = (KEEPS.test(method) ? this.ownPath(e, this.outcome(e, c, method, on, masks, every)) : this.outcome(e, c, method, on, masks, every)) | saved | this.fromElsewhere(`${c}()`) | (on & L.SOCKET && /^(recv\w*|read\w*|makefile|on|once|pipe)$/.test(method) ? L.BODY : 0) | (REQUIRES[this.lang].test(c) && e.a[0] ? this.fromElsewhere(this.constant(e.a[0])) : 0);
       // `.then(atob)` and `.map(JSON.stringify)` hand back what that function returns.
       if (/^(then|map|flatMap)$/.test(method)) result |= handedBack;
       const forCallback = ((result | on) & ~HANDLES) | (method === "then" ? on & L.ENV : 0);
@@ -2045,6 +2219,13 @@ class Flow {
   }
 
   /** Labels of the value that a call to something outside this file returns. */
+  /** `paths["own"]` is not the downloaded file, although another path in `paths` is. */
+  private ownPath(e: Expr, mask: number): number {
+    if (!(mask & (L.DROPPED | L.PLANTED))) return mask;
+    const path = this.constant(e);
+    return path === undefined || this.namedFiles([path]) ? mask : mask & ~(L.DROPPED | L.PLANTED);
+  }
+
   private outcome(e: CallExpr, c: string, method: string, on: number, masks: number[], every: number): number {
     if (c === "Object.assign" && e.a[0]) {
       const more = masks.slice(1).reduce((a, m) => a | m, 0);
@@ -2241,10 +2422,21 @@ class Flow {
     // Node's internal binding takes one object that holds the arguments.
     if (first?.k === "obj") first = first.p.find(([key]) => key === "args")?.[1];
     if (!first) return [];
-    const list = this.listItems(first);
-    if (list) return this.combine(list, " ", 0);
-    const rest = e.a[1] && this.listItems(e.a[1]);
-    return rest ? this.combine([first, ...rest], " ", 0) : this.texts(first);
+    const lists = this.listsIn(first);
+    if (lists.length > 0) return lists.flatMap((list) => this.combine(list, " ", 0));
+    const program = first;
+    const rest = e.a[1] ? this.listsIn(e.a[1]) : [];
+    return rest.length > 0 ? rest.flatMap((list) => this.combine([program, ...list], " ", 0)) : this.texts(first);
+  }
+
+  /** The lists that this can be, also when they are kept in something: `jobs.get("a")`. */
+  private listsIn(x: Expr): Expr[][] {
+    const own = this.listWithMore(x) ?? this.listItems(x);
+    if (own) return [own];
+    return this.keptBehind(x).slice(0, 200).flatMap((v) => {
+      const list = this.listWithMore(v);
+      return list ? [list] : [];
+    });
   }
 
   private writesTo(e: CallExpr, c: string): boolean {
@@ -2843,7 +3035,7 @@ class Flow {
   private joined = 0;
 
   private giveEach(b: Binding, list: Expr): void {
-    const commands = this.listItems(list) ?? (this.itemsOf({ of: list, keys: b.loop?.keys }) ?? []).filter((x) => x !== OPEN).slice(0, 1000);
+    const commands = this.listWithMore(list) ?? this.listItems(list) ?? (this.itemsOf({ of: list, keys: b.loop?.keys }) ?? []).filter((x) => x !== OPEN).slice(0, 1000);
     this.give(b, commands);
     for (const c of commands) this.handed({ k: "call", f: list, a: [c], at: c.at }, false);
   }
@@ -4004,6 +4196,29 @@ class Flow {
   private readonly pairsFound = new Map<object, [Expr, Expr][]>();
   private readonly pairing = new Set<object>();
 
+  /** What `JSON.parse("{...}")` makes of a text that is written out. */
+  private parsed(e: CallExpr): Expr | undefined {
+    const known = this.fromJson.get(e);
+    if (known !== undefined) return known ?? undefined;
+    const text = this.constant(e.a[0]);
+    const turn = (v: unknown, depth: number): Expr => {
+      if (typeof v === "string") return { k: "str", v, at: e.at };
+      if (typeof v === "number") return { k: "num", v, at: e.at };
+      if (!v || typeof v !== "object" || depth > 20) return NOTHING;
+      if (Array.isArray(v)) return { k: "many", list: true, p: v.slice(0, MAX_ITEMS).map((x) => turn(x, depth + 1)), at: e.at };
+      return { k: "obj", p: Object.entries(v).slice(0, MAX_ITEMS).map(([key, x]): [string, Expr] => [key, turn(x, depth + 1)]), at: e.at };
+    };
+    let is: Expr | null = null;
+    try {
+      is = text === undefined ? null : turn(JSON.parse(text), 0);
+    } catch {
+      // Not JSON, so nothing is known of it.
+    }
+    this.fromJson.set(e, is);
+    return is ?? undefined;
+  }
+  private readonly fromJson = new Map<Expr, Expr | null>();
+
   /** An object with what is put into it later. */
   private withMore(own: [Expr, Expr][] | undefined, { added = [], merged = [] }: Binding, or: (x: Expr) => [Expr, Expr][]): [Expr, Expr][] | undefined {
     if (!own || added.some(([key]) => key === undefined)) return undefined;
@@ -4046,13 +4261,25 @@ class Flow {
         if (turn?.k === "obj") return this.pairsOf(turn, depth);
         const built = this.builtBy(o);
         if (built) return this.pairsOf(built, depth);
+        if (/^(JSON\.parse|json\.loads)$/.test(c) && o.a[0]) return this.pairsOf(this.parsed(o) ?? NOTHING, depth);
         if (this.lang === "js") {
-          if (c === "Map") return o.a[0] ? listed(o.a[0]) : [];
+          if (method === "set" && o.f.k === "attr" && o.a.length === 2) {
+            // `new Map().set("a", x).set("b", y)`
+            const more: [Expr, Expr][] = [];
+            let on: Expr = o;
+            while (on.k === "call" && on.f.k === "attr" && on.f.p === "set" && on.a.length === 2) {
+              more.unshift([on.a[0], on.a[1]]);
+              on = on.f.o;
+            }
+            const before = this.pairsOf(on, depth);
+            return before && [...before, ...more];
+          }
+          if (/^(Weak)?Map$/.test(c)) return o.a[0] ? listed(o.a[0]) : [];
           if (c === "Object.fromEntries" && o.a[0]) return listed(o.a[0]);
           if (c === "Object.assign" && o.a[0]) return o.a.length === 1 || o.a.some((a) => this.pairsOf(a, depth)) ? o.a.flatMap(or) : undefined;
           return /^(Object\.(freeze|seal)|structuredClone)$/.test(c) && o.a[0] ? this.pairsOf(o.a[0], depth) : undefined;
         }
-        if (/^(collections\.)?(dict|OrderedDict)$/.test(c)) {
+        if (/^((collections\.)?(dict|OrderedDict)|(types\.)?SimpleNamespace|(argparse\.)?Namespace)$/.test(c)) {
           const named = (o.kw ?? []).flatMap(([key, v]): [Expr, Expr][] => (key === null ? or(v) : [[{ k: "str", v: key, at: v.at }, v]]));
           const own = o.a[0] ? listed(o.a[0]) : [];
           return own && [...own, ...named];
@@ -4253,14 +4480,23 @@ class Flow {
   private sameItems(of: Expr, how: string, find: () => Expr[] | undefined): Expr[] | undefined {
     const known = this.itemsFound.get(of) ?? new Map<string, Expr[]>();
     this.itemsFound.set(of, known);
-    const items = known.get(how) ?? find();
+    const found = known.get(how);
+    // `list.push(...list)` is made of itself.
+    const by = of.k === "name" && of.b ? of.b : of;
+    if (found || this.finding.has(by)) return found;
+    this.finding.add(by);
+    const items = find();
+    this.finding.delete(by);
+    if (items && items.length > MAX_ITEMS && this.tooLong(items.length)) return undefined;
     if (items) known.set(how, items);
     return items;
   }
+  private readonly finding = new Set<object>();
   private readonly itemsFound = new Map<Expr, Map<string, Expr[]>>();
 
   private findItems({ of, keys }: NonNullable<Binding["loop"]>, depth: number): Expr[] | undefined {
     if (depth > 4) return undefined;
+    if (this.lang === "js" && of.k === "call" && of.f.k === "attr" && of.f.p === "set" && of.a.length === 2 && !keys) return this.partsOfObject(of, "entries");
     const names = (x: Expr) => this.pairsOf(x)?.map(([key]) => key);
     if (keys && this.pairsOf(of)) return names(of);
     const slot = this.keptAt(of);
@@ -4269,14 +4505,14 @@ class Flow {
     const pairs = (x: [Expr | undefined, Expr][]) => x.flatMap(([key, v]): Expr[] => (key ? [{ k: "many", list: true, p: [key, v], at: of.at }] : more(v)));
     const listed = this.withSpread(of, depth) ?? this.listItems(of);
     // In a list, `files[0] = x` puts an item there.
-    const list = listed && added ? [...listed, ...added.flatMap(([, v]) => more(v))] : listed;
+    const list = listed && added ? this.inOrder(listed, added.flatMap(([, v]) => more(v))) : listed;
     const places = (x: Expr[]) => x.map((_, i): Expr => ({ k: "str", v: String(i), at: of.at }));
     if (list) return keys ? places(list) : list;
     if (this.lang === "py" && this.pairsOf(of)) return names(of);
     const value = of.k === "name" && of.b && !of.b.param && of.b.values.length === 1 ? of.b.values[0] : of.k === "attr" && slot ? this.onlyValue(of) : undefined;
     if (value) {
       const own = this.itemsOf({ of: value, keys }, depth + 1);
-      return own && added && !keys ? [...own, ...(of.k === "attr" && this.listItems(value) ? added.flatMap(([, v]) => more(v)) : pairs(added))] : own;
+      return own && added && !keys ? this.inOrder(own, of.k === "attr" && this.listItems(value) ? added.flatMap(([, v]) => more(v)) : pairs(added)) : own;
     }
     if (of.k !== "call" || keys) return undefined;
     const built = this.builtBy(of);
@@ -4285,11 +4521,21 @@ class Flow {
     const method = of.f.k === "attr" ? of.f.p : "";
     const from = this.lang === "js" && /^Object\.(entries|keys|values)$/.test(c) ? of.a[0] : this.lang === "py" && of.a.length === 0 && of.f.k === "attr" && /^(items|keys|values)$/.test(method) ? of.f.o : undefined;
     if (from) return this.partsOfObject(from, method === "items" ? "entries" : (method as "keys"));
-    if (/^(Map|(collections\.)?deque|(queue|asyncio|multiprocessing)\.(Simple|Lifo|Priority|Joinable)?Queue)$/.test(c) && (of.a.length === 0 || this.lang === "py" && c.endsWith("Queue"))) return [];
+    if (this.lang === "js" && of.f.k === "attr" && of.a.length === 0 && /^(values|keys)$/.test(method)) {
+      // `map.values()`; a list and a set have only values.
+      const kept = this.partsOfObject(of.f.o, method as "keys") ?? this.itemsOf({ of: of.f.o, keys: method === "keys" && this.listItems(of.f.o) !== undefined }, depth + 1);
+      if (kept) return kept;
+    }
+    if (/^(Map|WeakMap|Set|WeakSet|set|(collections\.)?deque|(queue|asyncio|multiprocessing)\.(Simple|Lifo|Priority|Joinable)?Queue)$/.test(c) && (of.a.length === 0 || this.lang === "py" && c.endsWith("Queue"))) return [];
     if (/^(collections\.)?deque$/.test(c) && of.a[0]) return this.itemsOf({ of: of.a[0] }, depth + 1);
-    if (c === "Map" && of.a[0]) return this.itemsOf({ of: of.a[0] }, depth + 1);
+    if (/^(Map|Set|set|frozenset)$/.test(c) && of.a[0]) return this.itemsOf({ of: of.a[0] }, depth + 1);
     if (/^(list|tuple|sorted|Array\.from)$/.test(c) && of.a[0]) return this.itemsOf({ of: of.a[0] }, depth + 1);
-    if (of.f.k === "attr" && /^(reverse|toReversed|sort|toSorted|slice|copy|filter)$/.test(method) && (of.a.length === 0 || of.a[0].k === "func" || this.canon(of.a[0]) === "Boolean")) return this.itemsOf({ of: of.f.o }, depth + 1);
+    if (of.f.k === "attr" && /^(reverse|toReversed)$/.test(method) && of.a.length === 0) return this.itemsOf({ of: of.f.o }, depth + 1)?.slice().reverse();
+    if (this.lang === "js" && of.f.k === "attr" && method === "concat") {
+      const own = this.itemsOf({ of: of.f.o }, depth + 1);
+      return own && [...own, ...of.a.flatMap((a) => this.itemsOf({ of: a }, depth + 1) ?? [a])];
+    }
+    if (of.f.k === "attr" && /^(sort|toSorted|slice|copy|filter)$/.test(method) && (of.a.length === 0 || of.a[0].k === "func" || this.canon(of.a[0]) === "Boolean")) return this.itemsOf({ of: of.f.o }, depth + 1);
     if (this.lang === "js" && method === "entries" && of.f.k === "attr" && this.madeIn(of.f.o)?.isNew) return this.itemsOf({ of: of.f.o }, depth + 1);
     if (this.lang === "py" && c === "range" && of.a.length === 1 && of.a[0].k === "call" && this.canon(of.a[0].f) === "len" && of.a[0].a[0]) return this.itemsOf({ of: of.a[0].a[0], keys: true }, depth + 1);
     if (c === "enumerate" && of.a[0]) return this.itemsOf({ of: of.a[0] }, depth + 1)?.map((x, i) => (x === OPEN ? x : { k: "many", list: true, p: [{ k: "str", v: String(i), at: of.at }, x], at: of.at }));
@@ -4298,6 +4544,12 @@ class Flow {
       return lists.every((l) => l && !l.includes(OPEN)) ? lists[0]?.map((_, i) => ({ k: "many", list: true, p: lists.flatMap((l) => l?.[i] ?? []), at: of.at })) : undefined;
     }
     return undefined;
+  }
+
+  /** A list with what is put into it later, at the end or in front. */
+  private inOrder(own: Expr[], added: Expr[]): Expr[] {
+    const isFirst = (x: Expr) => this.atFront.has(x);
+    return added.some(isFirst) ? [...added.filter(isFirst).reverse(), ...own, ...added.filter((x) => !isFirst(x))] : [...own, ...added];
   }
 
   private keptAt(of: Expr): Binding | undefined {
@@ -5115,6 +5367,7 @@ function standsAlone(path: string, text: string): boolean {
 const ANY_HOLE = /[\u0001\u0002\ue000-\ue0c8]/g;
 const HOLE_IN_WORD = /(?<=\w)[\u0001\u0002]+(?=\w)/g;
 const TELLING_NAMES = /^(node:)?child_process$|^(eval|Function|exec|execSync|execFile|execFileSync|spawn|spawnSync|system|popen|subprocess|Popen|run|check_output|check_call|env|environ)$/;
+const telling = (texts: string[]) => texts.map((t) => t.replace(HOLE_IN_WORD, "")).find((t) => TELLING_NAMES.test(t)) ?? null;
 const HOLE_BEFORE_LETTER = /[\u0001\u0002\ue000-\ue0c8]+(?=[a-z])/gi;
 /** No function has this many parameters. */
 const ITEM = 1000;
