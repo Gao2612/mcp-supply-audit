@@ -28,6 +28,8 @@ class Lowering {
 
   private func(name: string | undefined, params: readonly ts.ParameterDeclaration[], body: () => Expr[], at: number): FuncExpr {
     const frame: FunctionFrame = { vars: [] };
+    const around = this.loops;
+    this.loops = 0;
     this.frames.push(frame);
     this.blocks.push(frame.vars);
     const [targets, defaults] = this.withAsides(() => params.map((p) => this.pattern(p.name, frame.vars)));
@@ -38,8 +40,19 @@ class Lowering {
     const lowered = [...defaults, ...body()];
     this.blocks.pop();
     this.frames.pop();
+    this.loops = around;
     const rest = params.findIndex((p) => p.dotDotDotToken !== undefined);
     return { k: "func", name, params: targets, vars: frame.vars, body: lowered, at, ...(rest >= 0 ? { rest } : {}) };
+  }
+
+  /** Loops around the current place, within its function. */
+  private loops = 0;
+
+  private inLoop<T>(make: () => T): T {
+    this.loops++;
+    const made = make();
+    this.loops--;
+    return made;
   }
 
   private block(at: number, body: () => Expr[]): Expr {
@@ -169,9 +182,12 @@ class Lowering {
         const p: Expr[] = [];
         const init = node.initializer;
         if (init) p.push(...(ts.isVariableDeclarationList(init) ? this.declarations(init) : [this.expr(init)]));
-        if (node.condition) p.push(...this.counts(node.condition, at), this.expr(node.condition));
-        if (node.incrementor) p.push(this.expr(node.incrementor));
-        p.push(this.statement(node.statement));
+        const { condition, incrementor } = node;
+        this.inLoop(() => {
+          if (condition) p.push(...this.counts(condition, at), this.expr(condition));
+          if (incrementor) p.push(this.expr(incrementor));
+          p.push(this.statement(node.statement));
+        });
         return p;
       });
     }
@@ -181,11 +197,11 @@ class Lowering {
         const init = node.initializer;
         if (ts.isVariableDeclarationList(init) && !init.declarations[0]) return [v, this.statement(node.statement)];
         const [t, asides] = this.withAsides(() => (ts.isVariableDeclarationList(init) ? this.pattern(init.declarations[0].name, init.flags & ts.NodeFlags.BlockScoped ? this.scope : this.frame) : this.target(init)));
-        return [{ k: "each", t, v, keys: ts.isForInStatement(node), at }, ...asides, this.statement(node.statement)];
+        return [{ k: "each", t, v, keys: ts.isForInStatement(node), at }, ...asides, this.inLoop(() => this.statement(node.statement))];
       });
     }
     if (ts.isWhileStatement(node) || ts.isDoStatement(node)) {
-      return { k: "drop", p: [this.expr(node.expression), this.statement(node.statement)], at };
+      return this.inLoop((): Expr => ({ k: "drop", p: [this.expr(node.expression), this.statement(node.statement)], at }));
     }
     if (ts.isTryStatement(node)) {
       const body = this.statement(node.tryBlock);
@@ -386,7 +402,8 @@ class Lowering {
       if (passedOn) return passedOn;
       const f = this.expr(node.expression);
       const spread = node.arguments[0] !== undefined && ts.isSpreadElement(node.arguments[0]);
-      return { k: "call", f, a: this.args(node.arguments), at: "at" in f && f.k === "attr" ? f.at : at, ...(spread ? { spread } : {}) };
+      const again = f.k === "attr" && /^(shift|pop|next|splice)$/.test(f.p) ? (this.loops > 0 ? "loop" : this.frames.length > 1 ? "function" : undefined) : undefined;
+      return { k: "call", f, a: this.args(node.arguments), at: "at" in f && f.k === "attr" ? f.at : at, ...(spread ? { spread } : {}), ...(again ? { again } : {}) };
     }
     if (ts.isNewExpression(node)) return { k: "call", f: this.expr(node.expression), a: this.args(node.arguments), isNew: true, at };
     if (ts.isTemplateExpression(node)) {
@@ -451,7 +468,7 @@ class Lowering {
     ) {
       return this.expr(node.expression);
     }
-    if (ts.isYieldExpression(node)) return node.expression ? { k: "ret", v: this.expr(node.expression), yields: true, at } : NOTHING;
+    if (ts.isYieldExpression(node)) return node.expression ? { k: "ret", v: this.expr(node.expression), yields: true, turn: node.asteriskToken ? "all" : "one", at } : NOTHING;
     if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) return { k: "drop", p: [this.expr(node.operand)], at };
     if (ts.isTypeOfExpression(node) || ts.isVoidExpression(node) || ts.isDeleteExpression(node)) {
       return { k: "drop", p: [this.expr(node.expression)], at };

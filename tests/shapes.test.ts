@@ -4,6 +4,7 @@ import { Finding, LEVEL_RANK, Level, UnreadFile } from "../src/types.js";
 import { scan } from "./helpers.js";
 import { clean } from "./shapes/clean.js";
 import { javascript } from "./shapes/javascript.js";
+import { kept, keptOwn } from "./shapes/kept.js";
 import { packages } from "./shapes/package.js";
 import { harmless, places } from "./shapes/places.js";
 import { python } from "./shapes/python.js";
@@ -44,6 +45,8 @@ test(`${packages.length} places to put an attack in a package are read`, () => c
 test(`${split.length} attacks split over several files are reported`, () => check(split));
 test(`${places.length} places where code can stand in a program are read`, () => check(places));
 test(`${harmless.length} such places with a harmless value lose no points`, () => check(harmless));
+test(`${kept.length} attacks that keep paths, texts or commands in something else are reported`, () => check(kept));
+test(`${keptOwn.length} everyday programs that do the same lose no points`, () => check(keptOwn));
 test(`${clean.length} everyday programs lose no points`, () => check(clean));
 
 test("a downloaded file with a name from the network is not a command from the network", async () => {

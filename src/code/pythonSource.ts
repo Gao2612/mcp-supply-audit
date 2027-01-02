@@ -18,6 +18,8 @@ class Lower:
         for line in self.lines:
             self.starts.append(self.starts[-1] + len(line.encode("utf-16-le", "surrogatepass")) // 2 + 1)
         self.frames = []
+        # Loops around the current place, for each function around it.
+        self.loops = []
         self.disguised = None
         self.made, self.keep = set(), []
 
@@ -44,6 +46,7 @@ class Lower:
             if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
                 stack.extend(ast.iter_child_nodes(n))
         self.frames.append(({}, outer))
+        self.loops.append(0)
         params, defaults = [], []
         if args is not None:
             every = args.posonlyargs + args.args
@@ -58,6 +61,7 @@ class Lower:
                     defaults.append({"k": "set", "t": t, "v": self.e(d), "at": at})
         out = defaults + [self.s(n) for n in body]
         names, _ = self.frames.pop()
+        self.loops.pop()
         fn = {"k": "func", "name": name, "params": params, "vars": list(names), "body": out, "at": at}
         if args is not None and args.vararg:
             fn["rest"] = len(args.posonlyargs + args.args)
@@ -168,6 +172,12 @@ class Lower:
     def body(self, nodes, at):
         return [self.s(n) for n in nodes]
 
+    def turning(self, nodes, at):
+        self.loops[-1] += 1
+        out = [self.e(n) if isinstance(n, ast.expr) else self.s(n) for n in nodes]
+        self.loops[-1] -= 1
+        return out
+
     def s(self, n):
         at = self.at(n)
         if isinstance(n, ast.Expr):
@@ -227,8 +237,10 @@ class Lower:
                 p.append({"k": "set", "t": {"k": "name", "v": name, "at": at}, "v": {"k": "mod", "v": mod + ("." if n.module else "") + a.name, "at": at}, "at": at})
             return {"k": "many", "p": p, "at": at}
         if isinstance(n, (ast.For, ast.AsyncFor)):
-            return {"k": "drop", "p": [{"k": "each", "t": self.target(n.target), "v": self.e(n.iter), "at": at}] + self.body(n.body, at) + self.body(n.orelse, at), "at": at}
-        if isinstance(n, (ast.While, ast.If)):
+            return {"k": "drop", "p": [{"k": "each", "t": self.target(n.target), "v": self.e(n.iter), "at": at}] + self.turning(n.body, at) + self.body(n.orelse, at), "at": at}
+        if isinstance(n, ast.While):
+            return {"k": "drop", "p": self.turning([n.test] + n.body, at) + self.body(n.orelse, at), "at": at}
+        if isinstance(n, ast.If):
             return {"k": "drop", "p": [self.e(n.test)] + self.body(n.body, at) + self.body(n.orelse, at), "at": at}
         if isinstance(n, (ast.With, ast.AsyncWith)):
             p = []
@@ -324,6 +336,9 @@ class Lower:
             out = {"k": "call", "f": self.e(n.func), "a": [self.e(a) for a in n.args], "kw": [[k.arg, self.e(k.value)] for k in n.keywords], "at": at}
             if n.args and isinstance(n.args[0], ast.Starred):
                 out["spread"] = True
+            method = n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", "") if n.args else ""
+            if method in ("pop", "popleft", "popitem", "get", "get_nowait", "__next__", "next") and (self.loops[-1] or len(self.frames) > 1):
+                out["again"] = "loop" if self.loops[-1] else "function"
             return out
         if isinstance(n, ast.JoinedStr):
             made = {"k": "cat", "p": [self.e(v.value if isinstance(v, ast.FormattedValue) else v) for v in n.values], "at": at}
@@ -371,10 +386,12 @@ class Lower:
         if isinstance(n, (ast.Await, ast.Starred)):
             return self.e(n.value)
         if isinstance(n, (ast.Yield, ast.YieldFrom)):
-            return {"k": "ret", "v": self.e(n.value), "at": at}
+            return {"k": "ret", "v": self.e(n.value), "turn": "one" if isinstance(n, ast.Yield) else "all", "at": at}
         if isinstance(n, ast.NamedExpr):
             return {"k": "set", "t": self.target(n.target), "v": self.e(n.value), "at": at}
         if isinstance(n, ast.UnaryOp):
+            if self.whole(n) is not None:
+                return {"k": "num", "v": self.whole(n), "at": at}
             return {"k": "drop", "p": [self.e(n.operand)], "at": at}
         if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], (ast.In, ast.NotIn)):
             return {"k": "call", "f": {"k": "attr", "o": self.e(n.comparators[0]), "p": "includes", "at": at}, "a": [self.e(n.left)], "at": at}

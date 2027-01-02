@@ -30,7 +30,8 @@ export type Expr =
   /** `for (t of v)` / `for t in v`. `keys` for JavaScript's `for in`. */
   | { k: "each"; t: Target; v: Expr; keys?: boolean; count?: boolean; at: number }
   /** `yields`: hands the value out and gets it back, as `yield` does in code that was `await` before it was compiled down. */
-  | { k: "ret"; v: Expr; yields?: boolean; at: number }
+  /** `turn`: one value of a generator, or `all` the values of another list. */
+  | { k: "ret"; v: Expr; yields?: boolean; turn?: "one" | "all"; at: number }
   | { k: "try"; body: Expr; param?: Target; handler: Expr; at: number };
 
 export interface NameExpr {
@@ -53,6 +54,8 @@ export interface CallExpr {
   spread?: boolean;
   /** For `list.shift()`: how many items the calls before this one took. Filled in when names are bound. */
   took?: number;
+  /** For a call that takes one item out of a list: `loop` when it stands in a loop, `function` when it stands in a function only. */
+  again?: "loop" | "function";
   at: number;
 }
 
@@ -91,6 +94,8 @@ export interface Binding {
   param?: boolean;
   /** Calls so far that take the first item out of this list. */
   taken?: number;
+  /** All calls that take an item out of it. */
+  takes?: CallExpr[];
   mask: number;
   values: Expr[];
   /** What it is when nothing else is given, as in `const { a = v } = b`. */
@@ -110,6 +115,10 @@ export interface Binding {
   loop?: { of: Expr; keys?: boolean };
   /** What is put into it later, in a list or under a name: `files.push(x)` and `files["a.sh"] = x`. */
   added?: [Expr | undefined, Expr][];
+  /** Lists and objects that are kept under a name in it, such as `this.jobs`, with what is put into them. */
+  slots?: Map<string, Binding>;
+  /** Objects whose contents are put into it: `Object.assign(files, more)`. */
+  merged?: Expr[];
   /** JavaScript's `arguments`. */
   all?: boolean;
   /** Methods added from outside the constructor: `A.prototype.go = ...`. */
