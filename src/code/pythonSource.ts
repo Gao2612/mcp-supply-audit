@@ -338,6 +338,8 @@ class Lower:
                 ends = [0 if n.slice.lower is None else self.whole(n.slice.lower), None if n.slice.upper is None else self.whole(n.slice.upper)]
                 if step is None and ends[0] is not None and (n.slice.upper is None or ends[1] is not None):
                     part["cut"] = ends
+                elif ends == [0, None] and n.slice.upper is None and (self.whole(step) or 0) > 1:
+                    part["step"] = self.whole(step)
                 return part
             return {"k": "index", "o": self.e(n.value), "i": self.e(n.slice), "at": at}
         if isinstance(n, ast.Call):
@@ -369,7 +371,10 @@ class Lower:
                 return {"k": "cat", "p": parts, "at": at}
             if isinstance(n.op, ast.Div):
                 return {"k": "call", "f": {"k": "mod", "v": "os.path.join", "at": at}, "a": [self.e(n.left), self.e(n.right)], "at": at}
-            return {"k": "many", "p": [self.e(n.left), self.e(n.right)], "xor": isinstance(n.op, ast.BitXor), "at": at}
+            out = {"k": "many", "p": [self.e(n.left), self.e(n.right)], "xor": isinstance(n.op, ast.BitXor), "at": at}
+            if isinstance(n.op, ast.Mult):
+                out["times"] = True
+            return out
         if isinstance(n, ast.BoolOp):
             return {"k": "many", "p": [self.e(v) for v in n.values], "at": at}
         if isinstance(n, ast.IfExp):

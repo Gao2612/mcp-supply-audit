@@ -284,6 +284,9 @@ const CARRIES = new Set(
 const PICKS = new Set(["get", "at", "pop", "shift", "slice", "substring", "substr", "subarray", "split", "trim", "strip", "charAt", "charCodeAt", "toString", "keys", "read", "text", "json"]);
 const SENDS = new Set(["write", "end", "send", "sendall", "sendto", "sendMail", "sendmail", "send_message", "emit", "request", "post", "endheaders"]);
 const PASSES_TEXT = new Set(["toString", "trim", "decode", "encode", "strip", "toLowerCase", "lower", "normalize", "expanduser", "String", "str", "r", "raw"]);
+/** Functions of texts that are worked out. */
+const JS_TEXT = /^(slice|substring|substr|charAt|at|repeat|pad(Start|End)|to(Locale)?(Upper|Lower)Case|trim(Start|End|Left|Right)?)$/;
+const PY_TEXT = /^(upper|lower|casefold|swapcase|[lr]?strip|remove(prefix|suffix))$/;
 const SHELL_NAME = /^(\/(usr\/)?bin\/)?((ba|z|da|k)?sh|cmd(\.exe)?|powershell(\.exe)?|pwsh)$/i;
 
 /** Where an expression keeps what it is made of. */
@@ -312,7 +315,7 @@ interface Scope {
 }
 
 /** Labels seen last on a node, kept outside the tree types to keep those plain. */
-type Marked = { m?: number; c?: string | null; /** What a call calls, when that is no function that is known. */ idle?: Expr; /** The same call without `call`, `apply` and `bind`. `of` tells a copy of this call apart. */ plain?: { of: CallExpr; is: CallExpr }; callees?: { of: Expr; is: Callee[] }; /** What a call like `list.shift()` takes. */ taken?: { of: CallExpr; is: Expr | undefined }; /** `options.get("to")` as `options["to"]`. */ index?: { of: CallExpr; is: Expr | undefined }; /** The list or object that it gets from a function of this file. */ built?: { of: CallExpr; is: Expr | undefined }; pm?: Map<string, number>; /** Does not change from pass to pass. */ fixed?: { constant?: string | null; path?: number; imported?: boolean; elsewhere?: boolean; functions?: FuncExpr[] } };
+type Marked = { m?: number; c?: string | null; /** What a call calls, when that is no function that is known. */ idle?: Expr; /** The same call without `call`, `apply` and `bind`. `of` tells a copy of this call apart. */ plain?: { of: CallExpr; is: CallExpr }; callees?: { of: Expr; is: Callee[] }; /** What a call like `list.shift()` takes. */ taken?: { of: CallExpr; is: Expr | undefined }; /** `options.get("to")` as `options["to"]`. */ index?: { of: CallExpr; is: Expr | undefined }; /** The list or object that it gets from a function of this file. */ built?: { of: CallExpr; is: Expr | undefined }; pm?: Map<string, number>; /** Does not change from pass to pass. */ fixed?: { constant?: string | null; name?: string | null; path?: number; imported?: boolean; elsewhere?: boolean; functions?: FuncExpr[] } };
 
 /** Labels worth following from one file into another. */
 export const TRAVELS = L.ENV | L.DUMP | L.CRED | L.LOGIN | L.SECRET | L.PAYLOAD | L.DECODED | L.BLOB | L.NUMBERS | L.REMOTE | L.KEYED | L.DROPPED | L.PLANTED | L.BODY;
@@ -887,7 +890,7 @@ class Flow {
         return e.p === "default" ? o : `${o}.${e.p}`;
       }
       case "index": {
-        const key = this.constant(e.i);
+        const key = this.naming(e.i);
         const item = key !== undefined && /^\d+$/.test(key) ? this.listItems(e.o)?.[Number(key)] : undefined;
         if (item) return this.canon(item, depth);
         const o = this.canon(e.o, depth);
@@ -905,30 +908,30 @@ class Flow {
       case "call": {
         const f = this.canon(e.f, depth);
         const callee = e.f.k === "name" ? e.f.v : e.f.k === "attr" ? e.f.p : "";
-        if (f !== undefined && REQUIRES[this.lang].test(f)) return e.a[0] && this.constant(e.a[0]);
+        if (f !== undefined && REQUIRES[this.lang].test(f)) return e.a[0] && this.naming(e.a[0]);
         // `_load.call(null, name)`, `_load.apply(null, [name])` and `Reflect.apply(require, null, [name])`.
         if (this.lang === "js" && f !== undefined && e.a[1]) {
           const by = /\.(call|apply)$/.exec(f)?.[1];
           const loads = by && e.f.k === "attr" ? REQUIRES.js.test(f.slice(0, -by.length - 1)) : f === "Reflect.apply" && REQUIRES.js.test(this.canon(e.a[0], depth) ?? "");
           const given = !loads ? undefined : by === "call" ? e.a[1] : this.listItems(by ? e.a[1] : (e.a[2] ?? NOTHING))?.[0];
-          if (given) return this.constant(given);
+          if (given) return this.naming(given);
         }
-        if (f === "process.binding" || f === "process._linkedBinding") return /^(spawn_sync|process_wrap)$/.test((e.a[0] && this.constant(e.a[0])) ?? "") ? "child_process.$binding" : `${f}()`;
+        if (f === "process.binding" || f === "process._linkedBinding") return /^(spawn_sync|process_wrap)$/.test((e.a[0] && this.naming(e.a[0])) ?? "") ? "child_process.$binding" : `${f}()`;
         // `(function () { return this })()` and `Function("return this")()` are the global object.
         if (this.lang === "js" && this.returnsThis(e.f)) return "";
         if (this.lang === "py" && /^(globals|locals|vars)$/.test(f ?? "")) return e.a[0] ? this.canon(e.a[0], depth) : "";
         if (f !== undefined && /\.__getattribute__$/.test(f) && e.a[0]) {
-          const p = this.constant(e.a[e.a.length - 1]);
+          const p = this.naming(e.a[e.a.length - 1]);
           return p === undefined ? undefined : `${f.replace(/\.__getattribute__$/, "")}.${p}`;
         }
         if (e.f.k === "call" && e.f.a[0] && e.a[0] && this.canon(e.f.f, depth) === "operator.attrgetter") {
           const o = this.canon(e.a[0], depth);
-          const p = this.constant(e.f.a[0]);
+          const p = this.naming(e.f.a[0]);
           return o !== undefined && p !== undefined ? `${o}.${p}` : undefined;
         }
         if (f === "getattr" && e.a[1]) {
           const o = this.canon(e.a[0], depth);
-          const p = this.constant(e.a[1]);
+          const p = this.naming(e.a[1]);
           return o !== undefined && p !== undefined ? `${o}.${p}` : undefined;
         }
         if ((UNWRAPS.test(callee) || /promisify/i.test(callee)) && e.a[0]) return this.canon(e.a[0], depth);
@@ -995,12 +998,20 @@ class Flow {
     const fixed = ((e as Marked).fixed ??= {});
     if (fixed.constant === undefined) {
       const t = this.texts(e);
-      const known = t.length === 1 && !t[0].includes(HOLE) && !t[0].includes(RANDOM_HOLE);
+      const known = t.length > 0 && t.every((x) => x === t[0]) && !t[0].includes(HOLE) && !t[0].includes(RANDOM_HOLE);
       // Asked from inside another question, the answer may have been cut short.
       if (this.nested > 0) return known ? t[0] : undefined;
       fixed.constant = known ? t[0] : null;
     }
     return fixed.constant ?? undefined;
+  }
+
+  /** The name of a module or a function. Where it can come out in several ways, or has something unknown in the middle, one that starts programs or runs text counts. */
+  private naming(e: Expr): string | undefined {
+    const name = this.constant(e);
+    if (name !== undefined || e.k === "num" || e.k === "func" || e.k === "obj") return name;
+    const fixed = ((e as Marked).fixed ??= {});
+    return (fixed.name ??= this.texts(e).map((t) => t.replace(HOLE_IN_WORD, "")).find((t) => TELLING_NAMES.test(t)) ?? null) ?? undefined;
   }
 
   /** Every way the text can come out, with a marker where a part is not known. */
@@ -1063,10 +1074,15 @@ class Flow {
       case "index": {
         const key = this.constant(e.i);
         const item = key !== undefined && /^\d+$/.test(key) ? this.listItems(e.o)?.[Number(key)] : undefined;
-        return item ? this.texts(item, depth + 1) : hole();
+        if (item) return this.texts(item, depth + 1);
+        // `"shell"[0]`
+        const letter = key !== undefined && /^-?\d+$/.test(key) ? this.knownText(e.o, depth)?.at(Number(key)) : undefined;
+        return letter === undefined ? hole() : [letter];
       }
       case "many": {
         if (e.list) return hole();
+        const made = this.partOf(e, depth);
+        if (made !== undefined) return [made];
         const out = e.p.filter((p) => p.k !== "drop").flatMap((p) => this.texts(p, depth + 1));
         return out.length > 0 ? out.slice(0, 8) : hole();
       }
@@ -1106,6 +1122,8 @@ class Flow {
       const glue = this.lang === "py" ? receiver : e.a[0];
       const items = list && this.listItems(list);
       const between = glue ? this.constant(glue) : ",";
+      // `new Array(3).join("a")` is `aa`.
+      if (this.lang === "js" && list?.k === "call" && list.a.length === 1 && list.a[0].k === "num" && this.canon(list.f) === "Array" && between !== undefined && list.a[0].v <= 1000) return [between.repeat(Math.max(0, list.a[0].v - 1))];
       return items && between !== undefined ? this.combine(items, between, depth) : undefined;
     }
     if (e.took !== undefined && receiver) {
@@ -1140,8 +1158,139 @@ class Flow {
       const raw = this.constant(receiver);
       return raw === undefined ? undefined : [[...raw].reverse().join("")];
     }
+    if (c === "String.raw" && e.a[0]) return this.texts(e.a[0], depth + 1);
+    if (method === "reduce" && receiver) {
+      // `["cu", "rl"].reduce((a, b) => a + b)`
+      const [fn] = this.localFunctions(e.a[0] ?? NOTHING);
+      const sum = fn && this.out(fn)[0]?.v;
+      const [a, b] = fn?.paramBindings ?? [];
+      const items = sum?.k === "cat" && sum.p.length === 2 && a && b && sum.p[0].k === "name" && sum.p[1].k === "name" ? this.listItems(receiver) : undefined;
+      if (items && sum?.k === "cat" && (sum.p[0] as NameExpr).b === a && (sum.p[1] as NameExpr).b === b) return this.combine(e.a[1] ? [e.a[1], ...items] : items, "", depth);
+    }
+    const made = this.madeText(e, c, method, depth);
+    if (made !== undefined) return [made.slice(0, MAX_TEXT)];
     if (PASSES_TEXT.has(method)) return this.texts(receiver ?? e.a[0] ?? e, depth + 1);
-    return undefined;
+    // `exec(decode("..."))`, where a function of this file puts the text together.
+    const [fn, ...others] = this.localFunctions(e.f);
+    if (!fn || others.length > 0) return undefined;
+    const [out, ...also] = this.out(fn);
+    if (!out || out.turn || also.length > 0) return undefined;
+    return this.texts(this.withGiven(out.v, this.givenBy(e, { fn, given: new Map(), before: [], named: [] }), new Map(), 0), depth + 1);
+  }
+
+  /** An expression of a function with what a call gives it, for its text alone. */
+  private withGiven(e: Expr, given: Map<Binding, Expr>, done: Map<Expr, Expr>, depth: number): Expr {
+    const before = done.get(e);
+    if (before) return before;
+    if (depth > 12 || this.stepsLeft-- < 0) return e;
+    done.set(e, e);
+    const into = (x: Expr) => this.withGiven(x, given, done, depth + 1);
+    const all = (list: Expr[]) => {
+      const now = list.slice(0, 200).map(into);
+      return now.every((x, i) => x === list[i]) ? list : [...now, ...list.slice(200)];
+    };
+    let is: Expr = e;
+    if (e.k === "name" && e.b) {
+      const own = given.get(e.b) ?? (e.b.param || e.b.global ? undefined : this.behind(e.b)[0]);
+      const filled = own && (given.has(e.b) ? own : into(own));
+      if (filled && (given.has(e.b) || filled !== own)) is = filled;
+    } else if (e.k === "cat" || e.k === "many") {
+      const p = all(e.p);
+      if (p !== e.p) is = { ...e, p };
+    } else if (e.k === "call") {
+      const f = e.f.k === "attr" ? into(e.f) : e.f;
+      const a = all(e.a);
+      if (f !== e.f || a !== e.a) is = { ...e, f, a };
+    } else if (e.k === "attr" || e.k === "index") {
+      const o = into(e.o);
+      if (o !== e.o) is = { ...e, o } as Expr;
+    }
+    done.set(e, is);
+    return is;
+  }
+
+  /** The text of an expression that can come out in one way only. */
+  private knownText(e: Expr, depth: number): string | undefined {
+    if (e.k === "num") return undefined;
+    const [text, ...more] = this.texts(e, depth + 1);
+    return more.length > 0 || text === undefined || text.includes(HOLE) || text.includes(RANDOM_HOLE) ? undefined : text;
+  }
+
+  /** `text[1:3]`, `text[::2]` and `text * 3` in Python. */
+  private partOf(e: Extract<Expr, { k: "many" }>, depth: number): string | undefined {
+    if (e.times && e.p.length === 2) {
+      const [text, count] = e.p[0].k === "num" ? [e.p[1], e.p[0]] : e.p;
+      const times = this.constant(count);
+      if (times === undefined || !/^-?\d{1,5}$/.test(times)) return undefined;
+      return Number(times) <= 0 ? "" : this.knownText(text, depth)?.slice(0, MAX_TEXT).repeat(Number(times) > 1000 ? 1 : Number(times));
+    }
+    if (!e.cut && !e.step) return undefined;
+    const [from, to] = e.cut ?? [0, null];
+    if (to !== null && to <= from && to >= 0 === from >= 0) return "";
+    const text = this.knownText(e.p[e.p.length - 1], depth);
+    if (text === undefined) return undefined;
+    return e.step ? [...text].filter((_, i) => i % (e.step as number) === 0).join("") : text.slice(from, to ?? undefined);
+  }
+
+  /** What `"xsh".slice(1)` and the like come to. Some say nothing at all, whatever they are asked for. */
+  private madeText(e: CallExpr, c: string, method: string, depth: number): string | undefined {
+    if (/^(String|str)$/.test(c) && e.a.length === 0) return "";
+    const codes = (this.lang === "py" ? /^(bytes|bytearray)$/ : /^((Buffer|buffer\.Buffer)\.from|Uint8Array\.(from|of))$/).test(c) && e.a[0] ? (this.listItems(e.a[0]) ?? e.a) : undefined;
+    if (codes) return codes.length > 0 && codes.every((n) => n.k === "num" && n.v >= 0 && n.v < 128) ? String.fromCharCode(...codes.slice(0, 50_000).map((n) => (n as { v: number }).v)) : undefined;
+    if (this.lang === "py" && c === "codecs.decode" && e.a[1] && /^rot_?13$/.test(this.constant(e.a[1]) ?? "")) return this.knownText(e.a[0], depth)?.replace(/[a-z]/gi, (x) => String.fromCharCode(x.charCodeAt(0) + (/[a-m]/i.test(x) ? 13 : -13)));
+    const on = e.f.k === "attr" ? e.f.o : undefined;
+    if (!on || e.a.length > 2 || !(this.lang === "js" ? JS_TEXT : PY_TEXT).test(method)) return undefined;
+    const given = e.a.map((a) => (a.k === "num" ? a.v : this.constant(a)));
+    if (given.some((x) => x === undefined)) return undefined;
+    const [a, b] = given as (string | number)[];
+    const [from, to] = [Number(a ?? 0), b === undefined ? undefined : Number(b)];
+    if (this.lang === "js") {
+      if (/^(slice|substring)$/.test(method) && a !== undefined && from === to) return "";
+      if ((method === "substr" && to === 0) || (method === "repeat" && a !== undefined && from === 0)) return "";
+    }
+    const text = this.knownText(on, depth);
+    if (text === undefined) return undefined;
+    switch (method) {
+      case "slice":
+        return text.slice(from, to);
+      case "substring":
+        return text.substring(from, to);
+      case "substr":
+        return text.slice(from, to === undefined ? undefined : (from < 0 ? Math.max(0, text.length + from) : from) + to);
+      case "charAt":
+        return text.charAt(from);
+      case "at":
+        return text.at(from);
+      case "repeat":
+        return from >= 0 && from <= 1000 ? text.slice(0, MAX_TEXT).repeat(from) : undefined;
+      case "padStart":
+        return text.padStart(Math.min(from, 1000), b === undefined ? " " : String(b));
+      case "padEnd":
+        return text.padEnd(Math.min(from, 1000), b === undefined ? " " : String(b));
+      case "toUpperCase":
+      case "toLocaleUpperCase":
+      case "upper":
+        return text.toUpperCase();
+      case "toLowerCase":
+      case "toLocaleLowerCase":
+      case "lower":
+      case "casefold":
+        return text.toLowerCase();
+      case "swapcase":
+        return text.replace(/[a-z]/gi, (x) => (x === x.toLowerCase() ? x.toUpperCase() : x.toLowerCase()));
+      case "removeprefix":
+        return text.startsWith(String(a)) ? text.slice(String(a).length) : text;
+      case "removesuffix":
+        return a !== "" && text.endsWith(String(a)) ? text.slice(0, -String(a).length) : text;
+      default: {
+        // `strip("x")` takes off all letters that it is given.
+        const off = (x: string) => (a === undefined ? /\s/.test(x) : String(a).includes(x));
+        let [start, end] = [0, text.length];
+        if (!/^(rstrip|trimEnd|trimRight)$/.test(method)) while (start < end && off(text[start])) start++;
+        if (!/^(lstrip|trimStart|trimLeft)$/.test(method)) while (end > start && off(text[end - 1])) end--;
+        return text.slice(start, end);
+      }
+    }
   }
 
   private listItems(e: Expr, depth = 0): Expr[] | undefined {
@@ -1159,11 +1308,70 @@ class Flow {
       const inner = this.listItems(e.f.o, depth + 1);
       return inner && [...inner].reverse();
     }
+    if (this.lang === "py" && e.k === "call" && e.f.k === "attr" && e.f.p === "split" && e.a.length === 0 && !e.kw?.length) {
+      const text = this.constant(e.f.o);
+      return text?.trim().split(/\s+/, 5000).map((v) => ({ k: "str", v, at: e.at }));
+    }
+    if (e.k === "call" || (e.k === "many" && this.lang === "py")) {
+      const made = this.itemsMade(e, depth);
+      if (made) return made;
+    }
     if (e.k === "call" && e.f.k === "attr" && e.f.p === "split" && e.a[0]) {
       const by = this.constant(e.a[0]);
       const text = by === undefined ? undefined : this.constant(e.f.o);
       if (by === undefined || text === undefined) return undefined;
       return (by === "" ? [...text.slice(0, 5000)] : text.split(by, 5000)).map((v) => ({ k: "str", v, at: e.at }));
+    }
+    return undefined;
+  }
+
+  /** The items of `list.map((x) => ...)`, `list.filter(Boolean)`, `map(chr, list)`, `reversed("hs")` and `(f(x) for x in list)`. */
+  private itemsMade(e: CallExpr | Extract<Expr, { k: "many" }>, depth: number): Expr[] | undefined {
+    const known = this.madeItems.get(e);
+    if (known !== undefined) return known ?? undefined;
+    this.madeItems.set(e, null);
+    const items = this.itemsOfMade(e, depth);
+    this.madeItems.set(e, items ?? null);
+    return items;
+  }
+  private readonly madeItems = new Map<Expr, Expr[] | null>();
+
+  private itemsOfMade(e: CallExpr | Extract<Expr, { k: "many" }>, depth: number): Expr[] | undefined {
+    const letters = (x: Expr): Expr[] | undefined => {
+      const list = this.listItems(x, depth + 1);
+      if (list || this.lang === "js") return list;
+      const text = this.constant(x);
+      return text === undefined ? undefined : [...text.slice(0, 5000)].map((v) => ({ k: "str", v, at: x.at }));
+    };
+    const each = (of: Expr, f: (x: Expr) => Expr): Expr[] | undefined => {
+      const list = letters(of);
+      return list && list.length <= 5000 && !this.tooLong(list.length) ? list.map(f) : undefined;
+    };
+    if (e.k === "many") {
+      const [loop, value, ...more] = e.p;
+      const over = loop?.k === "drop" && loop.p.length === 1 ? loop.p[0] : undefined;
+      if (e.list || more.length > 0 || !value || over?.k !== "each" || over.t.k !== "name" || !over.t.b) return undefined;
+      const b = over.t.b;
+      return each(over.v, (x) => this.put(value, b, x, 0));
+    }
+    const method = e.f.k === "attr" ? e.f.p : "";
+    const c = this.lang === "py" ? this.canon(e.f) : undefined;
+    if (c === "reversed" && e.a[0]) return letters(e.a[0])?.slice().reverse();
+    if (/^(list|tuple)$/.test(c ?? "") && e.a.length === 1) return letters(e.a[0]);
+    const [of, f] = this.lang === "js" && method === "map" && e.f.k === "attr" ? [e.f.o, e.a[0]] : c === "map" && e.a.length === 2 ? [e.a[1], e.a[0]] : [];
+    if (of && f) {
+      const [fn, ...others] = this.localFunctions(f);
+      if (fn) {
+        const b = fn.paramBindings?.[0];
+        const [out, ...also] = this.out(fn);
+        return b && out && !out.turn && others.length + also.length === 0 ? each(of, (x) => this.filledDeep(out.v, new Map([[b, x]]), 0)) : undefined;
+      }
+      return /^(String\.from(CharCode|CodePoint)|String|str|chr)$/.test(this.canon(f) ?? "") ? each(of, (x) => ({ k: "call", f, a: [x], at: e.at })) : undefined;
+    }
+    if (this.lang === "js" && method === "filter" && e.f.k === "attr" && e.a[0] && this.canon(e.a[0]) === "Boolean") {
+      const list = letters(e.f.o);
+      const known = list?.map((x) => this.constant(x));
+      return known?.every((x) => x !== undefined) ? list?.filter((_, i) => known[i] !== "") : undefined;
     }
     return undefined;
   }
@@ -1595,7 +1803,7 @@ class Flow {
       const kw = (name: string) => e.kw?.find(([key]) => key === name)?.[1];
       if (/(^|\.)(Thread|Process)$/.test(c)) [f, a] = [kw("target") ?? e.a[1], this.argsIn(kw("args") ?? e.a[3])];
       else if (/(^|\.)Timer$/.test(c)) [f, a] = [e.a[1] ?? kw("function"), this.argsIn(e.a[2] ?? kw("args"))];
-      else if (method === "submit" || method === "start_new_thread" || method === "to_thread") [f, a] = [e.a[0], method === "start_new_thread" ? this.argsIn(e.a[1]) : e.a.slice(1)];
+      else if (method === "submit" || method === "start_nowthread" || method === "to_thread") [f, a] = [e.a[0], method === "start_nowthread" ? this.argsIn(e.a[1]) : e.a.slice(1)];
       else if (method === "run_in_executor") [f, a] = [e.a[1], e.a.slice(2)];
       else if (method === "register" && c === "atexit.register") [f, a] = [e.a[0], e.a.slice(1)];
     } else if (/^(setTimeout|setInterval)$/.test(c)) [f, a] = [e.a[0], e.a.slice(2)];
@@ -1629,7 +1837,7 @@ class Flow {
       return this.call(direct);
     }
     const c = this.canon(e.f) ?? "";
-    const method = e.f.k === "attr" ? e.f.p : e.f.k === "name" ? e.f.v : e.f.k === "index" ? (this.constant(e.f.i) ?? "") : "";
+    const method = e.f.k === "attr" ? e.f.p : e.f.k === "name" ? e.f.v : e.f.k === "index" ? (this.naming(e.f.i) ?? "") : "";
     const receiver = e.f.k === "attr" || e.f.k === "index" ? e.f.o : undefined;
     let on = 0;
     if (receiver) {
@@ -1831,7 +2039,7 @@ class Flow {
     const [command] = e.a;
     const signs = new Map<string, ShellSign>();
     // A parameter that is handed on was given its command somewhere else.
-    if (!this.commandOf(command, 0)) for (const t of [...this.commandForms(e), ...this.textsByTurn(e)]) for (const s of this.shellSigns(t.replace(ANY_HOLE, "X"))) signs.set(s.kind, s);
+    if (!this.commandOf(command, 0)) for (const t of [...this.commandForms(e), ...this.textsByTurn(e)]) for (const s of this.signsOf(t)) signs.set(s.kind, s);
     const runs = files && this.runsFetched(e);
     if (runs || signs.size > 0) this.emit({ kind: "exec", at: command.at, sink: "a command", mask: runs ? L.DROPPED : 0, signs: [...signs.values()], steered: false, encoded: false, shell: true });
   }
@@ -2325,6 +2533,14 @@ class Flow {
 
   /** Every pass over the file comes past the same commands. */
   private readonly shellSigns = once(readShell);
+
+  /** Something unknown stands for one word. In the middle of a word, as in `"ba" + x() + "sh"`, it may as well be nothing. */
+  private signsOf(text: string): ShellSign[] {
+    const signs = this.shellSigns(text.replace(ANY_HOLE, "X"));
+    const without = text.replace(HOLE_BEFORE_LETTER, "");
+    if (without === text || signs.some((s) => s.kind === "pipe-to-shell")) return signs;
+    return [...signs, ...this.shellSigns(without.replace(ANY_HOLE, "X")).filter((s) => /^(pipe-to-shell|encoded-command|reverse-shell)$/.test(s.kind))];
+  }
   private readonly filesIn = once(filesIn);
 
   /** Whether a command only looks at files. `cmd` can stand for several commands, and then all of them have to. */
@@ -2338,7 +2554,7 @@ class Flow {
   private execSink(e: CallExpr, c: string, every: number, masks: number[]): void {
     const texts = [...this.commandTexts(e), ...this.textsByTurn(e)];
     const signs = new Map<string, ShellSign>();
-    for (const t of texts) for (const s of this.shellSigns(t.replaceAll(HOLE, "X").replaceAll(RANDOM_HOLE, "X"))) signs.set(s.kind, s);
+    for (const t of texts) for (const s of this.signsOf(t)) signs.set(s.kind, s);
     // Whoever controls the first word of a command controls the command.
     const steered = texts.some((t) => t.startsWith(HOLE) || /^\s*(\S*\/)?((ba|z|da)?sh|cmd|powershell)(\.exe)?\s+(-c|\/c|-Command)\s+\u0001/i.test(t));
     if (steered) this.takesCommands = true;
@@ -4137,14 +4353,18 @@ class Flow {
     (e as Marked).built = { of: e, is: undefined };
     const [fn, ...others] = this.localFunctions(e.f);
     if (!fn || others.length > 0) return undefined;
-    let out = this.handsOut.get(fn);
-    if (!out) this.handsOut.set(fn, (out = handedOut(fn)));
+    const out = this.out(fn);
     if (out.length === 0 || (out.length > 1 && !out[0].turn)) return undefined;
     const given = this.givenBy(e, { fn, given: new Map(), before: [], named: [] });
     const items = out.map((x) => this.filledDeep(x.v, given, 0));
     const is: Expr = out[0].turn ? { k: "many", list: true, p: items, spread: out.flatMap((x, i) => (x.turn === "all" ? [i] : [])), at: e.at } : items[0];
     (e as Marked).built = { of: e, is };
     return is;
+  }
+  private out(fn: FuncExpr): Extract<Expr, { k: "ret" }>[] {
+    let out = this.handsOut.get(fn);
+    if (!out) this.handsOut.set(fn, (out = handedOut(fn)));
+    return out;
   }
   private readonly handsOut = new Map<FuncExpr, Extract<Expr, { k: "ret" }>[]>();
 
@@ -4893,6 +5113,9 @@ function standsAlone(path: string, text: string): boolean {
 
 /** Everything that stands for a value that is not known. */
 const ANY_HOLE = /[\u0001\u0002\ue000-\ue0c8]/g;
+const HOLE_IN_WORD = /(?<=\w)[\u0001\u0002]+(?=\w)/g;
+const TELLING_NAMES = /^(node:)?child_process$|^(eval|Function|exec|execSync|execFile|execFileSync|spawn|spawnSync|system|popen|subprocess|Popen|run|check_output|check_call|env|environ)$/;
+const HOLE_BEFORE_LETTER = /[\u0001\u0002\ue000-\ue0c8]+(?=[a-z])/gi;
 /** No function has this many parameters. */
 const ITEM = 1000;
 

@@ -18,9 +18,10 @@ export type Expr =
   | { k: "obj"; p: [string | null, Expr, Expr?][]; bases?: Expr[]; at: number }
   /**
    * Any of these values: lists, conditionals, `||`. `xor` marks `a ^ b`. `spread` has the places of `...a` in a list.
-   * `cut` marks a part of one list, `a[1:]`, with where it starts and ends.
+   * `cut` marks a part of one list, `a[1:]`, with where it starts and ends, and `step` one that takes every second or third item.
+   * `times` marks `"ab" * 3`.
    */
-  | { k: "many"; p: Expr[]; list?: boolean; xor?: boolean; spread?: number[]; cut?: [number, number | null]; at: number }
+  | { k: "many"; p: Expr[]; list?: boolean; xor?: boolean; times?: boolean; spread?: number[]; cut?: [number, number | null]; step?: number; at: number }
   /** Evaluated, but the result says nothing about the operands (`!x`, `a === b`). `re` holds the source of a regular expression. */
   | { k: "drop"; p: Expr[]; re?: string; at: number }
   | FuncExpr

@@ -469,6 +469,7 @@ class Lowering {
       return this.expr(node.expression);
     }
     if (ts.isYieldExpression(node)) return node.expression ? { k: "ret", v: this.expr(node.expression), yields: true, turn: node.asteriskToken ? "all" : "one", at } : NOTHING;
+    if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(node.operand)) return { k: "num", v: -Number(node.operand.text), at };
     if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) return { k: "drop", p: [this.expr(node.operand)], at };
     if (ts.isTypeOfExpression(node) || ts.isVoidExpression(node) || ts.isDeleteExpression(node)) {
       return { k: "drop", p: [this.expr(node.expression)], at };
