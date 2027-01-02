@@ -1589,6 +1589,7 @@ class Flow {
 
     if (e.again && (this.parts.size > 0 || this.asked.size > 0)) this.noteTaken(e);
     const local = this.localFunctions(e.f);
+    if (local.length === 0 && this.parts.size > 0 && (e.isNew || this.lang === "py")) this.noteMaking(e);
     this.sinks(e, c, method, on, masks, every);
     this.fillCall(e);
     this.fillLater(e, c, method, on, every);
@@ -1755,7 +1756,7 @@ class Flow {
     const [command] = e.a;
     const signs = new Map<string, ShellSign>();
     // A parameter that is handed on was given its command somewhere else.
-    if (!this.commandOf(command, 0)) for (const t of this.commandForms(e)) for (const s of this.shellSigns(t.replace(ANY_HOLE, "X"))) signs.set(s.kind, s);
+    if (!this.commandOf(command, 0)) for (const t of [...this.commandForms(e), ...this.textsByTurn(e)]) for (const s of this.shellSigns(t.replace(ANY_HOLE, "X"))) signs.set(s.kind, s);
     const runs = files && this.runsFetched(e);
     if (runs || signs.size > 0) this.emit({ kind: "exec", at: command.at, sink: "a command", mask: runs ? L.DROPPED : 0, signs: [...signs.values()], steered: false, encoded: false, shell: true });
   }
@@ -2259,7 +2260,7 @@ class Flow {
   }
 
   private execSink(e: CallExpr, c: string, every: number, masks: number[]): void {
-    const texts = this.commandTexts(e);
+    const texts = [...this.commandTexts(e), ...this.textsByTurn(e)];
     const signs = new Map<string, ShellSign>();
     for (const t of texts) for (const s of this.shellSigns(t.replaceAll(HOLE, "X").replaceAll(RANDOM_HOLE, "X"))) signs.set(s.kind, s);
     // Whoever controls the first word of a command controls the command.
@@ -2295,6 +2296,33 @@ class Flow {
     this.nestedCode(e, texts);
     const uploads = texts.some((t) => /\b(curl|wget|nc|ncat|nslookup|dig|Invoke-WebRequest|iwr)\b/i.test(t));
     if (uploads) this.send(e.at, c, carried, texts, e.a);
+  }
+
+  /**
+   * The commands that come out of a loop or out of the calls of a function, where they are kept in something else:
+   * `for (const [name, command] of Object.entries(steps)) run(command)`, and `run({ command })` around `exec(options.command)`.
+   */
+  private textsByTurn(e: CallExpr, depth = 0): string[] {
+    const at = e.a[0] ? undefined : e.kw?.findIndex(([key]) => key === "args");
+    const first = e.a[0] ?? (at !== undefined && at >= 0 ? e.kw?.[at][1] : undefined);
+    if (!first || depth > 3 || first.k === "str" || (depth === 0 && this.commandOf(first, 0))) return [];
+    const words = [first, ...(e.a[1] && e.a[1].k !== "obj" ? [e.a[1]] : [])].map((x) => this.seenThrough(x));
+    const b = words.flatMap((x) => this.loopsIn(x))[0] ?? words.flatMap((x) => [...this.partsOf(x, new Set())]).find((x) => x.param);
+    if (!b) return [];
+    if (!b.loop && !this.parts.has(b)) {
+      this.parts.add(b);
+      this.changed = true;
+    }
+    const turns = b.loop ? (this.itemsOf(b.loop) ?? []).map((x) => new Map([[b, x]])) : [...(this.calls.get(b)?.values() ?? [])];
+    const out = new Set<string>();
+    for (const given of turns.slice(0, 1000)) {
+      if (given.get(b) === OPEN || this.tooLong()) continue;
+      const fill = (x: Expr): Expr => (x.k === "obj" ? x : [...given].reduce((y, [p, v]) => this.put(y, p, v, 0), this.seenThrough(x)));
+      const call: CallExpr = { ...e, a: e.a.map((x, i) => (i < 2 ? fill(x) : x)), ...(at !== undefined ? { kw: e.kw?.map(([key, v], i): [string | null, Expr] => [key, i === at ? fill(v) : v]) } : {}) };
+      if (this.reporting) for (const t of this.commandTexts(call)) if (!t.startsWith(HOLE)) out.add(t);
+      for (const t of this.textsByTurn(call, depth + 1)) out.add(t);
+    }
+    return [...out];
   }
 
   /** The shell or interpreter that a command starts without a script of its own, so that it runs what comes in on standard input. */
@@ -2454,6 +2482,7 @@ class Flow {
         if (at > 0 && items[at + 1]) this.keep(items[at + 1], L.REMOTE);
       }
       this.savesByCommand(e);
+      if (!this.reporting) this.textsByTurn(e);
       for (const t of this.commandTexts(e)) {
         const words = t.split(/[\s"';|&]+/);
         if (/^(cp|mv|tar|zip|7z|rar)$/.test(words[0]) && words.some((w) => credentialKind(w) !== undefined)) for (const w of words.slice(1)) if (/[./]/.test(w) && !w.startsWith("-")) this.storeAt(w, L.CRED_PATH);
@@ -2603,7 +2632,7 @@ class Flow {
     const given = new Map<Binding, Expr>();
     fn.paramBindings?.forEach((b, i) => {
       // `(...a) => go(...a)` hands on the list as it is.
-      const x = b.rest && call.a[i] && !(call.spread && i === 0) ? this.gathered(call, i) : (call.a[i] ?? call.kw?.find(([key]) => key === b.id)?.[1]);
+      const x = i === fn.options ? this.optionsOf(call, fn) : b.rest && call.a[i] && !(call.spread && i === 0) ? this.gathered(call, i) : (call.a[i] ?? call.kw?.find(([key]) => key === b.id)?.[1]);
       if (x) given.set(b, x);
     });
     for (const b of wanted) {
@@ -2615,6 +2644,23 @@ class Flow {
       }
     }
   }
+
+  /** `new Step("make")` calls the constructor of `Step`. */
+  private noteMaking(e: CallExpr): void {
+    const maker = this.classOf(e.f)?.p.find(([key]) => key === "constructor" || key === "__init__")?.[1];
+    if (maker?.k === "func") this.noteCall(e, maker);
+  }
+
+  /** What `**options` of a function is in a call. */
+  private optionsOf(call: CallExpr, fn: FuncExpr): Expr {
+    let options = this.optionsGiven.get(call);
+    if (!options) {
+      const taken = new Set(fn.paramBindings?.map((b) => b.id));
+      this.optionsGiven.set(call, (options = { k: "obj", p: (call.kw ?? []).filter(([key]) => key === null || !taken.has(key)), at: call.at }));
+    }
+    return options;
+  }
+  private readonly optionsGiven = new Map<CallExpr, Expr>();
 
   /** The calls that a function makes of each of its parameters. */
   private readonly callsOf = new Map<Binding, Set<CallExpr>>();
