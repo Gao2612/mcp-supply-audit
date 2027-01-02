@@ -4,18 +4,28 @@
  * The sources are only ever parsed: nothing here compiles, imports or runs them.
  */
 export const PYTHON_LOWERING = String.raw`
-import ast, json, re, sys, warnings
+import ast, gc, json, re, sys, warnings
+# Syntax trees have no circles, and looking for some takes time.
+gc.disable()
 warnings.simplefilter("ignore")
 sys.setrecursionlimit(6000)
 
 NOTHING = {"k": "drop", "p": [], "at": 0}
+# Where a statement keeps the statements in it.
+STATEMENTS = ("body", "orelse", "finalbody", "handlers", "cases")
 ESCAPE = re.compile(rb"\\(?:x[2-7][0-9a-fA-F]|u00[2-7][0-9a-fA-F]|N\{|0?[4-7][0-7]|1[0-7][0-7])")
 
 class Lower:
     def __init__(self, src):
         self.starts = [0]
         self.lines = src.split("\n")
-        for line in self.lines:
+        # Lines in which the places that Python gives are not those of JavaScript.
+        self.wide = set()
+        for i, line in enumerate(self.lines):
+            if line.isascii():
+                self.starts.append(self.starts[-1] + len(line) + 1)
+                continue
+            self.wide.add(i + 1)
             self.starts.append(self.starts[-1] + len(line.encode("utf-16-le", "surrogatepass")) // 2 + 1)
         self.frames = []
         # Loops around the current place, for each function around it.
@@ -26,8 +36,8 @@ class Lower:
     def at(self, node):
         line = getattr(node, "lineno", 1)
         col = getattr(node, "col_offset", 0)
-        text = self.lines[line - 1] if line <= len(self.lines) else ""
-        if not text.isascii():
+        if line in self.wide:
+            text = self.lines[line - 1]
             col = len(text.encode("utf-8", "surrogatepass")[:col].decode("utf-8", "ignore").encode("utf-16-le", "surrogatepass")) // 2
         return self.starts[line - 1] + col
 
@@ -43,8 +53,9 @@ class Lower:
             n = stack.pop()
             if isinstance(n, (ast.Global, ast.Nonlocal)):
                 outer.update(n.names)
-            if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-                stack.extend(ast.iter_child_nodes(n))
+            elif not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for part in STATEMENTS:
+                    stack.extend(getattr(n, part, ()))
         self.frames.append(({}, outer))
         self.loops.append(0)
         params, defaults = [], []
@@ -413,7 +424,7 @@ for line in sys.stdin:
         if lower.disguised:
             ir["disguised"] = lower.disguised
         out = {"id": job["id"], "ir": ir}
-        text = json.dumps(out)
+        text = json.dumps(out, separators=(",", ":"))
     except (SyntaxError, ValueError, LookupError, RecursionError, MemoryError) as err:
         text = json.dumps({"id": job["id"], "error": type(err).__name__})
     sys.stdout.write(text + "\n")
