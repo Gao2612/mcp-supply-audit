@@ -298,6 +298,8 @@ const SETTLE_MS = 45_000;
 const TEXT_STEPS = 20_000;
 /** Steps for putting the commands of a file together from their parts, and values in one list made that way. */
 const MAX_BUILT = 2_000_000;
+/** Steps that a look into a value may take before they count for the file. */
+const MAX_LOOK = 500;
 const MAX_ITEMS = 5_000;
 /** Files over this length are usually many libraries in one. */
 export const BUNDLE_SIZE = 300_000;
@@ -988,7 +990,11 @@ class Flow {
   private texts(e: Expr, depth = 0): string[] {
     // Values can be defined in a circle, and a question about one text can lead to another.
     if (this.nested > 40) return [HOLE];
-    if (this.nested === 0) this.stepsLeft = TEXT_STEPS;
+    if (this.nested === 0) {
+      const cut = this.cutShort.get(e);
+      this.stepsLeft = cut ? 0 : TEXT_STEPS;
+      if (cut) return cut;
+    }
     // Every name can stand for several texts, so a few lines can be written to have millions of them.
     if (--this.stepsLeft < 0) return [HOLE];
     if (++this.allSteps > 30_000_000) {
@@ -997,11 +1003,15 @@ class Flow {
     }
     this.nested++;
     try {
-      return this.textsOf(e, depth);
+      const found = this.textsOf(e, depth);
+      // Asking again would take as long, and end as early.
+      if (this.nested === 1 && this.stepsLeft < 0) this.cutShort.set(e, found);
+      return found;
     } finally {
       this.nested--;
     }
   }
+  private readonly cutShort = new Map<Expr, string[]>();
   private nested = 0;
   private stepsLeft = 0;
   private allSteps = 0;
@@ -2968,6 +2978,23 @@ class Flow {
     return true;
   }
 
+  /** Looks that are being taken right now, one inside the other, and the steps of the outermost one. */
+  private looking = 0;
+  private looked = 0;
+
+  /** Goes into a value and what it is made of. Most are done in a few steps; only those that are not count towards the limit of the file. */
+  private look<T>(into: () => T): T {
+    if (this.looking === 0) this.looked = 0;
+    this.looking += 1;
+    const found = into();
+    this.looking -= 1;
+    return found;
+  }
+
+  private lookedEnough(): boolean {
+    return (this.looked += 1) > MAX_LOOK && this.tooLong();
+  }
+
   private takesRest(e: Expr, depth: number): boolean {
     if (depth > 8 || this.tooLong()) return false;
     if (e.k === "name") return e.b?.rest === true || (e.b?.values.length === 1 && !e.b.global && this.takesRest(e.b.values[0], depth + 1));
@@ -3874,26 +3901,30 @@ class Flow {
   }
 
   /** A path with such members in their place. */
-  private seenThrough(e: Expr, depth = 0): Expr {
-    if (depth > 8) return e;
+  private seenThrough(e: Expr): Expr {
+    return e.k === "str" ? e : this.look(() => this.seenIn(e, 0));
+  }
+
+  private seenIn(e: Expr, depth: number): Expr {
+    if (depth > 8 || this.lookedEnough()) return e;
     if (e.k === "name") {
       const [own] = !e.b || e.b.param || e.b.loop ? [] : this.behind(e.b);
       if (!own) return e;
-      const value = this.seenThrough(own, depth + 1);
+      const value = this.seenIn(own, depth + 1);
       if (e.after) return value.k === "name" && value !== own ? { ...value, after: (value.after ?? 0) + e.after } : e;
       return value === own ? e : value;
     }
     const instead = e.k === "call" ? (this.takenBy(e) ?? this.asIndex(e)) : undefined;
-    if (instead) return this.seenThrough(instead, depth + 1);
+    if (instead) return this.seenIn(instead, depth + 1);
     if (e.k === "attr" || e.k === "index") {
       const own = this.memberOf(e);
-      if (own) return this.seenThrough(own, depth + 1);
-      const o = this.seenThrough(e.o, depth + 1);
+      if (own) return this.seenIn(own, depth + 1);
+      const o = this.seenIn(e.o, depth + 1);
       return o === e.o ? e : ({ ...e, o } as Expr);
     }
     if (e.k === "cat" || (e.k === "call" && (this.joinsPath(e) || this.reshaped(e)))) {
       const parts = e.k === "cat" ? e.p : e.a;
-      const p = parts.map((x) => this.seenThrough(x, depth + 1));
+      const p = parts.map((x) => this.seenIn(x, depth + 1));
       const same = p.every((x, i) => x === parts[i]);
       return same ? e : ((e.k === "cat" ? { ...e, p } : { ...e, a: p }) as Expr);
     }
@@ -4103,14 +4134,18 @@ class Flow {
     return out;
   }
 
-  private loopsIn(e: Expr, depth = 0): Binding[] {
-    if (depth > 8) return [];
-    if (e.k === "name") return e.b?.loop ? [e.b] : e.b ? this.behind(e.b).flatMap((v) => this.loopsIn(v, depth + 1)) : [];
-    if (e.k === "attr" || e.k === "index") return [...this.loopsIn(e.o, depth + 1), ...(e.k === "index" ? this.loopsIn(e.i, depth + 1) : [])];
-    if (e.k === "cat") return e.p.slice(0, 20).flatMap((p) => this.loopsIn(p, depth + 1));
+  private loopsIn(e: Expr): Binding[] {
+    return e.k === "str" ? [] : this.look(() => this.loopsWithin(e, 0));
+  }
+
+  private loopsWithin(e: Expr, depth: number): Binding[] {
+    if (depth > 8 || this.lookedEnough()) return [];
+    if (e.k === "name") return e.b?.loop ? [e.b] : e.b ? this.behind(e.b).flatMap((v) => this.loopsWithin(v, depth + 1)) : [];
+    if (e.k === "attr" || e.k === "index") return [...this.loopsWithin(e.o, depth + 1), ...(e.k === "index" ? this.loopsWithin(e.i, depth + 1) : [])];
+    if (e.k === "cat") return e.p.slice(0, 20).flatMap((p) => this.loopsWithin(p, depth + 1));
     if (e.k !== "call") return [];
     const taken = this.takenBy(e);
-    return taken ? this.loopsIn(taken, depth + 1) : e.a.slice(0, 20).flatMap((p) => this.loopsIn(p, depth + 1));
+    return taken ? this.loopsWithin(taken, depth + 1) : e.a.slice(0, 20).flatMap((p) => this.loopsWithin(p, depth + 1));
   }
 
   /** Fillings of a function that hands back the path of the file, and what each call got that way. */

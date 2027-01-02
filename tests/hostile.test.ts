@@ -333,6 +333,31 @@ test("commands put together from millions of parts are given up on, not waited f
   assert.ok(Date.now() - start < 40_000);
 });
 
+test("small files with millions of parts in a command or a path do not hold up the scan", async () => {
+  const layers = (n: number, glue: (parts: string[]) => string) => times(7, (i) => `const a${i + 2} = ${glue(Array(n).fill(`a${i + 1}`))};`);
+  const plus = (parts: string[]) => parts.join("+");
+  const template = (parts: string[]) => `\`${parts.map((p) => `\${${p}}`).join("")}\``;
+  const joined = (parts: string[]) => `require("path").join(${parts.join(",")})`;
+  const files: Record<string, string> = {};
+  for (const [name, n, glue] of [["plus", 100, plus], ["more", 150, plus], ["template", 100, template], ["join", 100, joined]] as const) {
+    const start = `${HEAD}const a1 = process.argv[2];${layers(n, glue)}`;
+    files[`${name}-command.js`] = `${start}cp.execSync(a8);`;
+    files[`${name}-path.js`] = `${start}require("fs").writeFileSync(a8, "x");`;
+    files[`${name}-both.js`] = `${start}require("fs").renameSync(a8, a8 + ".b"); for (const p of [a8]) cp.execSync(p);`;
+  }
+  const python = times(7, (i) => `    a${i + 2} = os.path.join(${Array(100).fill(`a${i + 1}`).join(",")})\n`);
+  const start = Date.now();
+  const [js1, py1] = await Promise.all([
+    scan(files),
+    scan({ "a.py": `import os\ndef run(a1):\n${python}    open(a8, "w").write("x")\n    os.system("sh " + a8)\nrun("/tmp/a")\n` }, { ecosystem: "pypi" })
+  ]);
+  const took = Date.now() - start;
+  // They say that they were not read to the end.
+  assert.deepEqual(js1.unread.map((u) => [u.file, u.reason]).sort(), Object.keys(files).sort().map((file) => [file, "timeout"]));
+  assert.deepEqual(py1.unread.map((u) => u.reason), ["timeout"]);
+  assert.ok(took < 30_000, `took ${took} ms`);
+});
+
 test("a command in many layers or from many callers is still read to the end", async () => {
   const start = Date.now();
   const layers = (from: string) => `${HEAD}function run(c) { const a1 = c + " ", a2 = a1 + "", a3 = "" + a2, a4 = a3 + a1.slice(0, 0); cp.execSync(a4); }\nrun("${from}");`;
