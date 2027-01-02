@@ -312,10 +312,13 @@ const EDITORS = /^(vi|vim|nvim|nano|pico|emacs|micro|code|subl|gedit|notepad)$/;
 /** Inputs and filters with which `ffmpeg` loads a library or a script. */
 const LOADS = /frei0r|ladspa|lv2|script|plugin|\.(avs|vpy|so|dll|dylib)\b|^-$|pipe:|\bfd:|\/dev\//i;
 /** `reads`: runs none of its files. `opens`: shows them in an editor. */
-export type Look = "reads" | "opens";
+/** `hands`: gives them as data to a script, which decides what becomes of them. */
+export type Look = "reads" | "opens" | "hands";
+/** Files that hold data. A program can still be made to run one, which is up to the script that gets it. */
+const DATA_FILE = /\.(json|jsonl|csv|tsv|txt|xml|ya?ml|toml|md|html?|pdf|png|jpe?g|gif|svg|webp|parquet|npy|mp[34]|wav|srt|vtt)$/i;
 
 /** What a program does with the files it is given, when that is known for certain. `isDownload` tells which arguments name a downloaded file. */
-export function lookOf(words: string[], isDownload: (word: string, i: number) => boolean): Look | undefined {
+export function lookOf(words: string[], isDownload: (word: string, i: number) => boolean, scripts?: Set<string>): Look | undefined {
   if (!/^((\/usr)?(\/local)?\/bin\/)?[\w.+-]+$/.test(words[0] ?? "")) return undefined;
   const program = programOf(words[0]);
   const rest = words.slice(1);
@@ -330,6 +333,16 @@ export function lookOf(words: string[], isDownload: (word: string, i: number) =>
   // Unpacking is another matter: what comes out can be run in more ways than can be ruled out.
   if (/^(tar|bsdtar)$/.test(program)) return /^-?[zjJv]*t[zjJvf]*$/.test(rest[0] ?? "") && rest.length === 2 ? "reads" : undefined;
   if (program === "unzip") return /^-[lt]$/.test(rest[0] ?? "") && rest.length === 2 ? "reads" : undefined;
+  if (scripts && /^(node|nodejs|python[\d.]*)$/.test(program)) {
+    // `python convert.py --in /tmp/rows.json`
+    const at = rest.findIndex((w) => !/^(-[uBEs]+|--no-warnings)$/.test(w));
+    const script = rest[at] ?? "";
+    if (!/^[^-].*\.([cm]?[jt]s|py)$/i.test(script) || /[\x01\x02\ue000-\ue0c8](?=[^/\\]*$)/.test(script) || isDownload(script, at + 1)) return undefined;
+    const given = rest.map((w, i) => ({ w, i })).filter(({ w, i }) => i > at && isDownload(w, i + 1));
+    if (given.length === 0 || !given.every(({ w }) => DATA_FILE.test(w))) return undefined;
+    scripts.add(script);
+    return "hands";
+  }
   return undefined;
 }
 
@@ -371,7 +384,7 @@ function keepsInGit(rest: string[]): boolean {
 }
 
 /** The same for a whole command line. */
-export function lookOfLine(command: string, isDownload: (word: string) => boolean): Look | undefined {
+export function lookOfLine(command: string, isDownload: (word: string) => boolean, scripts?: Set<string>): Look | undefined {
   // A part that is not known can hold a second command.
   if (/[`]|\$\(|[<>]\(|(^|[\s"'=])\x01(?=$|[\s"';&|])/.test(command) || command.length > MAX_COMMAND) return undefined;
   const all = steps(command);
@@ -379,11 +392,15 @@ export function lookOfLine(command: string, isDownload: (word: string) => boolea
   for (const { words, out } of all) {
     const fetches = /^(curl|wget)$/.test(programOf(words[0] ?? ""));
     if (out !== undefined && out !== "/dev/null" && !fetches) return undefined;
-    const look = lookOf(words, isDownload);
+    const look = lookOf(words, isDownload, scripts);
     if (look === undefined) return undefined;
-    if (look !== "reads") worst = look;
+    worst = worstLook([worst, look]);
   }
   return worst;
+}
+
+export function worstLook(looks: (Look | undefined)[]): Look {
+  return looks.includes("hands") ? "hands" : looks.includes("opens") ? "opens" : "reads";
 }
 
 // ---- The environment ------------------------------------------------------

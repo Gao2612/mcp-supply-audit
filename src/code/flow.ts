@@ -1,6 +1,6 @@
 import { Binding, CallExpr, Expr, FuncExpr, NameExpr, NOTHING, Target } from "./ir.js";
 import { credentialKind, HOSTED_CLIENT, isPublicIp, loginKind, MENTIONS_CREDENTIALS, SECRET_ENV, urlsIn } from "./places.js";
-import { FileUse, filesIn, FIRST_MARK, isGitHook, Look, lookOf, lookOfLine, MARKS, mayBeHook } from "./commands.js";
+import { FileUse, filesIn, FIRST_MARK, isGitHook, Look, lookOf, lookOfLine, worstLook, MARKS, mayBeHook } from "./commands.js";
 import { Names } from "./find.js";
 import { readShell, ShellSign } from "./shell.js";
 
@@ -56,7 +56,7 @@ const HANDLES = L.ENV | L.CONN | L.SOCKET | L.SHELL | L.LISTENS;
 export type FlowEvent =
   | { kind: "eval"; at: number; sink: string; mask: number }
   /** `steered`: the first word is not fixed. `shell`: a shell reads the text. `encoded`: the text is known, but only after decoding it. */
-  | { kind: "exec"; at: number; sink: string; mask: number; signs: ShellSign[]; steered: boolean; shell: boolean; encoded: boolean; /** All it does with a downloaded file. */ look?: Look; /** Functions of this file that must not be called from other files for that to hold. */ callers?: string[] }
+  | { kind: "exec"; at: number; sink: string; mask: number; signs: ShellSign[]; steered: boolean; shell: boolean; encoded: boolean; /** All it does with a downloaded file. */ look?: Look; /** The scripts that it hands such a file to. */ scripts?: string[]; /** Functions of this file that must not be called from other files for that to hold. */ callers?: string[] }
   /** `url` when the code is loaded from an address directly. */
   | { kind: "load"; at: number; mask: number; url?: string }
   /** Code handed to another interpreter, as in `python -c "..."`. */
@@ -2760,8 +2760,9 @@ class Flow {
     if (carried & (L.DROPPED | L.PLANTED) && this.onlyInspects(e, texts)) carried &= ~(L.DROPPED | L.PLANTED);
     // Only what main reported before can be explained away. A command that runs a fetched file does not only look at it.
     this.callers = new Set();
+    this.dataFor = new Set();
     const look = carried & L.DROPPED ? this.looksAt(e, c, texts) : undefined;
-    if (look) this.passOn(e);
+    if (look && look !== "hands") this.passOn(e);
     const runs = this.runsFetched(e) || this.readsFetched(e, texts);
     if (runs) carried |= L.DROPPED;
     this.opens.push({ at: e.at });
@@ -2774,7 +2775,7 @@ class Flow {
       steered,
       encoded: e.a[0] !== undefined && this.spelledBy(e.a[0], 0) === "encoded" && this.constant(e.a[0]) !== undefined,
       shell: this.usesShell(e, c, texts),
-      ...(look && !runs ? { look, ...(this.callers.size > 0 ? { callers: [...this.callers] } : {}) } : {})
+      ...(look && !runs ? { look, ...(this.callers.size > 0 ? { callers: [...this.callers] } : {}), ...(look === "hands" ? { scripts: [...this.dataFor] } : {}) } : {})
     });
     if (every & L.SOCKET) this.emit({ kind: "remote-shell", at: e.at });
     this.nestedCode(e, texts);
@@ -3693,7 +3694,7 @@ class Flow {
     if (!each && depth > 0 && this.openParts(e).length > 0) return undefined;
     if (each) {
       const looks = depth < 4 ? each.map((x) => this.looksAt(x, c, this.commandTexts(x), depth + 1)) : [undefined];
-      return looks.some((l) => l === undefined) ? undefined : (looks.find((l) => l !== "reads") ?? "reads");
+      return looks.some((l) => l === undefined) ? undefined : worstLook(looks);
     }
     const list = this.listItems(first) ?? (e.a[1] && this.listItems(e.a[1]) ? [first, ...(this.listItems(e.a[1]) as Expr[])] : undefined);
     const shell = this.usesShell(e, c, texts);
@@ -3701,9 +3702,14 @@ class Flow {
     if (list && !shell) {
       const lines = this.combine(list, "\u0003", 0).map((t) => t.split("\u0003"));
       const isDownload = (word: string, i: number) => (((list[i] as Marked | undefined)?.m ?? 0) & L.DROPPED) !== 0 || this.namedFiles([word]) !== 0;
-      looks = lines.map((words) => lookOf(this.isEditor(list[0], 0) ? ["vim", ...words.slice(1)] : words, isDownload));
+      // `subprocess.run([sys.executable, script, file])` and `fork(script, [file])`
+      const self = /^(sys\.executable|process\.(execPath|argv0))$/.test(this.canon(list[0]) ?? "") ? (this.lang === "py" ? "python" : "node") : undefined;
+      const forks = /(^|\.)fork$/.test(c);
+      looks = lines.map((words) =>
+        forks ? lookOf(["node", ...words], (w, i) => isDownload(w, i - 1), this.dataFor) : lookOf(this.isEditor(list[0], 0) ? ["vim", ...words.slice(1)] : self ? [self, ...words.slice(1)] : words, isDownload, this.dataFor)
+      );
     } else {
-      looks = texts.map((t) => lookOfLine(t, (word) => this.namedFiles([word]) !== 0));
+      looks = texts.map((t) => lookOfLine(t, (word) => this.namedFiles([word]) !== 0, this.dataFor));
     }
     if (looks.length === 0 || looks.some((l) => l === undefined)) return undefined;
     // The program can itself be what was downloaded.
@@ -3711,7 +3717,7 @@ class Flow {
     if (names.some((name) => this.programsStored.has(name))) return undefined;
     // `git commit` starts the hooks.
     if (texts.some((t) => /\bgit\b/.test(t)) && (this.programsStored.has("git") || [...this.stored.keys()].some(mayBeHook))) return undefined;
-    return looks.find((l) => l !== "reads") ?? "reads";
+    return worstLook(looks);
   }
 
   /** The parameters that a command is made of. */
@@ -3749,6 +3755,7 @@ class Flow {
 
   /** Names under which other files could make the calls that were just taken for all of them. */
   private callers = new Set<string>();
+  private dataFor = new Set<string>();
 
   private isPlainOption(key: string | null, v: Expr): boolean {
     const c = this.canon(v) ?? "";
