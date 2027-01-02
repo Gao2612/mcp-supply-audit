@@ -4327,6 +4327,10 @@ class Flow {
       for (const f of told) if (!known.has(f)) {
         const on = { ...f, to: this.seenThrough(to) };
         known.set(f, on);
+        // A file that is set aside, written and put back goes round in circles.
+        const places = this.placesOf.get(f.text) ?? [f];
+        if (places.some((p) => p.loops === on.loops && this.shape(p.to) === this.shape(on.to))) continue;
+        this.placesOf.set(f.text, [...places, on]);
         this.noteFilling(on);
       }
       if (told.length > 0 && !this.keptPlain.has(this.shape(from))) {
@@ -4375,6 +4379,8 @@ class Flow {
 
   private readonly turnsMoved = new Map<Expr, Filling[]>();
   private readonly movedOn = new Map<Expr, Map<Filling, Filling>>();
+  /** Where a text has been moved to so far. */
+  private readonly placesOf = new Map<Piece[], Filling[]>();
 
   private noteSaving(saving: { from?: Expr; to: Expr; mask: number }): void {
     if (this.partsOf(saving.to, this.partsOf(saving.from, new Set())).size === 0) return;
