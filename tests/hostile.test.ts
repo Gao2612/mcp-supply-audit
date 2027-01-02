@@ -535,6 +535,8 @@ test("commands in tables, maps and lists of hostile size are found in time", asy
     `const o0={${repeat(60, (i) => `k${i}:'x${i}',`)}};${repeat(6, (i) => `const o${i + 1}={${repeat(60, (j) => `k${j}:o${i},`)}};`)}cp.exec(o6[a][b][c][d][e][f][g])`,
     `const q=[];${repeat(50, () => `q.push(...q);q.push(q);q.unshift(...q);`)}cp.exec(q.join(''));cp.exec(q[0][0][0])`,
     `let q=['a'];${repeat(60, (i) => `const q${i}=${i ? `q${i - 1}` : "q"}.concat(${i ? `q${i - 1}` : "q"});`)}cp.exec(q59.join(''))`,
+    // A program that was compiled to JavaScript keeps its memory in such a table.
+    `const c=new Int32Array(9),b=new Int32Array(9);function f(a,d,e){${repeat(4000, (i) => `c[a+${i}>>2]=c[c[d+${i}>>2]>>2]|0;b[a+${i}>>2]=c[b[e>>2]+${i}>>2];`)}return c[a>>2]}cp.exec(c[f(1,2,3)]+b[f(3,2,1)])`,
     `const s='${"[".repeat(5000)}${"]".repeat(5000)}';cp.exec(JSON.parse(s)[0])`
   ];
   const start = Date.now();

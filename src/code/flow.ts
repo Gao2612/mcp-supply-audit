@@ -1317,11 +1317,23 @@ class Flow {
     // Many places take something out of the same long list.
     const known = values.length > 4 ? this.textsOfMany.get(values) : undefined;
     if (known) return known;
+    // A heap of numbers, as compiled programs have it, is thousands of values that are read from that same heap.
+    const within = values.length > 20 && this.longLists > 0;
+    if (within) {
+      let plain = this.plainOfMany.get(values);
+      if (!plain) this.plainOfMany.set(values, (plain = values.filter((x) => x.k === "str")));
+      return plain.length > 0 ? this.findTexts(plain, depth) : undefined;
+    }
+    if (values.length > 20) this.longLists++;
     const found = this.findTexts(values, depth);
+    if (values.length > 20) this.longLists--;
     if (found && values.length > 4 && depth < 8 && this.nested < 20 && this.stepsLeft > 0) this.textsOfMany.set(values, found);
     return found;
   }
   private readonly textsOfMany = new Map<Expr[], string[]>();
+  private readonly plainOfMany = new Map<Expr[], Expr[]>();
+  /** Long lists that are being read right now. */
+  private longLists = 0;
 
   private findTexts(values: Expr[], depth: number): string[] | undefined {
     const texts = new Set<string>();
