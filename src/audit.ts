@@ -439,11 +439,36 @@ class TreeAudit {
     }
     for (const a of asked) if (a.loaded && a.named) called.add(a.hit);
     for (const { hit, path, source } of held) {
-      const { look, callers: _, ...plain } = hit;
-      if (steered || called.has(hit)) this.report([plain], path, source);
+      const { look, callers: _, scripts, ...plain } = hit;
+      if (steered || called.has(hit) || (look === "hands" && !(scripts ?? []).every((s) => this.onlyReads(s)))) this.report([plain], path, source);
       else if (look === "opens") this.report([onlyShown(hit)], path, source);
     }
   }
+
+  /**
+   * Whether a script of this package, with all that it brings along from the package, has nothing that could run a file or write one.
+   * What it gets may still be read and sent on, which is reported where it happens.
+   */
+  private onlyReads(script: string): boolean {
+    const stemOf = (path: string) => path.replace(/(\/(index|__init__))?\.\w+$/, "").replace(/^.*\//, "");
+    this.stems ??= [...this.tree.files.keys()].filter((f) => JS.test(f) || PY.test(f)).reduce((all, f) => all.set(stemOf(f), [...(all.get(stemOf(f)) ?? []), f]), new Map<string, string[]>());
+    const named = script.replace(/^.*[\x01\x02\ue000-\ue0c8]/, "").replace(/^(\.{0,2}[/\\])+/, "").replaceAll("\\", "/");
+    const open = (this.stems.get(stemOf(named)) ?? []).filter((f) => f === named || f.endsWith(`/${named}`));
+    if (open.length === 0) return false;
+    const seen = new Set(open);
+    for (let f = open.pop(); f !== undefined; f = open.pop()) {
+      const text = this.text(f);
+      const flow = this.files.get(f)?.flow;
+      if (seen.size > 50 || RUNS_OR_WRITES.test(text) || PUTS_NAMES_TOGETHER.test(text) || this.unread.some((u) => u.path === f) || flow?.loadsByName || flow?.events.some((e) => /^(eval|exec|load|nested|disguised|remote-shell)$/.test(e.kind))) return false;
+      // A file of the package with a name that is brought in, wherever it lies.
+      for (const [line] of text.matchAll(/^.*\b(?:import|from|require)\b.*$/gm)) for (const [word] of line.matchAll(/[\w-]+/g)) for (const more of this.stems.get(word) ?? []) if (!seen.has(more)) {
+        seen.add(more);
+        open.push(more);
+      }
+    }
+    return true;
+  }
+  private stems?: Map<string, string[]>;
 
   private readonly held: { hit: Hit; path: string; source: string }[] = [];
 
@@ -459,6 +484,12 @@ class TreeAudit {
     }
   }
 }
+
+/** Words without which a script can neither run a file it is given nor write another one. */
+const RUNS_OR_WRITES = /\b(eval|exec\w*|Function|constructor|spawn\w*|fork|child_process|cluster|vm|Worker|runpy|subprocess|multiprocessing|system|popen\w*|pty|importlib|__\w*(import|builtins|getattribute|globals|dict)\w*__|builtins|globals|getattr|compile|pickle|cPickle|dill|cloudpickle|joblib|marshal|shelve|yaml|ctypes|dlopen|createRequire|_load|binding|(write|append|copy|rename|replace|link|symlink|move|create)\w*(File|Stream|Sync|_text|_bytes)\w*|shutil|promises|open\s*\([^)]*,|write|rename|pipe|save\w*|to_\w+|dump)\b|\b(require|import)\s*\(\s*(?!["'])/;
+
+/** Ways to come to one of those words without writing it down. */
+const PUTS_NAMES_TOGETHER = /\\[xuUN]|fromCharCode|fromCodePoint|\b(atob|Buffer|chr|bytes|bytearray|vars|locals|reverse|reversed|codecs|base64|binascii)\b|["'`]\s*\+\s*["'`]|\[::|\]\s*\(|[^\x00-\x7f]/;
 
 /** Code, and the files that decide what runs. */
 function matters(path: string): boolean {

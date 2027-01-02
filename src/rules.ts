@@ -33,12 +33,14 @@ export interface Hit {
   mayBeFine: string;
   /** All that this command does with the download. Whether that is harmless depends on the rest of the package. */
   look?: Look;
+  /** The scripts that get it as data. */
+  scripts?: string[];
   /** That holds unless another file calls one of these functions of this file. */
   callers?: string[];
 }
 
 /** The same hit for a file that is only shown in an editor. */
-export function onlyShown({ look: _, callers: __, ...hit }: Hit): Hit {
+export function onlyShown({ look: _, callers: __, scripts: ___, ...hit }: Hit): Hit {
   return {
     ...hit,
     level: "notice",
@@ -529,7 +531,7 @@ function execHits(e: Extract<FlowEvent, { kind: "exec" }>, flow: FlowResult, con
       message: `Saves a file from the network${bad ? ` (${bad})` : ""} and runs it${when ? `, ${when}` : ""}.`,
       why: "What runs is not in the package, so reviewing the package does not cover it.",
       mayBeFine: "Wrappers around native tools fetch their binary this way. Check the address and whether a checksum is verified.",
-      ...(e.look ? { look: e.look, ...(e.callers ? { callers: e.callers } : {}) } : {})
+      ...(e.look ? { look: e.look, ...(e.callers ? { callers: e.callers } : {}), ...(e.scripts ? { scripts: e.scripts } : {}) } : {})
     });
   }
   // A helper can be handed a downloaded file in one call and a command from the network in another.

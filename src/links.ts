@@ -29,6 +29,33 @@ export function targetOf(tree: PackageTree, from: string, file: LinkedFile, name
     return target === undefined ? undefined : { file: target, member: name.slice(best.length).replace(/^\./, "") };
   }
   const dots = /^\.*/.exec(name)?.[0].length ?? 0;
+  let places = pythonPlaces.get(tree.files);
+  if (!places) pythonPlaces.set(tree.files, (places = { roots: rootsOf(tree), found: new Map() }));
+  // Most names belong to other packages.
+  const first = /^[^.(]*/.exec(name)?.[0] ?? "";
+  if (dots === 0 && !first.includes("/") && !places.roots.has(first)) return undefined;
+  const near = dots > 0 ? dir : "";
+  let found = places.found.get(near);
+  if (!found) places.found.set(near, (found = new Map()));
+  if (!found.has(name)) found.set(name, pythonTarget(tree, dir, name, dots));
+  return found.get(name);
+}
+
+/** Where the names of Python lead to, for each package. The same ones come up thousands of times. */
+const pythonPlaces = new WeakMap<PackageTree["files"], { roots: Set<string>; found: Map<string, Map<string, Place | undefined>> }>();
+
+/** What can stand first in the name of a module of this package. */
+function rootsOf(tree: PackageTree): Set<string> {
+  const roots = new Set<string>();
+  for (const file of tree.files.keys()) {
+    const [first, second] = path.normalize(file).split("/", 2);
+    roots.add(first.replace(/\.py$/, ""));
+    if (first === "src" && second !== undefined) roots.add(second.replace(/\.py$/, ""));
+  }
+  return roots;
+}
+
+function pythonTarget(tree: PackageTree, dir: string, name: string, dots: number): Place | undefined {
   const plain = name.slice(dots);
   const called = plain.indexOf("(");
   const parts = (called < 0 ? plain : plain.slice(0, called)).split(".").filter((p) => p !== "");
@@ -51,7 +78,7 @@ type Place = { file: string; member: string };
 
 /** Answers where a name comes from and what it holds. The same few questions come up thousands of times. */
 class Exports {
-  private readonly targets = new Map<string, Place | undefined>();
+  private readonly targets = new Map<string, Map<string, Place | undefined>>();
   private readonly masks = new Map<string, number>();
 
   constructor(
@@ -60,9 +87,10 @@ class Exports {
   ) {}
 
   target(from: string, name: string): Place | undefined {
-    const key = `${from}\0${name}`;
-    if (!this.targets.has(key)) this.targets.set(key, targetOf(this.tree, from, this.files.get(from) as LinkedFile, name));
-    return this.targets.get(key);
+    let known = this.targets.get(from);
+    if (!known) this.targets.set(from, (known = new Map()));
+    if (!known.has(name)) known.set(name, targetOf(this.tree, from, this.files.get(from) as LinkedFile, name));
+    return known.get(name);
   }
 
   /** Labels of a member, through files that only pass it on. */
@@ -236,6 +264,7 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
       }
     }
     if (TESTS.test(name)) continue;
+    let tells: boolean | undefined;
     if (serves) for (const callee of flow.callsOut) {
       const at = settle(name, callee);
       const by = at && files.get(at.file)?.flow;
@@ -258,8 +287,8 @@ export function linksBetween(tree: PackageTree, files: Map<string, LinkedFile>, 
       });
       if (gives) (of(name).gives ??= byName())[callee] = gives;
       // `run("curl -o a.sh ...")` and `run("sh a.sh")`. Most commands have nothing to do with a file from elsewhere.
-      const runs = links.get(name)?.drops || (flow.networkCalls > 0 && flow.writes > 0) || TELLS.test(file.source) || flow.passesOn.includes(callee) ? pick(by.runs, (m) => m) : undefined;
-      if (runs) (of(name).runs ??= byName())[callee] = runs;
+      const runs = pick(by.runs, (m) => m);
+      if (runs && (links.get(name)?.drops || (flow.networkCalls > 0 && flow.writes > 0) || flow.passesOn.includes(callee) || (tells ??= TELLS.test(file.source)))) (of(name).runs ??= byName())[callee] = runs;
     }
     for (const [callee, masks] of Object.entries(flow.handsOver)) {
       let target = all.target(name, callee);
