@@ -1765,7 +1765,8 @@ class Flow {
   private outcome(e: CallExpr, c: string, method: string, on: number, masks: number[], every: number): number {
     if (c === "Object.assign" && e.a[0]) {
       const more = masks.slice(1).reduce((a, m) => a | m, 0);
-      this.mark(e.a[0], (more & ~HANDLES) | (more & L.ENV ? L.DUMP | L.KEYED : 0));
+      // What a library hands back may take settings from the environment, and keep the rest to itself.
+      this.mark(e.a[0], (more & ~HANDLES) | (more & L.ENV && this.startsBlank(e.a[0]) ? L.DUMP | L.KEYED : 0));
     }
     if (KEEPS_OBJECT.test(c)) return every;
     if (every & (L.ENV | L.KEYED) && SERIALIZES.test(c)) return (every & ~(HANDLES | L.KEYED)) | L.DUMP;
@@ -3988,6 +3989,16 @@ class Flow {
 
   private keptAt(of: Expr): Binding | undefined {
     return of.k === "name" ? of.b : of.k === "attr" && of.o.k === "name" ? of.o.b?.slots?.get(of.p) : undefined;
+  }
+
+  /** Whether this is an object that is made right here: `{}`, `new Object()` or `Object.create(null)`. */
+  private startsBlank(e: Expr, depth = 0): boolean {
+    if (e.k === "obj") return true;
+    if (e.k === "call") return /^Object(\.create)?$/.test(this.canon(e.f) ?? "");
+    if (depth > 4) return false;
+    if (e.k === "many" && !e.list) return e.p.length > 0 && e.p.every((x) => x.k === "drop" || this.startsBlank(x, depth + 1));
+    const values = e.k === "name" ? (e.b?.param ? [] : (e.b?.values ?? [])) : e.k === "attr" ? this.property(e.o, e.p) : [];
+    return values.length > 0 && values.every((v) => this.startsBlank(v, depth + 1));
   }
 
   /** What `this.jobs` is when it is set in one place. */
