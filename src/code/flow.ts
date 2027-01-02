@@ -286,6 +286,8 @@ const SENDS = new Set(["write", "end", "send", "sendall", "sendto", "sendMail", 
 const PASSES_TEXT = new Set(["toString", "trim", "decode", "encode", "strip", "toLowerCase", "lower", "normalize", "expanduser", "String", "str", "r", "raw"]);
 const SHELL_NAME = /^(\/(usr\/)?bin\/)?((ba|z|da|k)?sh|cmd(\.exe)?|powershell(\.exe)?|pwsh)$/i;
 
+/** Where an expression keeps what it is made of. */
+const PARTS = ["f", "o", "i", "a", "kw", "p", "bases", "t", "v", "body", "param", "handler"];
 /** In place of a part of a list or an object that is not known. */
 const OPEN: Expr = { k: "drop", p: [], at: -1 };
 const PUTS = /^(push|append|unshift|appendleft|put|put_nowait|extend|set|insert|update)$/;
@@ -392,13 +394,21 @@ class Flow {
     // Labels travel one call further per pass, so code can be written to need many of them.
     const deadline = Date.now() + SETTLE_MS;
     let settled = false;
-    for (let pass = 0; pass < 200 && !settled && Date.now() < deadline; pass++) {
+    // Most files are done after two looks. In the others, only the functions are looked at again whose names have got new labels, and then the whole file once more.
+    for (let whole = 0; whole < 200 && !settled && Date.now() < deadline; ) {
       this.changed = false;
+      this.touched = [];
       this.joined = 0;
-      this.savings.length = 0;
+      if (!this.quick) {
+        whole += 1;
+        this.savings.length = 0;
+      }
       this.visitFunc(this.program);
-      settled = !this.changed;
+      if (!this.changed) settled = !this.quick;
+      this.quick = this.changed && whole > 1;
+      if (this.quick && !this.watching) this.watch();
     }
+    this.quick = false;
     this.reporting = true;
     this.joined = 0;
     this.net = 0;
@@ -549,6 +559,8 @@ class Flow {
     }
     const scope = this.declare(fn.vars, outer);
     this.top ??= scope;
+    fn.around = this.binding;
+    this.binding = fn;
     if (!fn.arrow && this.lang === "js") {
       scope.vars.set("this", instance ?? { id: "this", global: false, mask: 0, values: [] });
       if (parent) scope.vars.set("arguments", { id: "arguments", global: false, mask: 0, values: [], param: true, owner: fn, all: true });
@@ -572,7 +584,10 @@ class Flow {
     for (const b of fn.paramBindings) Object.assign(b, { param: true, owner: fn });
     for (const e of fn.body) this.bind(e, scope);
     if (unpack.length > 0) fn.body = [...unpack, ...fn.body];
+    this.binding = fn.around;
   }
+  /** The function whose names are being bound. */
+  private binding?: FuncExpr;
 
   /** `const {a, b: [c]} = v` becomes `a = v.a; c = v.b[0]`, so later steps only see plain assignments. */
   private unpack(target: Target, from: Expr, scope: Scope): Expr[] {
@@ -954,7 +969,9 @@ class Flow {
   private localFunctions(f: Expr): FuncExpr[] {
     if (f.k === "str" || f.k === "num" || f.k === "cat") return [];
     const fixed = ((f as Marked).fixed ??= {});
-    return (fixed.functions ??= this.functionsIn(f, 0));
+    fixed.functions ??= this.functionsIn(f, 0);
+    if (this.watching && fixed.functions.length > 0) this.usedBy(fixed.functions);
+    return fixed.functions;
   }
 
   private functionsIn(f: Expr, depth: number): FuncExpr[] {
@@ -1169,15 +1186,15 @@ class Flow {
     const loose = this.loose.get(b) ?? 0;
     if (!here && b.param && (loose | mask) !== loose) {
       this.loose.set(b, loose | mask);
-      this.changed = true;
+      this.touch(b);
     }
     if (mask & L.DROPPED && !noted && b.param && !this.unclear.has(b)) {
       this.unclear.add(b);
-      this.changed = true;
+      this.touch(b);
     }
     if ((b.mask | mask) !== b.mask) {
       b.mask |= mask;
-      this.changed = true;
+      this.touch(b);
     }
   }
 
@@ -1195,7 +1212,7 @@ class Flow {
     if ((before | mask) !== before) {
       props.set(p, before | mask);
       b.inside = (b.inside ?? 0) | (mask & ~L.ENV);
-      this.changed = true;
+      this.touch(b);
     }
   }
 
@@ -1278,7 +1295,55 @@ class Flow {
     if (this.reporting) this.events.set(`${event.kind}:${event.at}`, event);
   }
 
+  /** Only functions that use something with new labels are looked at. */
+  private quick = false;
+
+  /** Something about this name or this function has changed. */
+  private touch(...of: (Binding | FuncExpr | undefined)[]): void {
+    this.changed = true;
+    if (!this.watching) {
+      this.touched.push(...of);
+      return;
+    }
+    for (const x of of) {
+      for (const fn of x?.users ?? []) this.outdate(fn);
+      if (x && "owner" in x) this.outdate(x.owner);
+    }
+  }
+
+  private watching = false;
+  /** What has changed before it was written down who uses it. */
+  private touched: (Binding | FuncExpr | undefined)[] = [];
+
+  /** Writes down which functions use a name or another function. */
+  private watch(): void {
+    const into = (x: unknown, fn: FuncExpr): void => {
+      if (Array.isArray(x)) for (const y of x) into(y, fn);
+      else if (typeof x === "object" && x !== null) {
+        const e = x as Expr;
+        if (e.k === "func" && e !== fn) return into(e, e);
+        if (e.k === "name" && e.b) (e.b.users ??= new Set()).add(fn);
+        this.usedBy((e as Marked).fixed?.functions ?? [], fn);
+        for (const key of PARTS) into((e as unknown as Record<string, unknown>)[key], fn);
+      }
+    };
+    into(this.program, this.program);
+    this.watching = true;
+    this.touch(...this.touched);
+    this.touched = [];
+  }
+
+  private usedBy(functions: FuncExpr[], user = this.returns[this.returns.length - 1]): void {
+    if (user) for (const fn of functions) (fn.users ??= new Set()).add(user);
+  }
+
+  private outdate(fn: FuncExpr | undefined): void {
+    for (let f = fn; f && !f.stale; f = f.around) f.stale = true;
+  }
+
   private visitFunc(fn: FuncExpr): void {
+    if (this.quick && !fn.stale) return;
+    fn.stale = false;
     this.returns.push(fn);
     for (const e of fn.body) this.visit(e);
     this.returns.pop();
@@ -1393,7 +1458,7 @@ class Flow {
         this.handedBack.set(fn, (this.handedBack.get(fn) ?? new Set()).add(e.v));
         if (((fn.ret as number) | mask) !== fn.ret) {
           fn.ret = (fn.ret as number) | mask;
-          this.changed = true;
+          this.touch(fn);
         }
         return e.yields ? mask : 0;
       }
@@ -1669,7 +1734,7 @@ class Flow {
       this.callsOf.set(e.f.b, all);
       if (!all.has(e) && all.size < 50) {
         all.add(e);
-        this.changed = true;
+        this.touch(e.f.b, e.f.b.owner);
       }
     }
     if (e.f.k === "name" && e.f.b && !e.f.b.global && e.f.b.values.length === 0 && every & ~HANDLES) {
@@ -1677,7 +1742,7 @@ class Flow {
       const after = before | (every & ~HANDLES);
       if (after !== before) {
         this.passed.set(e.f.b, after);
-        this.changed = true;
+        this.touch(e.f.b, e.f.b.owner);
       }
     }
     if (this.reporting && this.downloads && e.f.k === "name" && e.f.b?.param) {
@@ -2322,7 +2387,7 @@ class Flow {
     if (!b) return [];
     if (!b.loop && !this.parts.has(b)) {
       this.parts.add(b);
-      this.changed = true;
+      this.touch(b, b.owner);
     }
     const turns = b.loop ? (this.itemsOf(b.loop) ?? []).map((x) => new Map([[b, x]])) : [...(this.calls.get(b)?.values() ?? [])];
     const out = new Set<string>();
@@ -2518,7 +2583,7 @@ class Flow {
     const opened = e.a[1] && /^fs\.open$/.test(c) ? e.a[e.a.length - 1] : undefined;
     for (const fn of opened ? this.localFunctions(opened) : []) if (fn.paramBindings?.[1] && !this.openedAs.has(fn.paramBindings[1])) {
       this.openedAs.set(fn.paramBindings[1], e.a[0]);
-      this.changed = true;
+      this.touch(fn.paramBindings[1]);
     }
     const byNumber = /^fs\.(writev?|writeFile|appendFile)(Sync)?$/.test(c);
     const handle = byNumber ? e.a[0] : /^(writev?|writeFile|appendFile)$/.test(method) && e.f.k === "attr" ? e.f.o : undefined;
@@ -2555,7 +2620,7 @@ class Flow {
       const same = c.k === "name" && c.b && !c.after ? c.b : c.k === "str" ? c.v : c;
       if (known.has(same) || known.size >= 1000) continue;
       known.set(same, c);
-      this.changed = true;
+      this.touch(b, b.owner);
     }
   }
   /** Commands put together in this pass from what a helper gets and what it adds. */
@@ -2633,7 +2698,7 @@ class Flow {
       return;
     }
     known.set(key, given);
-    this.changed = true;
+    this.touch(b, b.owner);
   }
 
   private noteCall(e: CallExpr, fn: FuncExpr): void {
@@ -2651,7 +2716,7 @@ class Flow {
       // `save(*both)` reads like `save(both)`.
       else if (this.lang === "py" && !this.unclear.has(b)) {
         this.unclear.add(b);
-        this.changed = true;
+        this.touch(b);
       }
     }
   }
@@ -2785,7 +2850,7 @@ class Flow {
       if (!b.param) continue;
       if (!this.parts.has(b)) {
         this.parts.add(b);
-        this.changed = true;
+        this.touch(b, b.owner);
       }
       for (const given of this.calls.get(b)?.values() ?? []) if (!filled.has(given) && !this.tooLong()) filled.set(given, this.listFor(of, given));
     }
@@ -2849,7 +2914,7 @@ class Flow {
     for (const b of this.partsOf(path, new Set())) {
       if (!this.parts.has(b)) {
         this.parts.add(b);
-        this.changed = true;
+        this.touch(b, b.owner);
       }
       for (const given of this.calls.get(b)?.values() ?? []) {
         if (mask !== 0 || this.tooLong()) return mask;
@@ -2876,7 +2941,7 @@ class Flow {
       for (const b of parts) {
         if (!this.parts.has(b)) {
           this.parts.add(b);
-          this.changed = true;
+          this.touch(b, b.owner);
         }
         if (parts.size < 50) for (const given of [...(this.calls.get(b)?.values() ?? [])].slice(0, 200)) this.partsOf(given.get(b), new Set()).forEach((p) => parts.add(p));
       }
@@ -2887,7 +2952,7 @@ class Flow {
     for (const b of parts) {
       if (!this.parts.has(b)) {
         this.parts.add(b);
-        this.changed = true;
+        this.touch(b, b.owner);
       }
       for (const given of this.calls.get(b)?.values() ?? []) {
         if (seen.has(given)) continue;
@@ -2917,7 +2982,7 @@ class Flow {
       const how = COMMAND | (b.rest || this.takesRest(first, 0) || (e.a[1] && this.takesRest(e.a[1], 0)) ? WHOLE : 0);
       if (((this.asked.get(b) ?? 0) | how) !== this.asked.get(b)) {
         this.asked.set(b, (this.asked.get(b) ?? 0) | how);
-        this.changed = true;
+        this.touch(b, b.owner);
       }
       const given = this.given.get(b);
       const joins = given && given.size > 0 && !(first.k === "name" && first.b === b && !e.a[1]);
@@ -3393,7 +3458,8 @@ class Flow {
         continue;
       }
       this.fillings.set(fn, [...known, filling]);
-      this.changed = true;
+      this.outdate(fn);
+      this.touch(fn);
     }
   }
 
@@ -3535,7 +3601,7 @@ class Flow {
     const known = this.handsOnTo.get(fn) ?? [];
     if (known.length >= MAX_HANDS_ON) return;
     this.handsOnTo.set(fn, [...known, f === e.f ? e : { ...e, f }]);
-    this.changed = true;
+    this.touch(fn);
   }
 
   // ---- Ways to reach a function --------------------------------------------
@@ -4392,7 +4458,7 @@ class Flow {
     for (const b of this.partsOf(to, this.partsOf(from, new Set()))) {
       if (!asked.has(b)) {
         asked.add(b);
-        this.changed = true;
+        this.touch(b, b.owner);
       }
       for (const given of this.calls.get(b)?.values() ?? []) {
         if (seen.has(given) || this.isOwnText(content, given) || this.tooLong()) continue;
@@ -4545,7 +4611,7 @@ class Flow {
     for (const b of parts) {
       if (!this.parts.has(b)) {
         this.parts.add(b);
-        this.changed = true;
+        this.touch(b, b.owner);
       }
       for (const given of this.calls.get(b)?.values() ?? []) {
         if (seen.has(given) || this.isOwnText(content, given) || this.tooLong()) continue;
@@ -4614,7 +4680,7 @@ class Flow {
         const before = this.written.get(path.b) ?? 0;
         if ((before | mask) !== before) {
           this.written.set(path.b, before | mask);
-          this.changed = true;
+          this.touch(path.b, path.b.owner);
         }
         if (path.b.values.length !== 1) return;
         path = path.b.values[0];
