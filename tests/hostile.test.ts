@@ -536,7 +536,7 @@ test("commands in tables, maps and lists of hostile size are found in time", asy
     `const q=[];${repeat(50, () => `q.push(...q);q.push(q);q.unshift(...q);`)}cp.exec(q.join(''));cp.exec(q[0][0][0])`,
     `let q=['a'];${repeat(60, (i) => `const q${i}=${i ? `q${i - 1}` : "q"}.concat(${i ? `q${i - 1}` : "q"});`)}cp.exec(q59.join(''))`,
     // A program that was compiled to JavaScript keeps its memory in such a table.
-    `const c=new Int32Array(9),b=new Int32Array(9);function f(a,d,e){${repeat(4000, (i) => `c[a+${i}>>2]=c[c[d+${i}>>2]>>2]|0;b[a+${i}>>2]=c[b[e>>2]+${i}>>2];`)}return c[a>>2]}cp.exec(c[f(1,2,3)]+b[f(3,2,1)])`,
+    `const c=[],b=[];function f(a,d,e){${repeat(2500, (i) => `c[a+${i}>>2]=c[d+${i}>>2];b[a+${i}>>2]=c[e+${i}>>2];`)}${repeat(2500, (i) => `c[b[a+${i}>>2]](d);`)}}`,
     `const s='${"[".repeat(5000)}${"]".repeat(5000)}';cp.exec(JSON.parse(s)[0])`
   ];
   const start = Date.now();
@@ -548,6 +548,7 @@ test("commands in tables, maps and lists of hostile size are found in time", asy
   const [table] = await Promise.all(python.map((code) => scan({ "a.py": code }, { ecosystem: "pypi" })));
   assert.ok(Date.now() - start < 30_000);
   for (const r of [...results.slice(0, found.length), table]) assert.equal(level(r, "SA-001"), "high");
+  for (const r of results) assert.deepEqual(r.unread, []);
 });
 
 test("scrambled programs do not break the analysis", () => {
